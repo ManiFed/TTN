@@ -13,3 +13,36 @@ if hasattr(sys, "_MEIPASS"):
     _path = os.environ.get("PATH", "")
     if _bundle_dir not in _path:
         os.environ["PATH"] = _bundle_dir + os.pathsep + _path
+
+
+def _pin_ca_bundle():
+    """Point TLS at a CA bundle that outlives the extraction directory.
+
+    A one-file bundle unpacks to a temp dir (_MEIxxxx). macOS periodically
+    cleans /var/folders while the app is still running, after which
+    certifi's bundled cacert.pem is gone and every cloud call fails with
+    "Could not find a suitable TLS CA certificate bundle". Copy the bundle to
+    a stable per-user path once, and fall back to the system store.
+    """
+    import shutil
+    from pathlib import Path
+
+    if os.environ.get("REQUESTS_CA_BUNDLE") and Path(os.environ["REQUESTS_CA_BUNDLE"]).is_file():
+        return
+    stable = Path.home() / ".ttn" / "cacert.pem"
+    src = Path(getattr(sys, "_MEIPASS", "")) / "certifi" / "cacert.pem"
+    try:
+        if src.is_file() and (not stable.is_file() or stable.stat().st_size != src.stat().st_size):
+            stable.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, stable)
+    except OSError:
+        pass
+    for candidate in (stable, Path("/etc/ssl/cert.pem")):
+        if candidate.is_file():
+            os.environ["REQUESTS_CA_BUNDLE"] = str(candidate)
+            os.environ["SSL_CERT_FILE"] = str(candidate)
+            return
+
+
+if hasattr(sys, "_MEIPASS"):
+    _pin_ca_bundle()
