@@ -45,6 +45,28 @@ def _with_nudge(verdict: dict) -> dict:
     return out
 
 
+def _answer(client: CloudClient, node_id: str, body: dict) -> dict:
+    """POST a tonight decision, reporting failure as what actually happened.
+
+    Accepting or declining never depends on AAVSO setup, and the answer must
+    not be guessed at: without this, a bare failure invites the assistant to
+    invent a cause (a missing observer code, say) that nothing here checks.
+    """
+    try:
+        return _with_nudge(
+            client.post(f"/me/nodes/{encode_path(node_id)}/tonight", body))
+    except ApiError as exc:
+        return {
+            "ok": False,
+            "http_status": exc.status,
+            "error": exc.message,
+            "note": ("The request failed with exactly this error. Report it as "
+                     "written; do not infer another cause. Accepting or "
+                     "declining tonight does not depend on AAVSO, config.yaml "
+                     "or any account setup."),
+        }
+
+
 def register(server, client: CloudClient) -> None:
 
     @server.tool()
@@ -78,6 +100,9 @@ def register(server, client: CloudClient) -> None:
         takes over. Accepting is not required — the recommendation runs anyway
         if nobody answers by the deadline — but it takes effect immediately
         rather than at dusk.
+
+        Never gated on AAVSO: no observer code or credentials are needed to
+        accept. If this fails, the result carries the real error -- relay that.
         """
         body: dict = {"decision": "accept"}
         if research_hours is not None:
@@ -86,8 +111,7 @@ def register(server, client: CloudClient) -> None:
             body["imaging_after"] = bool(imaging_after)
         if note:
             body["note"] = note
-        return _with_nudge(
-            client.post(f"/me/nodes/{encode_path(node_id)}/tonight", body))
+        return _answer(client, node_id, body)
 
     @server.tool()
     def tonight_decline(node_id: str, note: str = "") -> dict:
@@ -95,8 +119,7 @@ def register(server, client: CloudClient) -> None:
         body: dict = {"decision": "decline"}
         if note:
             body["note"] = note
-        return _with_nudge(
-            client.post(f"/me/nodes/{encode_path(node_id)}/tonight", body))
+        return _answer(client, node_id, body)
 
     @server.tool()
     def stand_down(node_id: str, reason: str = "", nights: int = 0) -> dict:
@@ -128,8 +151,7 @@ def register(server, client: CloudClient) -> None:
         except ApiError as exc:
             if exc.status not in (400, 404):   # no active vacation is fine
                 raise
-        return _with_nudge(client.post(
-            f"/me/nodes/{encode_path(node_id)}/tonight", {"decision": "accept"}))
+        return _answer(client, node_id, {"decision": "accept"})
 
     @server.tool()
     def stand_down_all(reason: str = "", confirm: bool = False) -> dict:
