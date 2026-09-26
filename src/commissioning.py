@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -15,6 +16,29 @@ import numpy as np
 from astropy.io import fits
 
 SCHEMA_VERSION = 1
+
+_SOLVER_DIRS = (
+    "/Applications/ASTAP.app/Contents/MacOS",
+    "/usr/local/bin", "/opt/homebrew/bin", "/opt/astap", "/usr/local/opt/astap",
+)
+
+
+def _solver_available(solver: str) -> bool:
+    """Is the configured solver reachable from this process?
+
+    Also looks in the frozen bundle and the usual install locations: a
+    Finder-launched app gets a minimal PATH, so `which astap` fails even when
+    ASTAP is installed or shipped inside the app.
+    """
+    if Path(solver).expanduser().is_file() or shutil.which(solver) is not None:
+        return True
+    if Path(solver).name != solver:
+        return False
+    dirs = list(_SOLVER_DIRS)
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        dirs.insert(0, meipass)
+    return any((Path(d) / solver).is_file() for d in dirs)
 
 
 def _utc_now() -> str:
@@ -142,7 +166,7 @@ class CommissioningManager:
             if solver_type == "astrometry"
             else phot_cfg.get("astap_path", "astap")
         )
-        solver_ok = Path(solver).expanduser().is_file() or shutil.which(solver) is not None
+        solver_ok = _solver_available(solver)
         free_gb = shutil.disk_usage(Path.cwd()).free / (1024 ** 3)
         specs = self._telescope_specs() or {}
 

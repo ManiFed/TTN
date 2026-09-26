@@ -333,11 +333,18 @@ _binaries = []
 _astap_bin = ROOT / "build" / "binaries" / ("astap.exe" if sys.platform == "win32" else "astap")
 if _astap_bin.exists():
     _binaries.append((str(_astap_bin), "."))
-else:
+elif os.environ.get("ALLOW_NO_ASTAP") == "1":
     print(
         f"\nWARNING: ASTAP binary not found at {_astap_bin}\n"
-        "  Run: python build/build.py --download-astap\n"
         "  Bundle will fall back to pointing-WCS (less accurate).\n"
+    )
+else:
+    # A bundle without ASTAP ships a node whose plate_solver commissioning
+    # check can never pass, and members cannot fix that themselves.
+    raise SystemExit(
+        f"ASTAP binary not found at {_astap_bin}\n"
+        "  Run: python build/build.py --download-astap\n"
+        "  (or set ALLOW_NO_ASTAP=1 for a deliberate dev build)"
     )
 
 # ── Analysis ───────────────────────────────────────────────────────────────────
