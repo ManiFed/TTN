@@ -73,7 +73,7 @@ Setting one up, in order:
   1. `whats_next` -- always.
   2. `connect_my_telescope` finds it on the network and links it. If they have
      no account it will tell you to call `sign_in`, which returns a link they
-     open in a browser. Give them the link, wait, then `sign_in_status`.
+     open in a browser. Give them the link, then call `sign_in_status` at once; it waits for them.
   3. `whats_next` again. Repeat until it says ready.
 
 If the telescope is not found, the reason is almost always that it is in
