@@ -136,4 +136,11 @@ jobs:
             --repo "${{ github.repository }}" \
             --title "Node Agent ${TAG}" \
             --generate-notes \
-            --latest
+            --latest=false
+          # Builds can finish out of order (a notarization queue can hold an
+          # older build while a newer one ships). Never let the build that
+          # finished last decide the download: the highest version is Latest.
+          HIGHEST=$(gh release list --repo "${{ github.repository }}" \
+            --limit 100 --json tagName --jq '.[].tagName' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
+          gh release edit "${HIGHEST}" --repo "${{ github.repository }}" --latest
