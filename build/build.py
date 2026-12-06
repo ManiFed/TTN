@@ -334,7 +334,7 @@ def _build_appimage(binary: Path):
     # Minimal .desktop file
     (appdir / "TelescopeNetNode.desktop").write_text(
         "[Desktop Entry]\n"
-        "Name=The Telescope Net Node Agent\n"
+        "Name=The Telescope Net\n"
         "Exec=TelescopeNetNode\n"
         "Icon=TelescopeNetNode\n"
         "Type=Application\n"

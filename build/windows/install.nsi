@@ -8,7 +8,7 @@
 ; Build command (from repo root):
 ;   makensis build\windows\install.nsi
 
-!define PRODUCT_NAME      "The Telescope Net Node Agent"
+!define PRODUCT_NAME      "The Telescope Net"
 !define PRODUCT_VERSION   "1.0.0"
 !define PRODUCT_PUBLISHER "The Telescope Net"
 !define PRODUCT_URL       "https://telescopenet.org"
