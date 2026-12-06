@@ -32,6 +32,12 @@ atomically, and refuses outright if the existing config cannot be parsed — tha
 file may list other MCP servers the member depends on, and rewriting it would
 delete them. `uninstall.sh` removes only that one key.
 
+On a Mac with ChatGPT desktop (or an existing `~/.codex`), the same step also
+adds `[mcp_servers.telescope-net]` to `~/.codex/config.toml`
+(`telescope_mcp/codex_config.py`). It changes only that entry, and leaves the
+file alone if it cannot do so safely. ChatGPT installed *after* the node
+software is not picked up until the installer is run again.
+
 **From a checkout, over stdio:**
 
 ```bash

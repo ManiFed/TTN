@@ -210,8 +210,6 @@ echo ""
 # Nothing else in the product mentions this, so if it is not said here a member
 # has no way of discovering that their telescope can be driven by asking.
 if [ "${MCP_REGISTERED:-0}" = "1" ]; then
-    # ChatGPT is deliberately not counted: it reaches MCP servers only as
-    # remote connectors, so it cannot start this one or see the telescope.
     if [ "${HAS_ASSISTANT}" -eq 1 ]; then
         echo "Quit and reopen Claude Desktop, then say: connect my telescope"
         echo "(It only notices new tools when it starts.)"
@@ -219,6 +217,10 @@ if [ "${MCP_REGISTERED:-0}" = "1" ]; then
         echo "Install Claude Desktop from https://claude.ai/download, open it,"
         echo "and say: connect my telescope"
         echo "Your telescope is already configured inside it."
+    fi
+    if [ -f "${USER_HOME}/.codex/config.toml" ] && \
+            grep -q 'mcp_servers.telescope-net' "${USER_HOME}/.codex/config.toml"; then
+        echo "Using ChatGPT desktop instead? Quit and reopen it."
     fi
     echo ""
 fi

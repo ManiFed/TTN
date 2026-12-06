@@ -35,6 +35,8 @@ hidden_imports = [
     "telescope_mcp",
     "telescope_mcp.local_server",
     "telescope_mcp.register_client",
+    "telescope_mcp.codex_config",
+    "tomllib",
     "telescope_mcp.doctor",
     "telescope_mcp.client",
     "telescope_mcp.guard",

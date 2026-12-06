@@ -268,22 +268,41 @@ class MultiClientTest(_Tmp):
     merges rather than writes.
     """
 
-    def test_claude_desktop_is_the_only_registered_client(self):
+    def setUp(self):
+        super().setUp()
+        from unittest.mock import patch
+        # Never let these touch the developer's real ~/.codex.
+        for name, value in (("present", False), ("remove", (True, "gone"))):
+            p = patch.object(reg.codex_config, name, return_value=value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_claude_desktop_is_the_only_json_client(self):
         """One supported path. Cursor, Windsurf and Claude Code all work if
         configured by hand, but every extra one is another setup story to
         describe, test and support -- and another sentence a member has to
         decide whether applies to them."""
         self.assertEqual(list(reg.CLIENTS), ["Claude Desktop"])
 
-    def test_chatgpt_is_not_registered_locally(self):
-        """ChatGPT reaches MCP servers only as remote connectors over HTTPS, so
-        it never launches anything locally and cannot see a telescope on a home
-        network. Writing it a config would create a file nothing reads -- and
-        would let the installer claim it was set up when it was not."""
-        self.assertNotIn("ChatGPT Desktop", reg.CLIENTS)
-        self.assertNotIn("ChatGPT", reg.CLIENTS)
+    def test_chatgpt_desktop_is_registered_when_present(self):
+        from unittest.mock import patch
+        with patch.object(reg.codex_config, "present", return_value=True), \
+             patch.object(reg.codex_config, "register",
+                          return_value=(True, "Registered.")) as codex, \
+             patch.object(reg, "register", return_value=(True, "Registered.")):
+            ok, msg = reg.register_all("agent", DATA_DIR)
+        self.assertTrue(ok)
+        codex.assert_called_once_with("agent", ["--mcp", "--data-dir", DATA_DIR])
+        self.assertIn("ChatGPT desktop", msg)
 
-    def test_there_is_something_to_tell_a_chatgpt_user(self):
+    def test_chatgpt_desktop_is_left_alone_when_absent(self):
+        from unittest.mock import patch
+        with patch.object(reg.codex_config, "register") as codex, \
+             patch.object(reg, "register", return_value=(True, "Registered.")):
+            reg.register_all("agent", DATA_DIR)
+        codex.assert_not_called()
+
+    def test_there_is_something_to_tell_a_chatgpt_web_user(self):
         self.assertIn("remote", reg.REMOTE_ONLY_NOTE.lower())
         self.assertIn("Claude Desktop", reg.REMOTE_ONLY_NOTE)
 
