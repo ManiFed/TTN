@@ -77,8 +77,8 @@ h1:focus-visible{outline:none}
 .row .sw{width:34px;height:20px;border-radius:10px;background:#2a344f;position:relative}
 .row .sw::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#8b93a8}
 .row .sw.on{background:var(--accent)}.row .sw.on::after{left:16px;background:#04121c}
-.tabs{position:absolute;left:0;right:0;bottom:0;display:flex;justify-content:space-around;padding:12px 8px 16px;background:#0a1020;border-top:1px solid var(--line);font-size:11px;color:var(--ink-3)}
-.tabs>span{position:relative;padding:4px 10px;border-radius:10px}
+.tabs{position:absolute;left:0;right:0;bottom:0;display:flex;justify-content:space-around;padding:12px 8px 16px;background:#0a1020;border-top:1px solid var(--line);font-size:10px;color:var(--ink-3)}
+.tabs>span{position:relative;padding:4px 3px;border-radius:10px}
 .apps{display:grid;grid-template-columns:repeat(3,1fr);gap:14px 6px;margin-top:8px;text-align:center;font-size:10px;color:var(--ink-3)}
 .apps i{display:block;width:44px;height:44px;margin:0 auto 4px;border-radius:12px;background:#1a2440}
 .apps .app{position:relative}.apps .app i{background:linear-gradient(135deg,#8FD9FF,#4a7bd0)}
@@ -185,16 +185,18 @@ h1:focus-visible{outline:none}
   // ---- Guided frames: a drawn copy of the screen, with a ring on what to press.
   var R='<span class="ring"></span>';
   function phone(inner,tabs){return '<div class="mock phone"><div class="bar"></div>'+inner+(tabs||'')+'</div>'}
-  function tabbar(on){return '<div class="tabs">'+['Home','Sky','Me'].map(function(t){return '<span>'+t+(t===on?R:'')+'</span>'}).join('')+'</div>'}
+  function tabbar(on){return '<div class="tabs">'+['Seestar','SkyAtlas','Community','Nearby','Me'].map(function(t){return '<span>'+t+(t===on?R:'')+'</span>'}).join('')+'</div>'}
   var SCOPE_FRAMES=[
-    {t:'Turn the telescope on.',d:'Give it a minute to start, then open its app on your phone.',
+    {t:'Turn the telescope on.',d:'Give it a minute to start. Connect your phone to its own Wi-Fi network as you normally would, then open the Seestar app.',
      m:phone('<div class="hd">Your phone</div><div class="apps"><div><i></i>Maps</div><div class="app"><i></i>Seestar'+R+'</div><div><i></i>Mail</div><div><i></i>Photos</div><div><i></i>Music</div><div><i></i>Notes</div></div>')},
     {t:'Tap “Me”.',d:'It’s the last tab along the bottom of the app.',
      m:phone('<div class="hd">Seestar</div><div class="row dim">Live view</div><div class="row dim">Planetarium</div>',tabbar('Me'))},
-    {t:'Tap “Wi-Fi”.',d:'In the list under your profile.',
-     m:phone('<div class="hd">Me</div><div class="row dim">My photos</div><div class="row">Wi-Fi'+R+'</div><div class="row dim">Settings</div>',tabbar(''))},
-    {t:'Turn on Station Mode and pick your home network.',d:'Choose the same Wi-Fi this Mac is on. Keep your phone on it too.',
-     m:phone('<div class="hd">Wi-Fi</div><div class="row">Station Mode<span class="sw on"></span>'+R+'</div><div class="row dim">Your home network</div><div class="row dim">Neighbour’s network</div>')}
+    {t:'Tap the Wi-Fi line on your telescope.',d:'It sits at the bottom of the telescope card at the top, and may say “Station Mode Off”.',
+     m:phone('<div class="hd">Me</div><div class="row dim">S50_xxxxxxxx · 55%</div><div class="row">Wi-Fi · Station Mode Off'+R+'</div><div class="row dim">Device Management</div><div class="row dim">App Settings</div>',tabbar(''))},
+    {t:'Tap “Station Mode”.',d:'It’s the last row on the Wi-Fi screen.',
+     m:phone('<div class="hd">Wi-Fi</div><div class="row dim">Frequency · 2.4G / 5G</div><div class="row dim">Name & Password</div><div class="row">Station Mode · Off'+R+'</div>')},
+    {t:'Turn Station Mode on and pick your home network.',d:'Choose the same Wi-Fi this Mac is on, then type its password. Not on the list? Tap “Add Other Network”. The app may drop its connection for a moment. That’s normal. Keep your phone on your home Wi-Fi too.',
+     m:phone('<div class="hd">Station Mode<span class="sw on"></span>'+R+'</div><div class="row dim">Available Networks</div><div class="row">Your home network</div><div class="row dim">Neighbour’s network</div><div class="row dim">Add Other Network</div>')}
   ];
   // The assistants a person can use. Both run on this Mac and read their own config.
   var AS={
