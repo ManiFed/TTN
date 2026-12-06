@@ -16,6 +16,7 @@ from typing import Any, Optional
 from urllib.parse import quote
 
 import requests
+from mcp.server.mcpserver.exceptions import ToolError
 
 #: Matches AppConfig._productionBase / apiPrefix in app/lib/config.dart.
 DEFAULT_CLOUD_BASE = "https://api.thetelescope.net"
@@ -28,7 +29,7 @@ DEFAULT_AGENT_BASE = "http://127.0.0.1:5173"
 CLOUD_TIMEOUT = 10.0
 
 
-class ApiError(RuntimeError):
+class ApiError(ToolError):
     """A non-2xx response, carrying the server's own message where it gave one."""
 
     def __init__(self, status: int, message: str):
