@@ -58,3 +58,18 @@ Set these on the cloud service (any SMTP provider works):
 
 Unconfigured, no email is sent. Members who turned off
 `notification_email` are skipped, and so are guest accounts.
+
+## Before dark: the readiness check
+
+The verdict explains a lost night the next morning. Most of the causes an
+owner can fix (Seestar off, computer off, automatic observing off, disk full)
+are already visible in the heartbeat, so `cloud/readiness.py` checks each node
+about 45 minutes before its darkness threshold (sun below `dawn_threshold`,
+default -18°). It runs every 10 minutes as part of the `night-watch` loop.
+
+If the node isn't ready, the owner gets an in-app notification and an email
+with the most basic problem and its fix, while there is still time to save
+the night. The operator gets a 🟡 alert. Each node is checked once per night:
+the warning is recorded as a `not_ready_before_dark` incident with key
+`readiness:{night}`, so a restart never sends it twice. Nights the member
+stood down are skipped.
