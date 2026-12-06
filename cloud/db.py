@@ -445,6 +445,7 @@ _COLUMN_MIGRATIONS: list[tuple[str, str, str]] = [
     ("nodes", "session_site_name",    "TEXT DEFAULT ''"),
     ("nodes", "previous_locations",   "TEXT DEFAULT '[]'"),
     ("nodes", "recovery_token",       "TEXT DEFAULT ''"),
+    ("nodes", "recovery_secret",      "TEXT DEFAULT ''"),
     ("activation_codes", "portable",  "INTEGER DEFAULT 0"),
     ("activation_codes", "telescope_display_name", "TEXT DEFAULT ''"),
     ("node_members", "display_name", "TEXT DEFAULT ''"),
@@ -1199,6 +1200,10 @@ def init(url: str = "") -> None:
             _run_migrations(conn)
             for stmt in _SEEDS:
                 cur.execute(stmt)
+            # recovery_token values were published by /network/status. They are
+            # dead (recovery_secret replaced them); erase any that remain.
+            cur.execute("UPDATE nodes SET recovery_token = '' "
+                        "WHERE recovery_token <> ''")
             conn.commit()
         except Exception:
             conn.rollback()
