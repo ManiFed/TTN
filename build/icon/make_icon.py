@@ -1,93 +1,136 @@
 """Generate The Telescope Net app icon (build/icon.png, .icns, .ico).
 
-Run:  python build/icon/make_icon.py     (needs Pillow; .icns needs macOS iconutil)
+Procedural astrophotography backdrop (nebula + star field with diffraction
+spikes) behind a "TTN" wordmark. Outputs are committed; re-run only to change
+the design.
+
+Run:  python build/icon/make_icon.py   (needs Pillow + numpy; .icns needs macOS iconutil;
+                                         the wordmark uses a macOS system font)
 """
-import math, shutil, subprocess, tempfile
+import shutil, subprocess, tempfile
 from pathlib import Path
-from PIL import Image, ImageDraw, ImageFilter
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 OUT = Path(__file__).resolve().parent.parent
-S = 2048  # supersampled canvas; downsampled to 1024
+N = 1024
+rng = np.random.default_rng(7)
 
 
-def radial(size, inner, outer, radius):
-    """Soft radial glow layer."""
-    g = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    d = ImageDraw.Draw(g)
-    c = size // 2
-    steps = 60
-    for i in range(steps, 0, -1):
-        t = i / steps
-        a = int(inner[3] * (1 - t) ** 2)
-        r = int(radius * t)
-        d.ellipse([c - r, c - r, c + r, c + r], fill=(*inner[:3], a))
-    return g
+def fbm(size, octaves=7, base=3, persistence=0.55):
+    """Fractal value noise in [0,1]."""
+    out = np.zeros((size, size))
+    amp, tot = 1.0, 0.0
+    for o in range(octaves):
+        g = base * 2 ** o
+        grid = rng.random((g + 1, g + 1))
+        im = Image.fromarray((grid * 255).astype(np.uint8)).resize((size, size), Image.BICUBIC)
+        out += amp * np.asarray(im, dtype=float) / 255
+        tot += amp
+        amp *= persistence
+    return out / tot
+
+
+def nebula():
+    yy, xx = np.mgrid[0:N, 0:N] / N
+    n1, n2, n3 = fbm(N), fbm(N, base=2), fbm(N, base=4)
+    # diagonal band of gas, like the Milky Way / emission nebula
+    d = (xx * 0.8 + (1 - yy) * 0.6) - 0.62
+    band = np.exp(-(d / 0.30) ** 2)
+    dens = np.clip((n1 - 0.38) * 2.6, 0, 1) * band
+    dust = np.clip((n3 - 0.5) * 3.0, 0, 1) * band
+    img = np.zeros((N, N, 3))
+    img[..., 0] = 0.02 + dens * (0.95 * n2 + 0.2)          # red/magenta Ha
+    img[..., 1] = 0.03 + dens * 0.18 + band * 0.04
+    img[..., 2] = 0.07 + dens * (0.55 + 0.4 * n2) + band * 0.10  # blue OIII
+    img *= (1 - dust[..., None] * 0.75)                      # dark dust lanes
+    vig = 1 - 0.55 * (((xx - 0.5) ** 2 + (yy - 0.5) ** 2) * 2)
+    img *= np.clip(vig, 0.3, 1)[..., None]
+    return Image.fromarray((np.clip(img, 0, 1) ** 0.85 * 255).astype(np.uint8)).convert("RGBA")
+
+
+def stars(base):
+    layer = Image.new("RGBA", (N, N), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    for _ in range(900):                                   # faint field
+        x, y = rng.integers(0, N, 2)
+        b = int(60 + rng.random() ** 3 * 190)
+        tint = rng.choice([(255, 235, 215), (215, 230, 255), (255, 255, 255)])
+        d.point((x, y), fill=(*[int(c * b / 255) for c in tint], 255))
+    soft = layer.filter(ImageFilter.GaussianBlur(0.8))
+    out = Image.alpha_composite(base, soft)
+    out = Image.alpha_composite(out, layer)
+    # bright stars with glow + diffraction spikes
+    spikes = Image.new("RGBA", (N, N), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(spikes)
+    for (x, y, L) in [(190, 210, 120), (850, 150, 90), (900, 820, 130), (120, 800, 80), (520, 90, 60)]:
+        for dx, dy in ((1, 0), (0, 1)):
+            for k in range(L, 0, -2):
+                a = int(210 * (1 - k / L) ** 2)
+                sd.line([(x - dx * k, y - dy * k), (x + dx * k, y + dy * k)],
+                        fill=(200, 220, 255, a), width=2 if k > L * .5 else 3)
+        sd.ellipse([x - 7, y - 7, x + 7, y + 7], fill=(255, 255, 255, 255))
+    glow = spikes.filter(ImageFilter.GaussianBlur(10))
+    out = Image.alpha_composite(out, glow)
+    return Image.alpha_composite(out, spikes)
+
+
+def font(size):
+    for path, idx in [("/System/Library/Fonts/Avenir Next.ttc", 8),   # Heavy
+                      ("/System/Library/Fonts/Supplemental/Arial Black.ttf", 0),
+                      ("/System/Library/Fonts/Helvetica.ttc", 1)]:
+        try:
+            return ImageFont.truetype(path, size, index=idx)
+        except Exception:
+            continue
+    return ImageFont.load_default()
+
+
+def wordmark(img):
+    f = font(330)
+    text, track = "TTN", 18
+    widths = [f.getlength(c) for c in text]
+    total = sum(widths) + track * (len(text) - 1)
+    x = (N - total) / 2
+    cy = N * 0.47
+    mask = Image.new("L", (N, N), 0)
+    md = ImageDraw.Draw(mask)
+    for c, w in zip(text, widths):
+        md.text((x, cy), c, font=f, fill=255, anchor="lm")
+        x += w + track
+    glow = Image.new("RGBA", (N, N), (120, 170, 255, 0))
+    glow.putalpha(mask.filter(ImageFilter.GaussianBlur(26)).point(lambda v: int(v * 0.9)))
+    img = Image.alpha_composite(img, glow)
+    shadow = Image.new("RGBA", (N, N), (0, 0, 20, 0))
+    shadow.putalpha(mask.filter(ImageFilter.GaussianBlur(6)).point(lambda v: int(v * 0.6)))
+    img = Image.alpha_composite(img, shadow.transform(shadow.size, Image.AFFINE, (1, 0, -4, 0, 1, -8)))
+    # white-to-ice vertical gradient fill
+    ys = np.linspace(0, 1, N)[:, None]
+    gr = np.zeros((N, N, 4), dtype=np.uint8)
+    gr[..., 0] = (255 - 40 * ys).astype(np.uint8)
+    gr[..., 1] = (255 - 20 * ys).astype(np.uint8)
+    gr[..., 2] = 255
+    gr[..., 3] = 255
+    fill = Image.fromarray(gr, "RGBA")
+    fill.putalpha(mask)
+    img = Image.alpha_composite(img, fill)
+    # tagline-free; thin orbit arc under the letters as an accent
+    d = ImageDraw.Draw(img)
+    d.line([(N * 0.24, N * 0.70), (N * 0.76, N * 0.70)], fill=(160, 200, 255, 200), width=5)
+    for px in (0.24, 0.5, 0.76):
+        r = 10 if px == 0.5 else 7
+        d.ellipse([N * px - r, N * 0.70 - r, N * px + r, N * 0.70 + r], fill=(235, 244, 255, 255))
+    return img
 
 
 def build():
-    img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    # Background squircle (macOS icon grid: ~824/1024 body, we fill full for simplicity)
-    bg = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    bd = ImageDraw.Draw(bg)
-    m = int(S * 0.05)
-    bd.rounded_rectangle([m, m, S - m, S - m], radius=int(S * 0.225), fill=(4, 7, 22, 255))
-    # vertical gradient wash
-    grad = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    gd = ImageDraw.Draw(grad)
-    for y in range(S):
-        t = y / S
-        gd.line([(0, y), (S, y)], fill=(30, 50, 120, int(90 * (1 - t))))
-    mask = bg.split()[3]
-    bg = Image.alpha_composite(bg, Image.composite(grad, Image.new("RGBA", (S, S), (0, 0, 0, 0)), mask))
-    img = Image.alpha_composite(img, bg)
-
-    c = S // 2
-    # Network ring + nodes
-    ring = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    rd = ImageDraw.Draw(ring)
-    R = int(S * 0.30)
-    rd.ellipse([c - R, c - R, c + R, c + R], outline=(120, 170, 255, 150), width=int(S * 0.008))
-    n = 7
-    pts = []
-    for i in range(n):
-        a = -math.pi / 2 + i * 2 * math.pi / n
-        pts.append((c + R * math.cos(a), c + R * math.sin(a)))
-    for i, p in enumerate(pts):  # spokes to centre + chords
-        rd.line([p, (c, c)], fill=(120, 170, 255, 90), width=int(S * 0.005))
-        q = pts[(i + 2) % n]
-        rd.line([p, q], fill=(120, 170, 255, 60), width=int(S * 0.004))
-    img = Image.alpha_composite(img, ring)
-
-    # Node glows + dots
-    glow = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    gd = ImageDraw.Draw(glow)
-    for (x, y) in pts:
-        r = int(S * 0.05)
-        gd.ellipse([x - r, y - r, x + r, y + r], fill=(110, 170, 255, 120))
-    glow = glow.filter(ImageFilter.GaussianBlur(S * 0.02))
-    img = Image.alpha_composite(img, glow)
-    dd = ImageDraw.Draw(img)
-    for (x, y) in pts:
-        r = int(S * 0.028)
-        dd.ellipse([x - r, y - r, x + r, y + r], fill=(235, 244, 255, 255))
-
-    # Central star: glow + 4-point flare
-    big = radial(S, (150, 200, 255, 230), None, int(S * 0.30))
-    img = Image.alpha_composite(img, big)
-    st = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    sd = ImageDraw.Draw(st)
-    L, w = int(S * 0.20), int(S * 0.022)
-    sd.polygon([(c, c - L), (c + w, c - w), (c + L * 0.0 + w, c - w)], fill=None)
-    for ang in (0, 90):
-        a = math.radians(ang)
-        dx, dy = math.cos(a), math.sin(a)
-        px, py = -dy, dx
-        sd.polygon([(c + dx * L, c + dy * L), (c + px * w, c + py * w),
-                    (c - dx * L, c - dy * L), (c - px * w, c - py * w)], fill=(255, 255, 255, 255))
-    r = int(S * 0.05)
-    sd.ellipse([c - r, c - r, c + r, c + r], fill=(255, 255, 255, 255))
-    img = Image.alpha_composite(img, st)
-    return img.resize((1024, 1024), Image.LANCZOS)
+    img = wordmark(stars(nebula()))
+    m = Image.new("L", (N * 2, N * 2), 0)
+    mg = int(N * 2 * 0.05)
+    ImageDraw.Draw(m).rounded_rectangle([mg, mg, N * 2 - mg, N * 2 - mg], radius=int(N * 2 * 0.225), fill=255)
+    m = m.resize((N, N), Image.LANCZOS)
+    img.putalpha(m)
+    return img
 
 
 def main():
@@ -102,7 +145,7 @@ def main():
                 icon.resize((s, s), Image.LANCZOS).save(iset / f"icon_{s}x{s}.png")
                 icon.resize((s * 2, s * 2), Image.LANCZOS).save(iset / f"icon_{s}x{s}@2x.png")
             subprocess.run(["iconutil", "-c", "icns", str(iset), "-o", str(OUT / "icon.icns")], check=True)
-    print("wrote", [p.name for p in OUT.glob("icon.*")])
+    print("wrote", sorted(p.name for p in OUT.glob("icon.*")))
 
 
 if __name__ == "__main__":
