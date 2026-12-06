@@ -117,7 +117,7 @@ HAS_ASSISTANT=0
 # Written as an `if` for legibility. (`[ -d x ] && VAR=1` also works here --
 # `set -e` does not fire on a failing AND-list in a loop body -- but a reader
 # has to know that to be sure, and this script is one people edit rarely.)
-if [ -d "/Applications/Claude.app" ] || [ -d "/Applications/ChatGPT.app" ]; then
+if [ -d "/Applications/Claude.app" ]; then
     HAS_ASSISTANT=1
 fi
 
@@ -239,11 +239,10 @@ echo ""
 # has no way of discovering that their telescope can be driven by asking.
 if [ "${MCP_REGISTERED:-0}" = "1" ]; then
     if [ "${HAS_ASSISTANT}" -eq 1 ]; then
-        echo "Quit and reopen Claude Desktop or ChatGPT desktop, then say: connect my telescope"
+        echo "Quit and reopen Claude Desktop, then say: connect my telescope"
         echo "(It only notices new tools when it starts.)"
     else
-        echo "Install Claude Desktop (https://claude.ai/download) or ChatGPT desktop"
-        echo "(https://chatgpt.com/download), open it,"
+        echo "Install Claude Desktop from https://claude.ai/download, open it,"
         echo "and say: connect my telescope"
         echo "Your telescope is already configured inside it."
     fi
