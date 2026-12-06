@@ -337,7 +337,6 @@ class ReadOnlyAdminKeyTest(unittest.TestCase):
         for method, path in (
             ("post", "/api/v1/admin/replan"),
             ("post", "/api/v1/admin/ingest"),
-            ("post", "/api/v1/admin/tuning/rollback"),
             ("get", "/api/v1/admin/aavso-batches"),
             ("get", "/api/v1/admin/incidents"),
         ):

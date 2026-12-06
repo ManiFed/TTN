@@ -81,23 +81,6 @@ help:
   openrouter_api_key: ''
   model: anthropic/claude-haiku-4.5
 
-tuning:
-  # Nightly Claude monitor that reviews observing outcomes and adjusts the
-  # scheduler's tunable parameter groups: composite weights, observability
-  # sub-weights, slot-quality weights, and network coordination knobs. The hot
-  # path (ingestion, scoring, scheduling) stays 100% procedural; Claude is
-  # advisory only. Ships OFF — behavior is unchanged until an operator opts in.
-  # See cloud/tuning.py.
-  enabled: false
-  api_key: ''                # blank → falls back to ANTHROPIC_API_KEY env var
-  model: claude-opus-4-8     # latest Opus; set claude-sonnet-4-6 to cut cost
-  lookback_nights: 14        # how many nights of outcomes to summarize
-  max_delta: 0.05            # hard cap on per-run change to any single weight
-  max_delta_coord: 0.15      # hard cap on per-run fractional change to a coord knob
-  min_nights_data: 7         # don't tune until this many nights of data exist
-  min_measurements: 30       # ...and not until this many measurements exist
-  min_change: 0.005          # skip apply/notify if no weight moves more than this
-
 scheduler:
   # Planner selection:
   #   chorus: true            → CHORUS information-theoretic coordinator (CHORUS.md)
@@ -227,104 +210,6 @@ calibration_mesh:
   # Operator-vetted standard fields: [{name,ra_deg,dec_deg,filter,color_span,
   # leverage:[color,airmass],expDur,expCount}]. No field is invented by code.
   standard_fields: []
-
-# Signed disconnected-night bundles. Disabled until a base64-encoded raw
-# Ed25519 private key is supplied through AUTONOMY_SIGNING_KEY.
-autonomy:
-  enabled: false
-  private_key: ${AUTONOMY_SIGNING_KEY}
-  signing_key_id: primary
-  max_items: 50
-  max_exposure_s: 43200
-  max_slews: 50
-  max_storage_bytes: 21474836480
-
-# Dedicated NASA GCN Kafka intake. Credentials are issued at gcn.nasa.gov.
-# Intake may be enabled independently of live dispatch for safe shadow replay.
-gcn:
-  enabled: false
-  run_embedded: false
-  client_id: ${GCN_CLIENT_ID}
-  client_secret: ${GCN_CLIENT_SECRET}
-  domain: gcn.nasa.gov
-  schema_registry: ""
-  heartbeat_stale_s: 120
-  live_dispatch: false
-  observe_unknown_sources: false
-  max_online_node_fraction: 0.20
-  max_node_hours_per_event: 50
-  galaxy_weight_fraction: 0.70
-  task_expiry_hours: 6
-  grb_max_age_hours: 6
-  lvk_min_has_ns: 0.10
-  lvk_max_area_deg2: 2000
-  icecube_min_p_astro: 0.50
-  grb_max_area_deg2: 500
-  frb_max_radius_deg: 0.50
-  default_filter: CV
-  topics:
-    - igwn.gwalert
-    - gcn.notices.icecube.lvk_nu_track_search
-    - gcn.notices.icecube.gold_bronze_track_alerts
-    - gcn.classic.text.FERMI_GBM_ALERT
-    - gcn.classic.text.FERMI_GBM_FLT_POS
-    - gcn.classic.text.FERMI_GBM_GND_POS
-    - gcn.classic.text.FERMI_GBM_FIN_POS
-    - gcn.notices.swift.bat.guano
-    - gcn.classic.text.SWIFT_BAT_GRB_POS_ACK
-    - gcn.notices.chime.frb
-    - gcn.notices.superk.sn_alert
-    - gcn.classic.text.SNEWS
-
-# Asteroid/minor-planet astrometry: link unmatched survey detections into
-# moving-object tracklets, crossmatch against known objects (SkyBoT), and
-# generate MPC-format reports for manual submission once an observatory code
-# is registered.
-mpc:
-  enabled: false                 # gate report generation until an observatory code exists
-  observatory_code: ''           # assigned by MPC after manual site registration
-  observer_name: ''
-  min_detection_snr: 5.0         # floor for keeping an unmatched detection
-  skybot_radius_arcsec: 30
-  link_window_hours: 6           # max time span for one single-night tracklet
-  link_max_field_sep_deg: 2.0    # max sky separation to consider two detections/tracklets co-field
-  min_track_detections: 3        # tracklet must have >=3 points before crossmatch
-  max_fit_residual_arcsec: 5.0   # reject non-linear (spurious) tracks
-  link_retry_hours: 12           # stop retrying an unlinked detection after this
-  detection_retention_days: 30   # prune retired-noise / closed-tracklet detections
-  arc_link_window_days: 14       # max gap between nights to fold into one multi-night arc
-  arc_max_pred_resid_arcsec: 20  # looser than max_fit_residual_arcsec — motion curves over days
-  report_dir: cloud_data/mpc_reports
-  neo_rate_threshold_deg_day: 2.0   # on-sky rate above this → priority='neo_candidate'
-  neo_alert_n_nodes: 2              # dark nodes to urgently re-task on a confirmed-unknown fast mover
-  neo_alert_expires_hours: 1.5      # how long that urgent interrupt stays open
-  comet_extended_fraction: 0.6      # fraction of a tracklet's detections flagged "extended" (see
-                                    # src/photometry.py survey_comet_sharpness_drop) to call it a comet candidate
-  rotation_followup:
-    enabled: false                  # same-night repeat exposures of a confirmed asteroid for a rotation light curve
-    n_visits: 4                     # follow-up exposures after confirmation
-    interval_hours: 1.5             # spacing between visits
-    expires_hours: 0.75             # how long each fired interrupt stays open
-
-# Universal frame ingestion: cloud plate solving for contributed frames.
-# Runs on the solver worker service (astrometry.net index volume). The web
-# fallback (nova.astrometry.net) is for archive frames outside the local index.
-solver:
-  solve_field_path: solve-field
-  search_radius_deg: 15
-  timeout_s: 180
-  web_fallback: false
-  web_api_key: ${ASTROMETRY_API_KEY}
-  web_timeout_s: 300
-
-# Ingestion triage: cheap heuristic gate before the solver spends time. Rejects
-# junk, stretched/non-linear, and star-trailed frames.
-triage:
-  enabled: true
-  min_sources: 8
-  max_saturated_frac: 0.02
-  max_elongation: 1.8
-  max_gradient_ratio: 6.0
 
 logging:
   level: INFO

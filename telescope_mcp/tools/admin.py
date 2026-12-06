@@ -64,30 +64,7 @@ def register(server, client: CloudClient) -> None:
             body["mag"] = mag
         return client.post("/interrupts", body, admin=True)
 
-    @server.tool()
-    def admin_list_events() -> dict:
-        """Alert events the network is currently responding to."""
-        return untrusted(client.get("/admin/events", admin=True),
-                         "cloud event feed (ingested from external alert brokers)")
-
-    @server.tool()
-    def admin_cancel_event(event_id: str, confirm: bool = False) -> dict:
-        """Stop the network responding to one alert event. Requires confirm=true."""
-        require_confirmation(confirm, f"cancel event {event_id}")
-        return client.post(f"/admin/events/{encode_path(event_id)}/cancel", {}, admin=True)
-
     # ── Scoring and calibration ───────────────────────────────────────────
-
-    @server.tool()
-    def admin_tuning() -> dict:
-        """Active target-scoring weights and their tuning history."""
-        return client.get("/admin/tuning", admin=True)
-
-    @server.tool()
-    def admin_rollback_tuning(confirm: bool = False) -> dict:
-        """Restore the previous scoring weights. Requires confirm=true."""
-        require_confirmation(confirm, "roll back the network's scoring weights")
-        return client.post("/admin/tuning/rollback", {}, admin=True)
 
     @server.tool()
     def admin_calibration_models() -> dict:
@@ -134,11 +111,6 @@ def register(server, client: CloudClient) -> None:
     def admin_candidates() -> dict:
         """Discovery candidates awaiting review."""
         return client.get("/admin/candidates", admin=True)
-
-    @server.tool()
-    def admin_asteroid_candidates() -> dict:
-        """Asteroid candidates awaiting review."""
-        return client.get("/admin/asteroid-candidates", admin=True)
 
     @server.tool()
     def admin_update_candidate(candidate_id: int, status: str) -> dict:

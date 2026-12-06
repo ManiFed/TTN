@@ -44,7 +44,7 @@ Event names in use: `node_started`, `emergency_park`, `cloud_disconnect_park`,
 `registration_failed`, `registered`, `cloud_heartbeat_lost`,
 `cloud_heartbeat_restored`, `config_parse_failed`, `config_parse_recovered`,
 `interrupt_rejected`, `host_slept`, `disk_low`, `retention_pruned`.
-Offline-autonomy additions include `clock_skew`, `clock_jump`, and
+Offline-operation events include `clock_skew`, `clock_jump`, and
 `offline_storage_exhausted`.
 
 ### 2. The NodeSupervisor (`src/node_supervisor.py`)

@@ -1,5 +1,8 @@
 # Live Fleet State + Universal Frame Ingestion
 
+> **Note (2026-12-05):** parts of this document describe features that have since
+> been archived. See [docs/ARCHIVED_FEATURES.md](docs/ARCHIVED_FEATURES.md).
+
 Two programs that change what the network *is*, not just what it schedules.
 Both build on CHORUS (see [CHORUS.md](CHORUS.md)) and Open Aperture
 (`cloud/survey.py`) without touching their internals.

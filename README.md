@@ -108,7 +108,7 @@ node_v1-main/
 │   ├── data_pipeline.py  Measurement ingestion, cross-validation, AAVSO batch
 │   ├── nights.py         Night summary generation, notification dispatch
 │   ├── conditions.py     Weather, moon, airmass utilities
-│   ├── tuning.py         Claude-powered weight tuning monitor (observability scoring)
+│   ├── tuning.py         Active scoring and scheduler weights
 │   └── config.yaml       Cloud configuration (fill in AAVSO credentials here)
 │
 ├── cloud_data/          Data files (database, batches, exports)
@@ -164,49 +164,15 @@ node_v1-main/
 
 ### Network Science Expansion
 
-The network now has a safe, staged path to three new operational capabilities:
+A **self-calibrating photometric mesh** learns response-specific zero-point,
+color, extinction, and drift corrections from overlapping stable stars (see
+[docs/NETWORK_SCIENCE_EXPANSION.md](docs/NETWORK_SCIENCE_EXPANSION.md)).
 
-- a **self-calibrating photometric mesh** that learns response-specific
-  zero-point, color, extinction, and drift corrections from overlapping stable
-  stars, validates them in shadow, and preserves immutable raw magnitudes;
-- **global event tiling** for GCN transient notices, including event revisions,
-  retractions, probability-map tiling, depth-aware assignment, and event
-  coverage accounting; and
-- **bounded disconnected-night autonomy**, where a qualified node can execute
-  only a signed, expiring UTC plan with durable restart recovery and
-  idempotent reconciliation.
+**Live fleet state** keeps a second-scale picture of the fleet, with mid-night
+reflow and reflex confirmation (see [LIVE_FLEET.md](LIVE_FLEET.md)).
 
-All three ship behind conservative defaults: calibration application is off,
-autonomy is disabled pending signed-key canaries, and the dedicated GCN worker
-does not live-dispatch to telescopes. The occultation array is explicitly a
-documentation-only future program. See
-[docs/NETWORK_SCIENCE_EXPANSION.md](docs/NETWORK_SCIENCE_EXPANSION.md) for the
-architecture, safeguards, deployment sequence, and operational boundaries.
-
-### Live Fleet State + Universal Frame Ingestion (New Programs)
-Two structural additions on top of CHORUS and Open Aperture — see
-[LIVE_FLEET.md](LIVE_FLEET.md) for full design and status.
-- **Live fleet state** — the network keeps a live, second-scale picture of the
-  fleet (`cloud/live.py` + a dedicated `realtime/` SSE gateway service) instead
-  of learning what happened the next morning. Mid-night **reflow**
-  (`cloud/chorus/reflow.py`) re-values a clouded-out node's remaining targets
-  on other dark nodes by calling CHORUS's own marginal-value function — the
-  optimizer itself is untouched. **Reflex confirmation** (`cloud/reflex.py`)
-  tasks other dark nodes to confirm a just-promoted discovery candidate within
-  seconds instead of waiting for the next replan.
-- **Universal frame ingestion** — any FITS frame, from any camera, live or
-  archival, can become survey science. The cloud now plate-solves contributed
-  frames that arrive without a WCS (`src/plate_solve.py`, `cloud/solver.py`),
-  runs a staged triage → solve → extract → ingest pipeline
-  (`cloud/ingest_worker.py`), and a lightweight **companion** watcher mode
-  (`src/companion.py`) turns any astrophotographer's output folder into a
-  feed. Archive frames route through a retrospective path
-  (`retro_discoveries`) that enriches baselines without ever firing a live
-  alert.
-- Reflow ships disabled (`scheduler.reflow: false`); reflex confirmation is
-  enabled by default. Both are fully tested — see `tests/test_live_fleet_cloud.py`,
-  `tests/test_reflow_reflex.py`, `tests/test_ingest_worker.py`,
-  `tests/test_triage.py`, `tests/test_historical.py`.
+Some earlier programs have been archived; see
+[docs/ARCHIVED_FEATURES.md](docs/ARCHIVED_FEATURES.md).
 
 ### Member App (Flutter) — Major Progress
 - **App redesign wired to real backend data**
@@ -247,14 +213,6 @@ Two structural additions on top of CHORUS and Open Aperture — see
   - `cloud_data/aavso_batches/` — Generated submission files
   - `scripts/seed_demo.py` — Demo data generator for testing (23 nodes across 14 countries)
 
-### Claude Weight-Tuning Monitor (New Feature)
-- **`cloud/tuning.py`** — Nightly advisory monitor that reads observation outcomes and proposes adjustments to observability scoring weights
-  - **Hot path unchanged** — alert ingestion, scoring, and planning remain 100% procedural
-  - **Opt-in** — controlled by `tuning.enabled` in `cloud/config.yaml`
-  - **Audited** — every weight change is logged with reasoning and can be rolled back
-  - Requires `ANTHROPIC_API_KEY` environment variable when enabled
-  - See [Weight Tuning Monitor](#weight-tuning-monitor--claude-powered-observability-optimization) section for full documentation
-
 ### Database Schema Extensions
 - New `tuning_state` table — stores live observability weights
 - New `weight_history` table — audit trail of all scoring weight changes
@@ -266,9 +224,6 @@ Two structural additions on top of CHORUS and Open Aperture — see
 - All alert sources now use modern auth patterns
 
 ### Other Updates
-- `requirements.txt` — added `anthropic>=0.92` (optional, lazy-loaded)
-- Admin CLI (`scripts/manage.py`) — added tuning monitoring support
-- API server (`cloud/server.py`) — new tuning endpoints (`GET /api/v1/admin/tuning`, `POST /api/v1/admin/tuning/rollback`)
 
 ---
 
@@ -445,11 +400,6 @@ node configurations need the same `cloud.heartbeat_fast_interval: 30` change.
 This reduces live status update frequency to every 30 seconds; plan and
 interrupt signals still arrive over the event stream.
 
-Check Railway's per-service usage before changing the other services. The GCN
-consumer and solver worker are separate always-on processes; stop either only
-if its corresponding alert or frame-solving feature is not needed. The API
-and database are still required.
-
 ```bash
 # 1. Clone and set up
 git clone https://github.com/telescopenet/node_v1 && cd node_v1-main
@@ -503,15 +453,10 @@ control. Object catalog, config editor, logs, and API endpoints are all live.
 cd cloud/
 pip install flask pyyaml requests
 
-# Optional: enable Claude weight tuning (requires ANTHROPIC_API_KEY env var)
-export ANTHROPIC_API_KEY="sk-..."
-pip install anthropic
-
 # Edit cloud/config.yaml:
 #   aavso.observer_code: MXXX
 #   aavso.username / aavso.password
 #   server.admin_key
-#   tuning.enabled: true  (optional, defaults to false)
 
 python3 -m cloud.main
 # API: http://localhost:8800
@@ -686,76 +631,7 @@ The scoring engine is built on **six observability sub-weights** that balance ho
 }
 ```
 
-By default these are **static**. When `tuning.enabled: true` in `cloud/config.yaml`, a nightly monitor wakes after maintenance and:
-
-1. **Gathers evidence** from the last N nights of observations
-   - Measures ingested, quality flags, AAVSO acceptance rate
-   - Correlates outcomes with the factors above
-   - Identifies which weights may be misaligned
-
-2. **Proposes adjustments** (Claude API call)
-   - Reads the evidence brief + current weights
-   - Returns proposed values for each sub-weight
-   - Reasoning is logged but not applied automatically
-
-3. **Applies with safeguards** (procedural)
-   - Clamps each weight to ±5% change per night (trust-region limit)
-   - Renormalizes to sum 1.0
-   - Persists to the database with full audit trail
-   - Notifies admins via the API if changes exceed 2% on any weight
-
-The **hot path** (alert ingestion, scoring, planning) remains 100% procedural — no Claude calls, no latency added. Scoring reads live weights from `tuning_state` table on every run via `scoring.score_all()`, so a change takes effect on the next rescore with no restart.
-
-**Key points:**
-- Only the advisory monitor calls Claude; schedulers and scorers use fixed formulas
-- Tuning is **opt-in** and ships disabled; behavior is identical to static weights when disabled
-- All weight changes are audited in `weight_history` table — rollback is a single API call
-- Configuration lives in both `config.yaml` (seed values) and the database (live values)
-
-### Tuning Configuration
-
-```yaml
-tuning:
-  enabled: false                    # set true to enable Claude-powered tuning
-  model: claude-opus-4-8            # Claude model for proposals (impacts cost/latency)
-  lookback_days: 14                 # analyze the last N nights for evidence
-  max_delta_per_night: 0.05         # trust-region clamp (±5% per weight per night)
-  min_nights_for_tuning: 7          # don't tune until ≥ 7 nights of data exist
-  min_measurements: 30              # require ≥ 30 measurements to tune
-  min_weight_change: 0.005          # skip notify if no weight moves > 0.5%
-
-# Seed values — used as defaults if tuning is disabled or on fresh install
-scoring:
-  observability_weights:
-    light_pollution: 0.20
-    weather: 0.25
-    moon: 0.15
-    airmass: 0.15
-    window: 0.15
-    telescope: 0.10
-```
-
-### Monitoring the Tuning Monitor
-
-```bash
-# Check current live weights
-curl -H "X-Admin-Key: your-admin-key" \
-     https://api.thetelescope.net/api/v1/admin/tuning
-
-# Response:
-# {
-#   "active_weights": { … },
-#   "last_tuning_run": "2026-06-15T02:30:00Z",
-#   "weight_history": [ … ],
-#   "recent_changes": [ … ]
-# }
-
-# Rollback to a prior weight set (manual safety valve)
-curl -X POST -H "X-Admin-Key: your-admin-key" \
-     -H "Content-Type: application/json" \
-     -d '{"rollback_to_id": 5}' \
-     https://api.thetelescope.net/api/v1/admin/tuning/rollback
-```
+Config seeds these values; a row in the `tuning_state` table overrides them.
 
 ---
 
@@ -864,8 +740,6 @@ sudo bash build/linux/install.sh --code BS-2026-XXXXXXXX
 | POST | `/api/v1/admin/ingest` | Trigger alert ingestion + scoring |
 | POST | `/api/v1/admin/replan` | Trigger rescoring + plan regeneration |
 | POST | `/api/v1/interrupts` | Broadcast a high-priority target interrupt to nodes |
-| GET | `/api/v1/admin/tuning` | Get current active weights, history, and last run timestamp |
-| POST | `/api/v1/admin/tuning/rollback` | Rollback to a previous weight set by history ID |
 
 ---
 
@@ -955,7 +829,6 @@ cloud/ (Flask, port 8800)
   │   alert-ingest → scoring → (optionally) replan  every 60 min
   │   replan                                         every 120 min
   │   aavso-batch                                    every 360 min
-  │   weight-tuning (Claude advisory monitor)        daily
   │   maintenance (image pruning, night summaries,   daily
   │                performance refresh, LP refresh)
   │
@@ -966,8 +839,7 @@ cloud/ (Flask, port 8800)
   │   performance → what it has actually delivered to AAVSO
   │   reliability_score → multiplier on every (target, node) score pair
   │
-  └─ tuning_state + weight_history tables (when tuning enabled)
-      active observability sub-weights, audit trail of all changes
+  └─ tuning_state table
 ```
 
 ---
@@ -984,23 +856,6 @@ cloud:
   # There is no activation code — do not add one.
   auto_run_plans: true     # automatically execute observation plans from the cloud
 ```
-
-### Tuning (Claude weight monitor — requires Anthropic API key in environment)
-
-**Note:** See [Weight Tuning Monitor](#weight-tuning-monitor--claude-powered-observability-optimization) section above for detailed documentation.
-
-```yaml
-tuning:
-  enabled: false                    # set true to enable Claude-powered observability weight tuning
-  model: claude-opus-4-8            # Claude model for advisory proposals
-  lookback_days: 14                 # analyze the last N nights of observations
-  max_delta_per_night: 0.05         # clamp changes to ±5% per weight per night
-  min_nights_for_tuning: 7          # require ≥ 7 nights of historical data
-  min_measurements: 30              # require ≥ 30 measurements to enable tuning
-  min_weight_change: 0.005          # skip notifications if max change < 0.5%
-```
-
-**Environment variable:** `ANTHROPIC_API_KEY` must be set for tuning to function.
 
 ### Photometry
 
@@ -1139,23 +994,6 @@ Non-fatal — no cover calibrator device is configured at ALPACA index 0. Suppre
 - `observer.latitude` and `observer.longitude` must be non-zero
 - At mid-latitudes in summer the sun may not reach −18° — try `dawn_type: nautical`
 
-### Weight-tuning monitor not running
-- Check that `ANTHROPIC_API_KEY` is set in the environment: `echo $ANTHROPIC_API_KEY`
-- Verify `tuning.enabled: true` in `cloud/config.yaml`
-- Tuning is a daily task — runs during the maintenance window, typically 2–3 AM UTC
-- Check cloud server logs: `cloud.tuning` logger will show evidence gathered and Claude responses
-- Insufficient data: tuning requires at least `min_measurements` (default 30) and `min_nights_for_tuning` (default 7) of observations
-
-### Weight changes seem to have no effect on plan
-- Plans are built during the `replan` loop (every 120 min); a weight change takes effect on the **next** replan, not retroactively
-- To see weights take effect immediately, trigger a manual rescore: `curl -X POST -H "X-Admin-Key: ..." http://localhost:8800/api/v1/admin/replan`
-- Check the `GET /api/v1/admin/tuning` response to confirm weights were actually updated
-
-### Claude API errors during tuning
-- **429 (rate limited):** reduce frequency by increasing `tuning.lookback_days` or temporarily disabling
-- **401 (auth failed):** verify `ANTHROPIC_API_KEY` is correct and has quota remaining
-- **Content policy violations:** evidence brief triggers a refusal (rare); tuning skips apply and notifies in logs
-
 ---
 
 ## Technology Stack
@@ -1168,7 +1006,6 @@ Non-fatal — no cover calibrator device is configured at ALPACA index 0. Suppre
 | Image stacking | NumPy + RANSAC | Sub-pixel alignment, no external binaries |
 | Photometry | astropy + custom aperture code | Differential against AAVSO/Gaia comp stars |
 | Cloud server | Python / Flask | Upgrade to FastAPI + async at Phase 2 scale |
-| Scoring weights | Claude API (opt-in) | Advisory monitor for observability tuning; hot path stays procedural |
 | Database | SQLite (WAL mode) | Zero-config; migrate to Postgres at ~50 nodes |
 | Member auth | PBKDF2-SHA256 + bearer tokens | 260K rounds, per-user salt, hashed token storage |
 | Sleep prevention | OS-native APIs | `SetThreadExecutionState` (Win), `caffeinate` (Mac), `systemd-inhibit` (Linux) |

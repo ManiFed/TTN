@@ -1,5 +1,8 @@
 # Algorithm Improvement Plan — CrowdSky Merge & Science Portfolio Diversification
 
+> **Note (2026-12-05):** parts of this document describe features that have since
+> been archived. See [ARCHIVED_FEATURES.md](ARCHIVED_FEATURES.md).
+
 > Context: we are merging databases with CrowdSky / CrowdSci (University of
 > Vienna, WWTF grant 10.47379/DARE25064). AAVSO submission ends. CrowdSci's
 > broker today is exoplanet/EB-heavy (eclipsing_binary: ~28,800 targets,
