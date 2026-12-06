@@ -578,6 +578,15 @@ generate pinned time-series opportunities per sub-window.
    (lazy evaluation is exact under submodularity), update r_u ledgers,
    node occupancy, capacity; else re-key and push back.
 3. Stop when Δ_best < ε or occupancy/capacity exhausted.
+3b. Exact re-pointing (assign._improve): the greedy fixes each pointing
+   before it knows what later pointings will cover, so every placement is
+   lifted out and replaced by the best alternative given all the others —
+   same target on any node/slot/variant, or another target on the same
+   node where it needs that time or the node is capped — only when Φ
+   strictly rises.  Exact and cheap because Φ decomposes per target (each
+   cell belongs to one target) plus the per-node exploration term; scanned
+   branch-and-bound on base-residual upper bounds.  Deterministic, wall-
+   clock independent, then a greedy top-up into anything it freed.
 4. Deterministic seeded local search (same budget contract as today's
    local_search_ms): relocate / swap / drop-add moves accepted on exact
    Φ recomputation — kept because interval-packing constraints can strand
@@ -887,7 +896,8 @@ else got worse.
   10³ nodes × 10³ targets.
 - **Approximation quality:** Φ is monotone submodular → lazy greedy is exact
   greedy; near-optimality per submodular-maximization theory over the
-  packing constraints; the seeded local search only improves, never regresses
+  packing constraints; exact re-pointing and the seeded local search only
+  improve, never regress
   (same "never worse than greedy" contract as today's annealer).
 - **Cold starts and gaps:** unknown specs → Seestar-anchored defaults from
   `derive_params`; no forecast → site climatology; new target class → generic

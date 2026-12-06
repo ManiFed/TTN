@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -14,7 +15,13 @@ from typing import Callable, Optional
 import numpy as np
 from astropy.io import fits
 
+from .solver_path import resolve_solver
+
 SCHEMA_VERSION = 1
+
+def _solver_available(solver: str) -> bool:
+    """Is the configured solver reachable from this process?"""
+    return resolve_solver(solver) is not None
 
 
 def _utc_now() -> str:
@@ -142,7 +149,7 @@ class CommissioningManager:
             if solver_type == "astrometry"
             else phot_cfg.get("astap_path", "astap")
         )
-        solver_ok = Path(solver).expanduser().is_file() or shutil.which(solver) is not None
+        solver_ok = _solver_available(solver)
         free_gb = shutil.disk_usage(Path.cwd()).free / (1024 ** 3)
         specs = self._telescope_specs() or {}
 

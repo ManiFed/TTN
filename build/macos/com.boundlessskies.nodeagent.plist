@@ -61,12 +61,20 @@
     </dict>
 
     <!--
-        Power management: prevent idle sleep while the service is running.
-        The node agent also calls caffeinate internally via sleep_prevention.py,
-        but this assertion provides a belt-and-suspenders guarantee even if the
-        Python process can't find caffeinate.
+        Power management is handled by the node agent itself, which launches
+        `caffeinate -s -w <pid>` internally (see sleep_prevention.py) -- that
+        alone is sufficient and doesn't require anything here.
+
+        Deliberately NOT setting ProcessType=Background: confirmed live
+        tonight that it silently breaks real-time device connectivity. The
+        exact same binary, same config, same network, connected to a Seestar
+        instantly when run directly, but consistently failed to connect when
+        launchd ran it with ProcessType=Background -- macOS puts
+        Background-class processes in a lower network QoS band, which
+        throttles/delays even local-network traffic (the ALPACA connection to
+        the telescope) enough to make it fail outright on anything but a
+        strong WiFi signal. Not worth the sleep-prevention belt-and-suspenders
+        this key was added for.
     -->
-    <key>ProcessType</key>
-    <string>Background</string>
 </dict>
 </plist>

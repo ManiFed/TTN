@@ -94,7 +94,9 @@ scheduler:
   chorus: true
   chorus_shadow: false
   network_optimizer: false # CHORUS is the live planner
-  local_search_ms: 1500    # annealing refinement budget per network run
+  local_search_ms: 1500    # legacy optimizer's annealing budget (rollback path)
+  chorus_local_search_ms: 0  # CHORUS random-search budget; 0 = off (exact
+                             # re-pointing already covers it — see assign._improve)
   replan_interval_minutes: 120
   # Live fleet: mid-night reflow. When a node clouds out/drops offline with
   # unexecuted plan items, re-value them on currently-dark nodes (reusing

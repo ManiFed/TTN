@@ -136,7 +136,13 @@ def _plan(config: dict, nodes: list, save: bool = True,
             target_types[tid] = "EXOPLANET"
 
     seed = int(span_t0.strftime("%Y%m%d"))
-    budget_ms = float(config.get("scheduler", {}).get("local_search_ms", 1500))
+    # CHORUS's own Metropolis budget, separate from the legacy optimizer's
+    # local_search_ms.  Default 0: the deterministic exact re-pointing pass in
+    # assign() captures what the random search used to look for (+0.035 Φ of
+    # ~876 over 21 sim nights for ~1.5 s/night, and it slightly lowered the
+    # filled night's value), so the random search is off unless re-enabled.
+    budget_ms = float(config.get("scheduler", {})
+                      .get("chorus_local_search_ms", 0))
     placements, residuals, stats = assign_mod.assign(
         contexts, opps_by_node, cells_by_target, ch,
         seed=seed, local_search_ms=budget_ms)

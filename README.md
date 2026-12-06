@@ -37,6 +37,10 @@ See `SIMULATION.md` (model + assumptions + how to run) and
 
 ## Beta-node readiness
 
+For a complete captured-night review and local submission drafts, see
+[First observing night](docs/validation/FIRST_NIGHT.md). A hardware-free rehearsal
+is available with `python3 scripts/review_night.py --synthetic --out cloud_data/night-rehearsal`.
+
 ```bash
 make preflight        # read-only node/config/cloud/storage readiness check
 make preflight-active # same, but actually authenticates to the cloud, writes
@@ -119,7 +123,7 @@ node_v1-main/
 │   ├── tour.html         Interactive founding network experience (main site)
 │   └── README.md         Website documentation and API integration guide
 │
-├── app/                 Flutter desktop member app — the only member app (macOS, Windows, Linux, Raspberry Pi OS)
+├── app/                 Flutter desktop member app — the only member app (macOS only for now)
 │   ├── lib/              Screens (dashboard, observations, help/AI chat, nodes, notifications, more), API client, state, Aladin widgets
 │   ├── pubspec.yaml
 │   └── README.md         App build and accessibility notes
@@ -526,7 +530,7 @@ Then refresh your browser and watch the stats, map, and light curve populate.
 ## Member App (`app/`) — Flutter Desktop Member Experience
 
 The Flutter **desktop** app is *the* place members control a telescope — the only
-member application, on macOS, Windows, and Linux/Raspberry Pi OS. It provides
+member application, currently on macOS only. It provides
 telescope status, observation history, night summaries, an AI help assistant,
 science program suggestions, and push notifications. Designed with strong
 accessibility principles (large text, haptics, audio descriptions, screen reader
@@ -566,7 +570,7 @@ flutter run --dart-define=BS_API_BASE=http://localhost:8800
 # For a real device on same LAN: use your host IP instead of localhost
 ```
 
-**Desktop builds:** `flutter build macos`, `flutter build windows`, or `flutter build linux`.
+**Desktop build:** `flutter build macos`.
 
 See `app/README.md` for full setup, accessibility notes, and API contract details.
 
@@ -662,33 +666,18 @@ python3 build/build.py
 python3 build/build.py --bundle-only
 
 # Outputs:
-#   Windows  → dist/TelescopeNetNode-Setup.exe   (requires NSIS + NSSM on PATH)
 #   macOS    → dist/TelescopeNetNode-X.Y.Z.pkg
-#   Linux    → dist/TelescopeNetNode-linux-x86_64
 ```
 
-**Windows (NSIS + NSSM)**
-- Writes `config.yaml` from the template; no code to enter — the member links the
-  telescope from the desktop app after install
-- Registers the agent as a Windows service via NSSM; auto-starts at boot
-- Calls `powercfg /change standby-timeout-ac 0` to disable AC idle sleep
+Only macOS is supported for the time being. The Windows (`build/windows/`) and
+Linux (`build/linux/`) installer scripts are kept but are not built, released,
+or supported.
 
 **macOS (.pkg)**
 - Installs to `/Applications/TelescopeNetNode/`
 - Installs a launchd plist → `/Library/LaunchDaemons/` (auto-start at boot)
 - Calls `pmset -c sleep 0` to disable AC idle sleep
 - Data: `/Library/Application Support/TelescopeNet/NodeAgent/`
-
-**Linux (systemd)**
-```bash
-# One-line install
-curl -sSL https://telescopenet.org/install.sh | sudo bash --code BS-2026-XXXXXXXX
-
-# Or manually
-sudo bash build/linux/install.sh --code BS-2026-XXXXXXXX
-```
-- Creates `telescopenet` service user; installs systemd unit; enables at boot
-- Masks `sleep.target`, `suspend.target`, `hibernate.target`, `hybrid-sleep.target`
 
 ---
 
@@ -1000,7 +989,7 @@ Non-fatal — no cover calibrator device is configured at ALPACA index 0. Suppre
 
 | Layer | Technology | Notes |
 |-------|-----------|-------|
-| Node Agent | Python 3.10+ / Flask | Runs Windows, macOS, Linux; pip only |
+| Node Agent | Python 3.10+ / Flask | Supported on macOS only for now; pip only |
 | Telescope control | ALPACA REST — Seestar's native server (Station mode) or [seestar_alp](https://github.com/smart-underworld/seestar_alp) | Vendor-neutral; node agent is a pure ALPACA client either way |
 | Plate solving | ASTAP + D05/D20/D50/D80 catalogue | Fast, offline, accurate on Seestar images |
 | Image stacking | NumPy + RANSAC | Sub-pixel alignment, no external binaries |
@@ -1008,10 +997,10 @@ Non-fatal — no cover calibrator device is configured at ALPACA index 0. Suppre
 | Cloud server | Python / Flask | Upgrade to FastAPI + async at Phase 2 scale |
 | Database | SQLite (WAL mode) | Zero-config; migrate to Postgres at ~50 nodes |
 | Member auth | PBKDF2-SHA256 + bearer tokens | 260K rounds, per-user salt, hashed token storage |
-| Sleep prevention | OS-native APIs | `SetThreadExecutionState` (Win), `caffeinate` (Mac), `systemd-inhibit` (Linux) |
-| Packaging | PyInstaller one-file | NSIS (Win), pkgbuild/productbuild (Mac), systemd install.sh (Linux) |
+| Sleep prevention | OS-native APIs | `caffeinate` (Mac) |
+| Packaging | PyInstaller one-file | pkgbuild/productbuild (Mac) |
 | Marketing site | HTML/CSS/JavaScript (static) | `tour.html` — interactive scrollytelling, Aladin Lite sky vis, live API data |
-| Member app | Flutter / Dart (macOS, Windows, Linux, Raspberry Pi OS) | Real backend integration, AI Help assistant, TTS, and strong accessibility focus |
+| Member app | Flutter / Dart (macOS) | Real backend integration, AI Help assistant, TTS, and strong accessibility focus |
 | AI member support | OpenRouter (Claude Haiku) | Rate-limited chat in-app; queues safe config patches for node agents |
 
 ---

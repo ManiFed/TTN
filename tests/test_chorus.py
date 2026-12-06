@@ -540,6 +540,96 @@ class EmergentCoordinationTest(unittest.TestCase):
         self.assertEqual(stats["n_filler"], 0)
 
 
+# ── Exact re-pointing: each greedy decision revisited against the others ──────
+
+def _span_cell(target_id, idx, s0, s1, nu):
+    return InfoCell(cell_id=f"{target_id}:time:{idx}", target_id=target_id,
+                    kind="time", nu=nu, sigma_ref=0.05, residual=1.0,
+                    t0=BASE + timedelta(minutes=STEP_MIN * s0),
+                    t1=BASE + timedelta(minutes=STEP_MIN * s1))
+
+
+class RepointTest(unittest.TestCase):
+    def test_repoint_fixes_greedy_myopia(self):
+        # One target, an early cell (worth 1.0) and a late one (0.6).  Node A
+        # (clear sky) can observe either; node B (hazier) only the early one.
+        # The greedy grabs A@early first, which leaves B only a near-worthless
+        # repeat of the same cell.  Re-pointing moves A to the late cell so
+        # each node captures a different cell.
+        contexts = {"A": _ctx("A", 1), "B": _ctx("B", 1)}
+        cell_map = {"T": [_span_cell("T", 0, 0, 8, 1.0),
+                          _span_cell("T", 1, 8, 16, 0.6)]}
+        opps = {"A": [_opp("A", "T", p_sky=0.95, slots=(2, 14))],
+                "B": [_opp("B", "T", p_sky=0.70, slots=(2,))]}
+        params = _params(kernel_time_scale_h=0.5, filler_min_marginal=0.0)
+        placements, _, stats = _run(contexts, opps, cell_map, params=params)
+        where = {p.node_id: p.slot for p in placements}
+        self.assertEqual(where, {"A": 14, "B": 2})
+        self.assertGreater(stats["improved_phi"], stats["greedy_phi"] + 0.05)
+        self.assertGreaterEqual(stats["repoint_moves"], 1)
+
+    def _random_instance(self, seed):
+        import random
+        rng = random.Random(seed)
+        contexts = {n: _ctx(n, max_targets=rng.randint(1, 3))
+                    for n in ("A", "B", "C")}
+        cell_map = {}
+        for i in range(6):
+            t = f"t{i}"
+            cuts = sorted(rng.sample(range(1, N_SLOTS), 2))
+            bounds = [0] + cuts + [N_SLOTS]
+            cell_map[t] = [_span_cell(t, k, bounds[k], bounds[k + 1],
+                                      rng.uniform(0.2, 1.0))
+                           for k in range(3)]
+        # explore is a per-node ledger quantity, shared by all its opps.
+        explore = {n: rng.uniform(0.0, 0.3) for n in contexts}
+        opps = {n: [_opp(n, f"t{i}", p_sky=rng.uniform(0.3, 0.95),
+                         sigma=rng.uniform(0.01, 0.06),
+                         explore=explore[n],
+                         slots=tuple(sorted(rng.sample(range(N_SLOTS), 4))))
+                    for i in range(6)]
+                for n in contexts}
+        return contexts, opps, cell_map
+
+    def test_target_decomposition_sums_to_phi(self):
+        for seed in range(5):
+            contexts, opps, cell_map = self._random_instance(seed)
+            params = _params(kernel_time_scale_h=1.0, filler_min_marginal=0.0)
+            placements, _, _ = _run(contexts, opps, cell_map, params=params)
+
+            def corr(a, b):
+                return assign.weather_corr_factor(a, b, contexts, params)
+            by_t = {}
+            for p in placements:
+                by_t.setdefault(p.opp.target_id, []).append(p)
+            total = sum(assign._target_value(pls, cell_map[t], contexts,
+                                             params, None, corr)
+                        for t, pls in by_t.items())
+            beta = params["exploration_beta"]
+            for nid in contexts:
+                mine = [p for p in placements if p.node_id == nid]
+                if mine:
+                    total += (beta * mine[0].opp.explore * 2.0
+                              * (1.0 - 0.5 ** len(mine)))
+            self.assertAlmostEqual(
+                total, assign.phi(placements, cell_map, contexts, params),
+                places=9)
+
+    def test_repoint_never_regresses_and_stays_feasible(self):
+        for seed in range(25):
+            contexts, opps, cell_map = self._random_instance(seed)
+            params = _params(kernel_time_scale_h=1.0, filler_min_marginal=0.0,
+                             max_obs_per_target=2.0)
+            placements, _, stats = _run(contexts, opps, cell_map,
+                                        params=params)
+            self.assertGreaterEqual(stats["improved_phi"],
+                                    stats["greedy_phi"] - 1e-9, seed)
+            self.assertTrue(assign._feasible(placements, contexts, 2), seed)
+            self.assertAlmostEqual(
+                stats["final_phi"],
+                assign.phi(placements, cell_map, contexts, params), places=3)
+
+
 # ── Night filler: dark time is never left unassigned ──────────────────────────
 
 class NightFillerTest(unittest.TestCase):

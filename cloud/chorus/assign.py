@@ -114,6 +114,27 @@ def touches(opp: ChorusOpportunity, slot: int, ctx, cell_list: list,
     return out
 
 
+def _touches_cached(cache: Optional[dict], opp: ChorusOpportunity, slot: int,
+                    ctx, cell_list: list, params: dict) -> list:
+    """touches() memoized for the lifetime of one solve.
+
+    A placement's cell geometry depends only on (opportunity, slot, params) —
+    never on the residual ledger — yet the lazy greedy re-evaluates the same
+    (opp, slot) pairs many times (every heap re-pop scans all of an opp's
+    slots, and the filler pass and Φ recomputations repeat the work).  The
+    kernel evaluation behind touches() was ~80% of solve time.  Keyed by
+    id(opp): callers own the cache and keep the opportunities alive for its
+    whole lifetime, and a cache is never shared across param sets."""
+    if cache is None:
+        return touches(opp, slot, ctx, cell_list, params)
+    key = (id(opp), slot)
+    tl = cache.get(key)
+    if tl is None:
+        tl = touches(opp, slot, ctx, cell_list, params)
+        cache[key] = tl
+    return tl
+
+
 def delivery_p(opp: ChorusOpportunity, slot: int) -> float:
     se = opp.slots[slot]
     return max(0.0, min(1.0, se.p_sky * opp.p_exec * opp.p_accept))
@@ -196,6 +217,17 @@ class _State:
         self.site_touched: dict = {}       # cell_id -> set(node_id)
         self.placed_keys: set = set()
         self.placements: list = []
+        self.touch_cache: dict = {}        # (id(opp), slot) -> touches
+        self._corr_cache: dict = {}        # (node_a, node_b) -> factor
+
+    def corr(self, node_a: str, node_b: str) -> float:
+        """weather_corr_factor memoized per node pair (pure in contexts/params)."""
+        key = (node_a, node_b)
+        f = self._corr_cache.get(key)
+        if f is None:
+            f = weather_corr_factor(node_a, node_b, self.contexts, self.params)
+            self._corr_cache[key] = f
+        return f
 
     def slots_free(self, node_id: str, slot: int, need: int) -> bool:
         f = self.free[node_id]
@@ -215,8 +247,7 @@ class _State:
             eff = p.p * rho
             others = self.site_touched.get(cell.cell_id)
             if others:
-                eff *= min(weather_corr_factor(p.node_id, o, self.contexts, self.params)
-                          for o in others)
+                eff *= min(self.corr(p.node_id, o) for o in others)
             self.R[cell.cell_id] *= (1.0 - eff)
             self.site_touched.setdefault(cell.cell_id, set()).add(p.node_id)
 
@@ -227,8 +258,14 @@ def marginal(opp: ChorusOpportunity, slot: int, state: _State,
     with the same-site weather-correlation cap, plus the exploration bonus.
     Returns (value, touches)."""
     ctx = state.contexts[opp.node_id]
-    tl = touches(opp, slot, ctx, cells_by_target.get(opp.target_id, []), params)
+    tl = _touches_cached(state.touch_cache, opp, slot, ctx,
+                         cells_by_target.get(opp.target_id, []), params)
     p = delivery_p(opp, slot)
+    if params is state.params:
+        corr = state.corr
+    else:
+        def corr(a, b):
+            return weather_corr_factor(a, b, state.contexts, params)
     gain = 0.0
     for cell, rho in tl:
         contrib = cell.nu * state.R.get(cell.cell_id, 1.0) * p * rho
@@ -236,8 +273,7 @@ def marginal(opp: ChorusOpportunity, slot: int, state: _State,
         if others:
             # A weather-correlated repeat (same node, or a close-enough one)
             # cannot harvest weather-survival (§4.3).
-            contrib *= min(weather_corr_factor(opp.node_id, o, state.contexts, params)
-                          for o in others)
+            contrib *= min(corr(opp.node_id, o) for o in others)
         gain += contrib
     beta = float(params.get("exploration_beta", 0.15))
     k = state.node_count[opp.node_id]
@@ -259,9 +295,10 @@ def best_slot(opp: ChorusOpportunity, state: _State, cells_by_target: dict,
 
 
 def optimistic_value(opp: ChorusOpportunity, cells_by_target: dict,
-                     params: dict, ctx) -> float:
+                     params: dict, ctx, cache: Optional[dict] = None) -> float:
     """Upper bound on Δ (all residuals 1, best slot, no occupancy) — the lazy
-    heap's initial key and the generation-time prefilter."""
+    heap's initial key and the generation-time prefilter.  `cache` is an
+    optional touch cache (see _touches_cached)."""
     cell_list = cells_by_target.get(opp.target_id, [])
     if not cell_list or not opp.slots:
         return 0.0
@@ -271,7 +308,8 @@ def optimistic_value(opp: ChorusOpportunity, cells_by_target: dict,
         if p <= 0:
             continue
         v = sum(cell.nu * max(0.0, min(1.0, cell.residual)) * p * rho
-                for cell, rho in touches(opp, s, ctx, cell_list, params))
+                for cell, rho in _touches_cached(cache, opp, s, ctx,
+                                                 cell_list, params))
         if v > best:
             best = v
     beta = float(params.get("exploration_beta", 0.15))
@@ -281,9 +319,10 @@ def optimistic_value(opp: ChorusOpportunity, cells_by_target: dict,
 # ── Φ (for stats and the local search) ────────────────────────────────────────
 
 def phi(placements: list, cells_by_target: dict, contexts: dict,
-        params: dict) -> float:
+        params: dict, cache: Optional[dict] = None) -> float:
     """Order-independent expected captured value of an assignment, recomputed
-    from scratch (used by telemetry and local-search move evaluation)."""
+    from scratch (used by telemetry and local-search move evaluation).
+    `cache` is an optional touch cache (see _touches_cached)."""
     R: dict = {}
     base: dict = {}
     for cl in cells_by_target.values():
@@ -298,8 +337,8 @@ def phi(placements: list, cells_by_target: dict, contexts: dict,
                      key=lambda p: (p.node_id, p.slot, p.opp.target_id))
     for p in ordered:
         ctx = contexts[p.node_id]
-        tl = touches(p.opp, p.slot, ctx,
-                     cells_by_target.get(p.opp.target_id, []), params)
+        tl = _touches_cached(cache, p.opp, p.slot, ctx,
+                             cells_by_target.get(p.opp.target_id, []), params)
         pr = delivery_p(p.opp, p.slot)
         for cell, rho in tl:
             eff = pr * rho
@@ -329,28 +368,91 @@ def assign(contexts: dict, opps_by_node: dict, cells_by_target: dict,
            local_search_ms: float = 1500.0) -> tuple:
     """Fleet-wide assignment maximizing Φ.  Returns (placements, R, stats).
 
-    Lazy greedy: a max-heap of optimistic marginals; each pop is re-evaluated
-    exactly against the current residual ledger and committed only if it still
-    beats the next key (exact under submodularity — marginals only shrink).
-    Then a seeded Metropolis local search relocates/drops/adds within the
-    time budget, keeping the best Φ seen.
+    1. Lazy greedy: a max-heap of optimistic marginals; each pop is
+       re-evaluated exactly against the current residual ledger and committed
+       only if it still beats the next key (exact under submodularity —
+       marginals only shrink).
+    2. Exact re-pointing (_improve): the greedy fixes each pointing before it
+       knows what later pointings will cover, so every placement is revisited
+       against the final ledger — moved to a better slot, handed to a better
+       node, or swapped for a better target — whenever that strictly raises Φ.
+       Deterministic; runs regardless of the wall-clock budget.
+    3. Greedy top-up into whatever the re-pointing freed.
+    4. Optional seeded Metropolis within `local_search_ms` (never worse).
+    5. Night fill (fill_night), then one more count-preserving re-pointing
+       pass over the whole filled night.
     """
     eps = float(params.get("min_marginal", 0.02))
     max_per_target = max(1, int(float(params.get("max_obs_per_target", 4))))
     state = _State(contexts, cells_by_target,
                    float(params.get("same_site_repeat_factor", 0.25)), params=params)
+    cache = state.touch_cache          # shared by every phase of this solve
 
+    _greedy(state, opps_by_node, cells_by_target, params, eps, max_per_target)
+    greedy_phi = phi(state.placements, cells_by_target, contexts, params, cache)
+
+    improved, n_moves = _improve(state.placements, contexts, opps_by_node,
+                                 cells_by_target, params, max_per_target, cache)
+    if n_moves:
+        state = replay(contexts, cells_by_target, improved, params, cache=cache)
+        _greedy(state, opps_by_node, cells_by_target, params, eps,
+                max_per_target)
+    improved_phi = phi(state.placements, cells_by_target, contexts, params,
+                       cache)
+    best_placements = list(state.placements)
+    best_phi = improved_phi
+
+    if local_search_ms > 0 and state.placements:
+        best_phi, best_placements = _local_search(
+            state, opps_by_node, cells_by_target, contexts, params,
+            seed, local_search_ms, improved_phi, max_per_target)
+
+    best_placements, n_filler = fill_night(
+        best_placements, contexts, opps_by_node, cells_by_target, params,
+        cache=cache)
+    if n_filler:
+        # Re-point the filled night too, holding every node's count fixed.
+        counts: dict = {}
+        for p in best_placements:
+            counts[p.node_id] = counts.get(p.node_id, 0) + 1
+        refined, n_fill_moves = _improve(
+            best_placements, contexts, opps_by_node, cells_by_target, params,
+            max_per_target, cache, node_caps=counts)
+        if n_fill_moves:
+            best_placements = replay(contexts, cells_by_target, refined,
+                                     params, cache=cache).placements
+            n_moves += n_fill_moves
+
+    stats = {
+        "greedy_phi": round(greedy_phi, 4),
+        "improved_phi": round(improved_phi, 4),
+        "repoint_moves": n_moves,
+        "final_phi": round(best_phi, 4),
+        "n_assignments": len(best_placements),
+        "n_filler": n_filler,
+        "expected_deliveries": round(sum(p.p for p in best_placements), 2),
+    }
+    return best_placements, state.R, stats
+
+
+def _greedy(state: _State, opps_by_node: dict, cells_by_target: dict,
+            params: dict, eps: float, max_per_target: int) -> None:
+    """Lazy greedy over every opportunity, committing into `state` (which may
+    already hold placements — the post-repair top-up reuses this)."""
     heap: list = []
     for nid, opps in opps_by_node.items():
-        ctx = contexts[nid]
+        ctx = state.contexts[nid]
         for opp in opps:
-            v = optimistic_value(opp, cells_by_target, params, ctx)
+            if opp.key in state.placed_keys:
+                continue
+            v = optimistic_value(opp, cells_by_target, params, ctx,
+                                 state.touch_cache)
             if v > eps:
                 heapq.heappush(heap, (-v, opp.seq, opp))
 
     while heap:
         negv, seq, opp = heapq.heappop(heap)
-        ctx = contexts[opp.node_id]
+        ctx = state.contexts[opp.node_id]
         if (state.node_count[opp.node_id] >= ctx.max_targets
                 or state.target_count.get(opp.target_id, 0) >= max_per_target
                 or opp.key in state.placed_keys):
@@ -366,30 +468,237 @@ def assign(contexts: dict, opps_by_node: dict, cells_by_target: dict,
                                marginal=val, p=delivery_p(opp, slot),
                                touches=tl))
 
-    greedy_phi = phi(state.placements, cells_by_target, contexts, params)
-    best_placements = list(state.placements)
-    best_phi = greedy_phi
 
-    if local_search_ms > 0 and state.placements:
-        best_phi, best_placements = _local_search(
-            state, opps_by_node, cells_by_target, contexts, params,
-            seed, local_search_ms, greedy_phi, max_per_target)
+# ── Exact re-pointing ─────────────────────────────────────────────────────────
 
-    best_placements, n_filler = fill_night(
-        best_placements, contexts, opps_by_node, cells_by_target, params)
+MAX_REPOINT_PASSES = 4
+_REPOINT_TOL = 1e-9
 
-    stats = {
-        "greedy_phi": round(greedy_phi, 4),
-        "final_phi": round(best_phi, 4),
-        "n_assignments": len(best_placements),
-        "n_filler": n_filler,
-        "expected_deliveries": round(sum(p.p for p in best_placements), 2),
-    }
-    return best_placements, state.R, stats
+
+def _target_value(pls: list, cell_list: list, contexts: dict, params: dict,
+                  cache: Optional[dict], corr) -> float:
+    """One target's share of Φ: exactly phi()'s cell accounting restricted to
+    the placements on this target.  Every cell belongs to one target, so
+    Φ = Σ_targets _target_value + the per-node exploration term — which is
+    what lets _improve price a move by re-scoring one or two targets instead
+    of the whole fleet."""
+    R: dict = {}
+    seen: dict = {}
+    total = 0.0
+    for p in sorted(pls, key=lambda p: (p.node_id, p.slot, p.opp.target_id)):
+        tl = _touches_cached(cache, p.opp, p.slot, contexts[p.node_id],
+                             cell_list, params)
+        pr = delivery_p(p.opp, p.slot)
+        for cell, rho in tl:
+            cid = cell.cell_id
+            r = R.get(cid)
+            if r is None:
+                r = max(0.0, min(1.0, cell.residual))
+            eff = pr * rho
+            contrib = cell.nu * r * eff
+            others = seen.get(cid)
+            if others:
+                f = min(corr(p.node_id, o) for o in others)
+                contrib *= f
+                eff *= f
+            total += contrib
+            R[cid] = r * (1.0 - eff)
+            seen.setdefault(cid, set()).add(p.node_id)
+    return total
+
+
+def _improve(placements: list, contexts: dict, opps_by_node: dict,
+             cells_by_target: dict, params: dict, max_per_target: int,
+             cache: Optional[dict],
+             max_passes: int = MAX_REPOINT_PASSES,
+             node_caps: Optional[dict] = None) -> tuple:
+    """Revisit every greedy pointing with full knowledge of the others.
+
+    For each placement p (deterministic order), lift it out and find the
+    single best replacement given everything else that is scheduled:
+      * the same target on any node / variant / free slot — re-times p onto a
+        cell nobody else covers, or hands it to a node with a clearer sky or
+        better σ;
+      * a different target on p's node — only where that target needs p's
+        time (overlaps p's slots) or p's node is at its target cap, since
+        otherwise the greedy could simply have added it alongside p.
+    The best candidate replaces p only if Φ strictly rises, so Φ is monotone
+    over the pass and the search terminates.  A replacement inherits p's tier.
+    `node_caps` overrides each node's target cap (default ctx.max_targets) —
+    the post-fill pass pins it to the current counts so only count-preserving
+    moves are possible and neither tier's budget changes.  Candidates are scanned in
+    descending order of an upper bound (residuals at their base values) and
+    pruned branch-and-bound style, so most are never scored exactly.
+
+    Returns (placements, n_moves).  Pure and deterministic.
+    """
+    beta = float(params.get("exploration_beta", 0.15))
+    corr_memo: dict = {}
+
+    def corr(a, b):
+        f = corr_memo.get((a, b))
+        if f is None:
+            f = weather_corr_factor(a, b, contexts, params)
+            corr_memo[(a, b)] = f
+        return f
+
+    def tvalue(t, pls):
+        return _target_value(pls, cells_by_target.get(t, []), contexts,
+                             params, cache, corr)
+
+    # Per-(opp, slot) upper bounds, best first.
+    ubs: dict = {}
+    explore_by_node: dict = {}
+    by_target_opps: dict = {}
+    node_opps: dict = {}
+    for nid, opps in opps_by_node.items():
+        ctx = contexts.get(nid)
+        if ctx is None:
+            continue
+        for opp in opps:
+            explore_by_node.setdefault(nid, opp.explore)
+            cl = cells_by_target.get(opp.target_id, [])
+            lst = []
+            for sl in opp.slots:
+                pr = delivery_p(opp, sl)
+                if pr <= 0:
+                    continue
+                v = sum(c.nu * max(0.0, min(1.0, c.residual)) * pr * rho
+                        for c, rho in _touches_cached(cache, opp, sl, ctx, cl,
+                                                      params))
+                if v > 0:
+                    lst.append((v, sl))
+            if not lst:
+                continue
+            lst.sort(key=lambda x: (-x[0], x[1]))
+            ubs[id(opp)] = lst
+            by_target_opps.setdefault(opp.target_id, []).append(opp)
+            node_opps.setdefault(nid, []).append(opp)
+    order = lambda o: (-ubs[id(o)][0][0], o.seq)       # noqa: E731
+    for lst in by_target_opps.values():
+        lst.sort(key=order)
+    for lst in node_opps.values():
+        lst.sort(key=order)
+
+    free = {nid: [True] * ctx.n_slots for nid, ctx in contexts.items()}
+    node_count = {nid: 0 for nid in contexts}
+    target_count: dict = {}
+    placed_keys: set = set()
+    by_target: dict = {}
+    alive: dict = {}
+
+    def occupy(pl, on):
+        for k in range(pl.slot, pl.slot + pl.opp.need):
+            free[pl.node_id][k] = not on
+        d = 1 if on else -1
+        node_count[pl.node_id] += d
+        t = pl.opp.target_id
+        target_count[t] = target_count.get(t, 0) + d
+        if on:
+            placed_keys.add(pl.opp.key)
+            by_target.setdefault(t, []).append(pl)
+            alive[id(pl)] = pl
+        else:
+            placed_keys.discard(pl.opp.key)
+            by_target[t] = [q for q in by_target[t] if q is not pl]
+            alive.pop(id(pl), None)
+
+    def fits(opp, sl):
+        f = free[opp.node_id]
+        return sl + opp.need <= len(f) and all(f[sl:sl + opp.need])
+
+    def eg(nid):
+        return beta * explore_by_node.get(nid, 0.0) * (0.5 ** node_count[nid])
+
+    def cap(nid):
+        if node_caps is not None and nid in node_caps:
+            return node_caps[nid]
+        return contexts[nid].max_targets
+
+    for pl in placements:
+        occupy(pl, True)
+    tval = {t: tvalue(t, pls) for t, pls in by_target.items()}
+
+    n_moves = 0
+    for _ in range(max_passes):
+        improved = False
+        for p in sorted(alive.values(),
+                        key=lambda p: (p.node_id, p.slot, p.opp.target_id,
+                                       p.opp.variant)):
+            if id(p) not in alive:
+                continue
+            t, nid = p.opp.target_id, p.node_id
+            node_was_capped = node_count[nid] >= cap(nid)
+            occupy(p, False)
+            rest_t = by_target[t]
+            base_t = tvalue(t, rest_t)
+            gain_p = tval[t] - base_t + eg(nid)
+            bar = gain_p + _REPOINT_TOL
+            best = None                         # (placement, new tval items)
+
+            # Same target, anywhere in the fleet.
+            for q in by_target_opps.get(t, []):
+                lst = ubs[id(q)]
+                e = eg(q.node_id)
+                if lst[0][0] + e <= bar:
+                    break
+                if (q.key in placed_keys
+                        or node_count[q.node_id] >= cap(q.node_id)):
+                    continue
+                for ub, sl in lst:
+                    if ub + e <= bar:
+                        break
+                    if not fits(q, sl):
+                        continue
+                    cand = Placement(node_id=q.node_id, opp=q, slot=sl,
+                                     tier=p.tier)
+                    tv = tvalue(t, rest_t + [cand])
+                    v = tv - base_t + e
+                    if v > bar:
+                        bar, best = v, (cand, {t: tv})
+
+            # Different target on p's node, using p's freed time.
+            p_lo, p_hi = p.slot, p.slot + p.opp.need
+            e = eg(nid)
+            for r in node_opps.get(nid, []):
+                lst = ubs[id(r)]
+                if lst[0][0] + e <= bar:
+                    break
+                t2 = r.target_id
+                if (t2 == t or r.key in placed_keys
+                        or target_count.get(t2, 0) >= max_per_target):
+                    continue
+                for ub, sl in lst:
+                    if ub + e <= bar:
+                        break
+                    if not node_was_capped and (sl >= p_hi
+                                                or sl + r.need <= p_lo):
+                        continue
+                    if not fits(r, sl):
+                        continue
+                    cand = Placement(node_id=nid, opp=r, slot=sl,
+                                     tier=p.tier)
+                    tv2 = tvalue(t2, by_target.get(t2, []) + [cand])
+                    v = tv2 - tval.get(t2, 0.0) + e
+                    if v > bar:
+                        bar, best = v, (cand, {t: base_t, t2: tv2})
+
+            if best is None:
+                occupy(p, True)
+                continue
+            cand, new_vals = best
+            occupy(cand, True)
+            tval.update(new_vals)
+            n_moves += 1
+            improved = True
+        if not improved:
+            break
+    return list(alive.values()), n_moves
 
 
 def fill_night(placements: list, contexts: dict, opps_by_node: dict,
-               cells_by_target: dict, params: dict) -> tuple:
+               cells_by_target: dict, params: dict,
+               cache: Optional[dict] = None) -> tuple:
     """Pack the dark time the value greedy left free.
 
     The core greedy stops at min_marginal and each node's max_targets cap —
@@ -412,7 +721,7 @@ def fill_night(placements: list, contexts: dict, opps_by_node: dict,
     if filler_cap <= 0:
         return list(placements), 0
 
-    st = replay(contexts, cells_by_target, placements, params)
+    st = replay(contexts, cells_by_target, placements, params, cache=cache)
     filler_count = {nid: 0 for nid in contexts}
 
     heap: list = []
@@ -421,7 +730,8 @@ def fill_night(placements: list, contexts: dict, opps_by_node: dict,
         if ctx is None:
             continue
         for opp in opps:
-            v = optimistic_value(opp, cells_by_target, params, ctx)
+            v = optimistic_value(opp, cells_by_target, params, ctx,
+                                 st.touch_cache)
             if v > floor:
                 heapq.heappush(heap, (-v, opp.seq, opp))
 
@@ -449,7 +759,7 @@ def fill_night(placements: list, contexts: dict, opps_by_node: dict,
 
 
 def replay(contexts: dict, cells_by_target: dict, placements: list,
-           params: dict) -> _State:
+           params: dict, cache: Optional[dict] = None) -> _State:
     """Fresh solver state with `placements` re-committed in deterministic
     order, recomputing each marginal against the ledger as it replays —
     gives downstream consumers (sequencing explanations, contingency ladders,
@@ -457,6 +767,8 @@ def replay(contexts: dict, cells_by_target: dict, placements: list,
     expected-information values even for placements the local search moved."""
     st = _State(contexts, cells_by_target,
                 float(params.get("same_site_repeat_factor", 0.25)), params=params)
+    if cache is not None:
+        st.touch_cache = cache
     for p in sorted(placements,
                     key=lambda p: (p.node_id, p.slot, p.opp.target_id)):
         val, tl = marginal(p.opp, p.slot, st, cells_by_target, params)
@@ -507,7 +819,8 @@ def _local_search(state: _State, opps_by_node: dict, cells_by_target: dict,
                                   slot=rng.choice(slots)))
         if not _feasible(cand, contexts, max_per_target):
             continue
-        cand_phi = phi(cand, cells_by_target, contexts, params)
+        cand_phi = phi(cand, cells_by_target, contexts, params,
+                       state.touch_cache)
         delta = cand_phi - cur_phi
         if delta >= 0 or rng.random() < math.exp(delta / max(temp, 1e-6)):
             cur, cur_phi = cand, cand_phi

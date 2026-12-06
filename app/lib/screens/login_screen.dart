@@ -19,7 +19,8 @@ class _LoginScreenState extends State<LoginScreen> {
   final _password = TextEditingController();
   final _name = TextEditingController();
 
-  bool _registering = false;
+  // The website links to /app/?mode=register to open on account creation.
+  bool _registering = Uri.base.queryParameters['mode'] == 'register';
   bool _busy = false;
   bool _obscure = true;
 

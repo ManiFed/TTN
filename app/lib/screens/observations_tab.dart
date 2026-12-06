@@ -54,7 +54,9 @@ class _ObservationsTabState extends State<ObservationsTab> {
       future: _future,
       onRefresh: _refresh,
       isEmpty: (d) => d.observations.isEmpty && d.nights.isEmpty,
-      emptyMessage: 'No observations yet.\nThey appear here after a clear night.',
+      emptyMessage: 'No observations yet.\n'
+          'Leave your telescope and its computer powered on for a clear night.\n'
+          'AAVSO ✓ on a measurement means it has been submitted to AAVSO.',
       builder: (context, data) => CustomScrollView(
         slivers: [
           SliverToBoxAdapter(child: SizedBox(height: top + 8)),
