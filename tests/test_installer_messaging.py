@@ -43,10 +43,10 @@ class WelcomeTest(unittest.TestCase):
         for other in ("Cursor", "Windsurf"):
             self.assertNotIn(other, WELCOME)
 
-    def test_it_does_not_promise_chatgpt(self):
-        """ChatGPT reaches MCP servers only as remote connectors, so it cannot
-        start the node software or see a telescope on a home network."""
-        self.assertNotIn("ChatGPT", WELCOME)
+    def test_it_names_chatgpt_desktop_not_web(self):
+        """Only the desktop app reaches a telescope on a home network."""
+        self.assertIn("ChatGPT desktop", WELCOME)
+        self.assertNotIn("ChatGPT on the web", WELCOME)
 
 
 class PostinstallTest(unittest.TestCase):
@@ -140,7 +140,7 @@ class OpeningTest(unittest.TestCase):
 
     def test_it_tells_them_to_restart_claude(self):
         """It only notices new tools when it starts."""
-        self.assertIn("Quit and reopen Claude Desktop", POSTINSTALL)
+        self.assertIn("Quit and reopen Claude Desktop or ChatGPT desktop", POSTINSTALL)
 
 
 CONCLUSION = (REPO / "build/macos/resources/conclusion.html").read_text()
