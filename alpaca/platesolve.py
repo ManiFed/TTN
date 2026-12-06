@@ -28,6 +28,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
+from .client import AlpacaError
+
 logger = logging.getLogger(__name__)
 
 
@@ -158,6 +160,7 @@ def center_on_target(
     max_correction_deg: float = 5.0,
     cancel_check: Optional[Callable[[], bool]] = None,
     progress_cb: Optional[Callable[[CenterIteration], None]] = None,
+    sync_fn: Optional[Callable[[float, float], None]] = None,
 ) -> CenterResult:
     """
     Iteratively slew → solve → correct until the target is within tolerance.
@@ -174,6 +177,8 @@ def center_on_target(
                                  mis-solve flinging the mount away).
     cancel_check()             – polled each iteration; True raises CenteringCancelled.
     progress_cb(iteration)     – called after each iteration with a CenterIteration.
+    sync_fn(ra_hours, dec_deg) – optional mount sync. Used once, when the solved
+                                 error exceeds max_correction_deg (issue #148).
 
     Returns a CenterResult (success flag + per-iteration trace). Raises
     CenteringError only if *no* iteration produced a solve.
@@ -191,6 +196,7 @@ def center_on_target(
     last_solved: Optional[tuple] = None
     last_error: Optional[float] = None
     last_solve_error: Optional[str] = None
+    synced = False
 
     def _check_cancel():
         if cancel_check is not None and cancel_check():
@@ -205,6 +211,8 @@ def center_on_target(
         except Exception as exc:
             if _is_empty_or_non_json_error(exc):
                 raise _centering_json_error("Slew", exc) from exc
+            if isinstance(exc, (AlpacaError, TimeoutError)):
+                raise CenteringError(f"Auto-centering slew failed: {exc}") from exc
             raise
         if settle_s > 0:
             time.sleep(settle_s)
@@ -215,6 +223,9 @@ def center_on_target(
         except Exception as exc:
             if _is_empty_or_non_json_error(exc):
                 raise _centering_json_error("Capture", exc) from exc
+            # e.g. Seestar 1035 (no image available) -- issue #148.
+            if isinstance(exc, (AlpacaError, TimeoutError)):
+                raise CenteringError(f"Auto-centering capture failed: {exc}") from exc
             raise
         try:
             solved = solve_fn(image, commanded_ra, commanded_dec)
@@ -270,6 +281,18 @@ def center_on_target(
                         error, tolerance_arcmin, i)
             return CenterResult(True, target_ra, target_dec, solved_ra, solved_dec,
                                 error, iterations)
+
+        # A miss this large means the mount's idea of the sky is wrong; nudging
+        # in clamped steps cannot recover it. Sync to the solved position and
+        # command the real target again (issue #148).
+        if sync_fn is not None and not synced and error > max_correction_deg * 60.0:
+            synced = True
+            try:
+                sync_fn(solved_ra / 15.0, solved_dec)
+                commanded_ra, commanded_dec = target_ra, target_dec
+                continue
+            except Exception as exc:
+                logger.warning("Mount sync failed (%s) — correcting by offset", exc)
 
         # Apply correction in commanded-space: command_next = command + (target - solved).
         # RA and Dec are both in degrees here; the mount takes RA in degrees too,
@@ -431,6 +454,7 @@ def center_on_target_device(
     solver: str = "astrometry",
     solver_path: Optional[str] = None,
     search_radius: float = 10.0,
+    fallback_search_radius: float = 60.0,
     pixel_scale: Optional[float] = None,
     readout_timeout: float = 60.0,
     cancel_check: Optional[Callable[[], bool]] = None,
@@ -458,9 +482,21 @@ def center_on_target_device(
         return camera.image_array()
 
     def solve_fn(image, ra_deg, dec_deg):
-        return solve_image_array(image, ra_deg, dec_deg,
-                                 solver=solver, solver_path=solver_path,
-                                 search_radius=search_radius, pixel_scale=pixel_scale)
+        solved = solve_image_array(image, ra_deg, dec_deg,
+                                   solver=solver, solver_path=solver_path,
+                                   search_radius=search_radius, pixel_scale=pixel_scale)
+        # The hint is useless when the mount is far off: search wider (issue
+        # #148). A timeout is not retried -- a wider search is only slower.
+        if (solved is None and fallback_search_radius > search_radius
+                and "timed out" not in str(_LAST_SOLVE_ERROR or "").lower()
+                and not (cancel_check and cancel_check())):
+            logger.warning("Hinted solve failed — retrying with %.0f° radius",
+                           fallback_search_radius)
+            solved = solve_image_array(image, ra_deg, dec_deg,
+                                       solver=solver, solver_path=solver_path,
+                                       search_radius=fallback_search_radius,
+                                       pixel_scale=pixel_scale)
+        return solved
 
     return center_on_target(
         slew_fn, capture_fn, solve_fn, target_ra, target_dec,
@@ -469,4 +505,5 @@ def center_on_target_device(
         settle_s=settle_s,
         cancel_check=cancel_check,
         progress_cb=progress_cb,
+        sync_fn=getattr(telescope, "sync_to_coordinates", None),
     )

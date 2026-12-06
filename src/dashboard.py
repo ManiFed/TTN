@@ -1918,6 +1918,19 @@ def _handle_poor_quality_result(result: dict, fits_path: str, cfg: dict) -> None
     _recenter_and_retry_target(target, result, cfg, retry_exp_dur=prior_exp_dur or exp_dur)
 
 
+def _config_target_coords(cfg: dict, target: str) -> tuple:
+    """(ra_deg, dec_deg) from photometry.target, only if it describes *target*.
+
+    A leftover config target (T CrB) must not steer a recenter for another star
+    (issue #149).
+    """
+    tgt = (cfg.get("photometry") or {}).get("target") or {}
+    names = {str(tgt.get(k) or "").strip().casefold() for k in ("name", "auid")} - {""}
+    if names and target.strip().casefold() not in names:
+        return None, None
+    return tgt.get("ra_deg"), tgt.get("dec_deg")
+
+
 def _handle_empty_field_rejection(rejection: dict, fits_path: str, cfg: dict) -> None:
     """Empty-field reject → same recenter+retry path as SNR collapse (#116).
 
@@ -1949,11 +1962,11 @@ def _handle_empty_field_rejection(rejection: dict, fits_path: str, cfg: dict) ->
     # mount pointing (which may already be Vega/Cygnus after an uncommanded slew).
     ra_deg = detail.get("ra_deg")
     dec_deg = detail.get("dec_deg")
-    tgt_cfg = (cfg.get("photometry") or {}).get("target") or {}
+    cfg_ra, cfg_dec = _config_target_coords(cfg, target)
     if ra_deg is None:
-        ra_deg = tgt_cfg.get("ra_deg")
+        ra_deg = cfg_ra
     if dec_deg is None:
-        dec_deg = tgt_cfg.get("dec_deg")
+        dec_deg = cfg_dec
     if ra_deg is None or dec_deg is None:
         with _sched_lock:
             sra = _sched_state.get("current_ra")
@@ -2028,9 +2041,7 @@ def _recenter_and_retry_target(target: str, result: dict, cfg: dict,
         )
         return
 
-    tgt_cfg = (cfg.get("photometry") or {}).get("target") or {}
-    ra_deg = tgt_cfg.get("ra_deg")
-    dec_deg = tgt_cfg.get("dec_deg")
+    ra_deg, dec_deg = _config_target_coords(cfg, target)
     if ra_deg is None or dec_deg is None:
         ra_deg = result.get("ra_deg")
         dec_deg = result.get("dec_deg")
@@ -2039,6 +2050,16 @@ def _recenter_and_retry_target(target: str, result: dict, cfg: dict,
             "SNR collapse on %s but no target coordinates available — cannot recenter",
             target,
         )
+        return
+
+    # Same gates as a manual goto: no automatic motion after stand-down, or
+    # toward a target below the horizon / outside the safety limits.
+    if _stand_down_latched():
+        logger.warning("Recenter for %s skipped — stood down", target)
+        return
+    rejection = _slew_rejection(float(ra_deg) / 15.0, float(dec_deg))
+    if rejection is not None:
+        logger.warning("Recenter for %s skipped — %s", target, rejection)
         return
 
     phot = cfg.get("photometry") or {}
@@ -3038,6 +3059,8 @@ def _run_centering_bg(
                 solver=solver_type,
                 solver_path=solver_path,
                 search_radius=radius,
+                fallback_search_radius=float(
+                    phot.get("astap_fallback_search_radius", 60)),
                 cancel_check=_cancelled,
                 progress_cb=_progress,
             )

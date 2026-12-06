@@ -225,6 +225,11 @@ class Telescope:
         self._c._put("tracking", Tracking=enabled)
         logger.info("Tracking set to %s", enabled)
 
+    def sync_to_coordinates(self, ra: float, dec: float) -> None:
+        """Tell the mount it is currently pointed at *ra* (hours), *dec* (deg)."""
+        self._c._put("synctocoordinates", timeout=30, RightAscension=ra, Declination=dec)
+        logger.info("Mount synced: RA=%.4f h  Dec=%.4f °", ra, dec)
+
     def begin_slew(self, ra: float, dec: float) -> None:
         """Issue the async slew command and return immediately without polling."""
         self._c._put("slewtocoordinatesasync", timeout=30, RightAscension=ra, Declination=dec)
