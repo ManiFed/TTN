@@ -39,3 +39,22 @@ webhook (https only). Without it, alerts only go to the server log. Alerts:
   once per node per night, recorded as a `silent_at_night` incident)
 - 🔴 a node lost a clear night, with the verdict and evidence (once per change)
 - 🟢 a node observed again after a lost night
+
+## Owner email
+
+Verdicts the owner can fix themselves (`computer_asleep`, `node_offline`,
+`telescope_unreachable`) are emailed to the node's members, once per change,
+with the fix in plain language. The member app that carried push is retired,
+so email is the channel a volunteer actually sees.
+
+Set these on the cloud service (any SMTP provider works):
+
+| Variable | Example |
+|---|---|
+| `SMTP_HOST` | `smtp.resend.com` |
+| `SMTP_PORT` | `587` (STARTTLS) or `465` (TLS) |
+| `SMTP_USERNAME` / `SMTP_PASSWORD` | provider credentials |
+| `MAIL_FROM` | `The Telescope Net <nights@telescopenet.org>` |
+
+Unconfigured, no email is sent. Members who turned off
+`notification_email` are skipped, and so are guest accounts.

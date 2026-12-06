@@ -309,3 +309,70 @@ class OpsAlertsTest(unittest.TestCase):
             self.assertTrue(ops_alerts.send("node down", wait=True))
         self.assertEqual(post.call_args.kwargs["json"],
                          {"content": "node down", "text": "node down"})
+
+
+class OwnerEmailTest(unittest.TestCase):
+    NODE = PendingSummariesWithVerdictTest.NODE
+
+    def run_with_member(self, member, verdict="telescope_unreachable"):
+        fake = _Db(self.NODE)
+        orig = fake.query
+        fake.query = lambda sql, params=(): (
+            [member] if "FROM node_members" in sql else orig(sql, params))
+        now = datetime(2026, 12, 4, 15, 0, tzinfo=timezone.utc)
+        v = night_verdict.describe(verdict, ev())
+        with patch.object(nights, "db", fake), \
+             patch.object(night_verdict, "judge", return_value=v), \
+             patch.object(night_verdict, "previous_verdict", return_value="observed"), \
+             patch("cloud.ops_alerts.send"), \
+             patch("cloud.mailer.send") as send:
+            nights.generate_pending_summaries({}, now=now)
+        return send
+
+    def test_owner_fixable_failure_is_emailed_with_the_fix(self):
+        send = self.run_with_member({"user_id": "u1", "email": "pat@example.com",
+                                     "notification_email": 1})
+        to, subject, body = send.call_args.args
+        self.assertEqual(to, "pat@example.com")
+        self.assertIn("couldn't reach your telescope", subject)
+        self.assertIn("Settings, then Restart", body)
+
+    def test_opted_out_member_gets_no_email(self):
+        send = self.run_with_member({"user_id": "u1", "email": "pat@example.com",
+                                     "notification_email": 0})
+        send.assert_not_called()
+
+    def test_team_side_failures_are_not_emailed(self):
+        send = self.run_with_member({"user_id": "u1", "email": "pat@example.com",
+                                     "notification_email": 1}, verdict="no_usable_data")
+        send.assert_not_called()
+
+
+class MailerTest(unittest.TestCase):
+    def test_guest_and_junk_addresses_are_never_emailed(self):
+        from cloud import mailer
+        self.assertFalse(mailer.deliverable("guest_abc@telescopenet.invalid"))
+        self.assertFalse(mailer.deliverable("nobody"))
+        self.assertTrue(mailer.deliverable("pat@example.com"))
+
+    def test_unconfigured_sends_nothing(self):
+        from cloud import mailer
+        with patch.dict("os.environ", {"SMTP_HOST": "", "MAIL_FROM": ""}), \
+             patch.object(mailer.smtplib, "SMTP") as smtp:
+            self.assertFalse(mailer.send("pat@example.com", "s", "b", wait=True))
+        smtp.assert_not_called()
+
+    def test_starttls_login_and_footer(self):
+        from cloud import mailer
+        env = {"SMTP_HOST": "smtp.example.com", "SMTP_PORT": "587",
+               "SMTP_USERNAME": "u", "SMTP_PASSWORD": "p",
+               "MAIL_FROM": "Telescope Net <hello@example.com>"}
+        with patch.dict("os.environ", env), \
+             patch.object(mailer.smtplib, "SMTP") as smtp:
+            self.assertTrue(mailer.send("pat@example.com", "Subj", "Body", wait=True))
+        server = smtp.return_value
+        server.starttls.assert_called_once()
+        server.login.assert_called_once_with("u", "p")
+        msg = server.send_message.call_args.args[0]
+        self.assertEqual(msg["To"], "pat@example.com")
+        self.assertIn("turn off Telescope Net email", msg.get_content())

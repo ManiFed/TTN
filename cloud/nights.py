@@ -322,12 +322,14 @@ def _dispatch_missed_night(node_id: str, night: str, config: dict | None = None,
         "A plan was scheduled but no measurements came in. Check the node — "
         "it may need a restart or a setting re-enabled.")
 
-    from cloud import push  # local import to avoid circular dependency
+    from cloud import mailer, push  # local import to avoid circular dependency
 
     members = db.query(
-        """SELECT nm.user_id, m.push_token, m.notification_push
+        """SELECT nm.user_id, m.push_token, m.notification_push,
+                  m.notification_email, u.email
            FROM node_members nm
            JOIN members m ON m.user_id = nm.user_id
+           LEFT JOIN users u ON u.user_id = nm.user_id
            WHERE nm.node_id = %s""",
         (node_id,),
     )
@@ -352,6 +354,13 @@ def _dispatch_missed_night(node_id: str, night: str, config: dict | None = None,
                 data={"type": "node_missed_night", "node_id": node_id, "night": night},
                 config=config,
             )
+        # Email is the channel a volunteer actually sees: the app that carried
+        # push is retired. Only for verdicts the owner can fix themselves.
+        if verdict and m.get("notification_email", 1) and m.get("email"):
+            mailer.send(m["email"], title,
+                        f"{title} (the night of {night}).\n\n{body}\n\n"
+                        "If it's sorted, there's nothing else to do: your "
+                        "telescope will pick up again tonight.")
 
     if members:
         logger.warning(
