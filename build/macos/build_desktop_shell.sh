@@ -44,6 +44,8 @@ cat > "${OUT_APP}/Contents/Info.plist" <<EOF
     <string>The Telescope Net</string>
     <key>CFBundleExecutable</key>
     <string>TelescopeNet</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleVersion</key>
@@ -61,6 +63,8 @@ cat > "${OUT_APP}/Contents/Info.plist" <<EOF
 </dict>
 </plist>
 EOF
+
+[ -f "${ROOT}/build/icon.icns" ] && cp "${ROOT}/build/icon.icns" "${OUT_APP}/Contents/Resources/AppIcon.icns"
 
 # PkgInfo is optional but traditional
 echo -n 'APPL????' > "${OUT_APP}/Contents/PkgInfo"

@@ -1,5 +1,5 @@
 #!/bin/bash
-# The Telescope Net Node Agent — macOS pkg / dmg builder
+# The Telescope Net — macOS pkg / dmg builder
 #
 # Usage:  bash build/macos/build_dmg.sh [--sign "Developer ID Application: ..."]
 #
@@ -43,7 +43,7 @@ fi
 PKG_SIGN_ID="${PKG_SIGN_ID:-}"
 ENTITLEMENTS="${BUILD_DIR}/entitlements.plist"
 
-echo "=== Building The Telescope Net Node Agent for macOS v${VERSION} ==="
+echo "=== Building The Telescope Net for macOS v${VERSION} ==="
 
 # ── Guard: require the PyInstaller bundle ──────────────────────────────────────
 if [ ! -f "${DIST_DIR}/${APP_NAME}" ]; then
@@ -68,7 +68,11 @@ cat > "${CONTENTS}/Info.plist" <<EOF
     <key>CFBundleIdentifier</key>
     <string>org.telescopenet.nodeagent</string>
     <key>CFBundleName</key>
-    <string>The Telescope Net Node Agent</string>
+    <string>The Telescope Net</string>
+    <key>CFBundleDisplayName</key>
+    <string>The Telescope Net</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleVersion</key>
     <string>${VERSION}</string>
     <key>CFBundleShortVersionString</key>
@@ -85,14 +89,15 @@ cat > "${CONTENTS}/Info.plist" <<EOF
     <key>LSBackgroundOnly</key>
     <false/>
     <key>CFBundleGetInfoString</key>
-    <string>The Telescope Net Node Agent — background service; opens The Telescope Net app</string>
+    <string>The Telescope Net — background service for your telescope</string>
 </dict>
 </plist>
 EOF
 
 cp "${BUILD_DIR}/com.boundlessskies.nodeagent.plist" "${RESOURCES_DIR}/com.telescopenet.nodeagent.plist"
 cp "build/config.template.yaml" "${RESOURCES_DIR}/"
-[ -f "build/icon.icns" ] && cp "build/icon.icns" "${RESOURCES_DIR}/AppIcon.icns"
+[ -f "build/icon.icns" ] || { echo "ERROR: build/icon.icns missing (run build/icon/make_icon.py)"; exit 1; }
+cp "build/icon.icns" "${RESOURCES_DIR}/AppIcon.icns"
 
 # ── No foreground app ─────────────────────────────────────────────────────────
 # The Flutter member app is retired. The interface is the chat page the node
