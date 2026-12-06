@@ -10,6 +10,8 @@ from pathlib import Path
 
 import yaml
 
+from src.atomic_write import atomic_write_text
+
 logger = logging.getLogger("config_patch")
 
 CONFIG_PATH = Path("config.yaml")
@@ -48,7 +50,5 @@ def apply_config_patch(patch: dict, path: Path = CONFIG_PATH) -> None:
     # Validate round-trip
     yaml.safe_load(raw)
 
-    tmp = path.with_suffix(".yaml.tmp")
-    tmp.write_text(raw, encoding="utf-8")
-    tmp.replace(path)
+    atomic_write_text(path, raw)
     logger.info("config.yaml updated from cloud patch: %s", list(patch.keys()))

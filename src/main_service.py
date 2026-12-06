@@ -17,7 +17,6 @@ import argparse
 import logging
 import os
 import pathlib
-import shutil
 import signal
 import socket
 import subprocess
@@ -25,6 +24,8 @@ import sys
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
+
+from src.atomic_write import atomic_write_text  # noqa: E402
 
 logger = logging.getLogger("main_service")
 
@@ -72,20 +73,19 @@ def _prepare_data_dir(data_dir: pathlib.Path) -> None:
         return
     template = _template_path()
     if template is not None:
-        shutil.copyfile(template, config_path)
-        raw = config_path.read_text(encoding="utf-8")
-        config_path.write_text(
-            raw.replace("ACTIVATION_CODE_PLACEHOLDER", ""),
-            encoding="utf-8",
-        )
+        # Written in one step: this file existing is what stops the next
+        # launch seeding it again, so it must never be left half-written.
+        raw = template.read_text(encoding="utf-8")
+        atomic_write_text(
+            config_path, raw.replace("ACTIVATION_CODE_PLACEHOLDER", ""))
     else:
-        config_path.write_text(
+        atomic_write_text(
+            config_path,
             "cloud:\n"
             "  enabled: true\n"
             "  url: 'https://api.thetelescope.net'\n"
             "  node_id: ''\n"
             "  api_key: ''\n",
-            encoding="utf-8",
         )
     try:
         config_path.chmod(0o600)
