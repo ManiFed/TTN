@@ -647,7 +647,8 @@ def api_heartbeat(node):
         try:
             live.record_state(
                 node["node_id"], state,
-                heartbeat_s=float(body.get("heartbeat_s") or 60.0))
+                heartbeat_s=float(body.get("heartbeat_s") or 60.0),
+                utc_offset_hours=float(node.get("utc_offset_hours") or 0.0))
         except Exception as exc:
             logger.debug("live.record_state failed for %s: %s", node["node_id"], exc)
     # Current effective observer location (session location for a portable
@@ -1660,6 +1661,31 @@ def api_admin_incident_update(incident_id: int):
 
     row = db.query_one("SELECT * FROM incidents WHERE id = %s", (incident_id,))
     return jsonify({"incident": row})
+
+
+@app.route("/api/v1/admin/reliability", methods=["GET"])
+@require_admin
+def api_admin_reliability():
+    """Clear-night success rate per node: of the nights that were clear and
+    not stood down, how many produced usable data. The Stage 1 goal is one
+    outside node at 80% or better for 30 nights."""
+    from cloud import night_verdict
+    try:
+        days = max(1, min(int(request.args.get("days", 30)), 120))
+    except ValueError:
+        days = 30
+    rows = db.query(
+        f"SELECT node_id, city FROM nodes WHERE {registry.CHECKED_IN_SQL}"
+        " AND status <> 'disabled' AND last_heartbeat >= %s",
+        ((datetime.now(timezone.utc) - timedelta(days=days)).isoformat(),))
+    out = []
+    for r in rows:
+        rel = night_verdict.reliability(r["node_id"], days)
+        rel["city"] = r.get("city") or ""
+        out.append(rel)
+    out.sort(key=lambda x: (x["clear_night_rate"] is None,
+                            -(x["clear_night_rate"] or 0)))
+    return jsonify({"days": days, "nodes": out})
 
 
 @app.route("/api/v1/admin/fleet-integrity", methods=["GET"])

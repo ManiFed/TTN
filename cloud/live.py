@@ -23,7 +23,7 @@ the node's own heartbeat cadence) — no background reaper writes it.
 
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from cloud import db
 
@@ -53,7 +53,24 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def record_state(node_id: str, state: dict, heartbeat_s: float = _DEFAULT_HEARTBEAT_S) -> None:
+def night_key(utc_offset_hours: float | None, now: datetime | None = None) -> str:
+    """The night a moment belongs to, named for its local evening.
+
+    Matches plans, night intents and summaries (cloud.nightly.tonight_date):
+    the small hours before local noon belong to the previous evening. Without
+    an offset, falls back to the UTC date (the historical behaviour).
+    """
+    now = now or datetime.now(timezone.utc)
+    if utc_offset_hours is None:
+        return now.strftime("%Y-%m-%d")
+    local = now + timedelta(hours=float(utc_offset_hours))
+    if local.hour < 12:
+        local -= timedelta(days=1)
+    return local.strftime("%Y-%m-%d")
+
+
+def record_state(node_id: str, state: dict, heartbeat_s: float = _DEFAULT_HEARTBEAT_S,
+                 utc_offset_hours: float | None = None) -> None:
     """Upsert a node's live phase. Called from the heartbeat handler.
 
     Unknown/garbage phases collapse to 'idle' so a misbehaving node can't inject
@@ -79,7 +96,8 @@ def record_state(node_id: str, state: dict, heartbeat_s: float = _DEFAULT_HEARTB
 
     try:
         _accrue_utilization(node_id, phase, bool(state.get("is_dark")),
-                            float(heartbeat_s or _DEFAULT_HEARTBEAT_S))
+                            float(heartbeat_s or _DEFAULT_HEARTBEAT_S),
+                            utc_offset_hours)
     except Exception as exc:  # accounting must never break the heartbeat
         logger.debug("Utilization accrual failed for %s: %s", node_id, exc)
 
@@ -106,7 +124,8 @@ def record_state(node_id: str, state: dict, heartbeat_s: float = _DEFAULT_HEARTB
 
 
 def _accrue_utilization(node_id: str, phase: str, is_dark: bool,
-                        heartbeat_s: float) -> None:
+                        heartbeat_s: float,
+                        utc_offset_hours: float | None = None) -> None:
     """Fold the time since the previous heartbeat into per-night dark-time
     accounting. Each increment is clamped to 3× the node's heartbeat cadence so
     an offline gap never accrues phantom dark hours; the categories are only
@@ -131,7 +150,9 @@ def _accrue_utilization(node_id: str, phase: str, is_dark: bool,
     observing = elapsed if prev_phase in _OBSERVING_PHASES else 0.0
     clouded = elapsed if prev_phase == "clouded" else 0.0
     idle = elapsed if prev_phase in ("idle", "parked") else 0.0
-    night = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    # Keyed by the node's local evening so one night is one row; a UTC date
+    # splits a European night in two and merges halves of adjacent US nights.
+    night = night_key(utc_offset_hours)
     db.execute(
         """INSERT INTO node_night_utilization
                (node_id, night, dark_s, observing_s, idle_s, clouded_s, updated_at)

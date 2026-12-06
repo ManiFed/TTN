@@ -8340,6 +8340,7 @@ def launch(port: int = 5173) -> None:
         discover_servers=_supervisor_discover,
         persist_default_server=_supervisor_persist_default,
         fetch_identity=_supervisor_fetch_identity,
+        is_dark=lambda: bool(_cloud_state().get("is_dark")),
     )
     _supervisor.start()
 

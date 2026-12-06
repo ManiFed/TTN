@@ -185,18 +185,83 @@ def _store_missed_summary(node_id: str, night: str) -> None:
     )
 
 
+#: Nodes silent for longer than this are abandoned installs, not failures to
+#: chase every night (their last outage was already alerted on).
+_JUDGE_WITHIN_DAYS = 30
+
+
+def _judgeable_nodes(now_utc: datetime) -> list:
+    """Active nodes whose agent has really run, recently."""
+    from cloud import registry
+    since = (now_utc - timedelta(days=_JUDGE_WITHIN_DAYS)).isoformat()
+    return db.query(
+        f"SELECT * FROM nodes WHERE status = 'active' AND {registry.CHECKED_IN_SQL}"
+        " AND last_heartbeat >= %s",
+        (since,),
+    )
+
+
+def _store_verdict(node_id: str, night: str, summary: dict | None,
+                   verdict: dict) -> None:
+    """Persist the verdict inside the night's summary row."""
+    if summary is None:
+        title = verdict["owner_title"] or {
+            "observed": "Observed",
+            "stood_down": "Night off",
+            "clouded": "Clouded out",
+            "unknown": "No report from the telescope",
+            "no_plan": "No observing plan was made",
+        }.get(verdict["verdict"], "No measurements received")
+        summary = {
+            "node_id": node_id, "night": night, "n_targets": 0,
+            "n_observations": 0, "n_submitted": 0, "targets": {},
+            "receipt": {"title": title, "lead": verdict["owner_fix"],
+                        "highlights": [], "aavso_ready": False},
+        }
+    summary["verdict"] = {k: v for k, v in verdict.items() if k != "evidence"}
+    summary["verdict"]["evidence"] = verdict.get("evidence", {})
+    db.execute(
+        """INSERT INTO night_summaries
+               (node_id, night, n_targets, n_observations, n_submitted,
+                summary_json, generated_at)
+           VALUES (%s,%s,%s,%s,%s,%s,%s)
+           ON CONFLICT(node_id, night) DO UPDATE SET
+               summary_json = excluded.summary_json,
+               generated_at = excluded.generated_at""",
+        (node_id, night, summary["n_targets"], summary["n_observations"],
+         summary["n_submitted"], json.dumps(summary), _now()),
+    )
+
+
+def _alert_operator(node: dict, night: str, verdict: dict, previous: str,
+                    config: dict | None) -> None:
+    """One line to the operator on a change: a clear night lost, or recovery."""
+    from cloud import night_verdict, ops_alerts
+    name = node["node_id"] + (f" ({node['city']})" if node.get("city") else "")
+    failed = verdict["clear_night"] and not verdict["success"]
+    prev_meta = night_verdict._META.get(previous)
+    prev_failed = bool(prev_meta) and prev_meta[0] and not prev_meta[1]
+    if failed and verdict["verdict"] != previous:
+        ops_alerts.send(f"🔴 {name} lost clear night {night}: "
+                        f"{verdict['verdict']} — {verdict['operator']}", config)
+    elif verdict["success"] and prev_failed:
+        ops_alerts.send(f"🟢 {name} observed again on {night} after "
+                        f"{previous}: {verdict['operator']}", config)
+
+
 def generate_pending_summaries(config: dict, now: datetime | None = None) -> int:
     """
-    For every active node, generate last night's summary if it's missing.
-    Called by the daily maintenance loop.  Returns the count of new summaries.
+    For every active node, judge and summarise last night if not done yet.
+    Idempotent: runs hourly, each node is handled once, the morning after its
+    own local night. Returns the count of new summaries.
     """
+    from cloud import night_verdict
+
     generated = 0
     now_utc = now or datetime.now(timezone.utc)
     if now_utc.tzinfo is None:
         now_utc = now_utc.replace(tzinfo=timezone.utc)
-    for node in db.query(
-        "SELECT node_id, utc_offset_hours FROM nodes WHERE status = 'active'"
-    ):
+    for node in _judgeable_nodes(now_utc):
         nid = node["node_id"]
         night = _completed_night_for_node(
             now_utc, float(node.get("utc_offset_hours") or 0.0)
@@ -207,28 +272,55 @@ def generate_pending_summaries(config: dict, now: datetime | None = None) -> int
         ):
             continue
         summary = generate_night_summary(nid, night)
-        if summary:
-            generated += 1
-            _dispatch_notifications(nid, night, summary, config)
-        else:
-            if _dispatch_missed_night(nid, night, config):
+        try:
+            verdict = night_verdict.judge(node, night)
+            previous = night_verdict.previous_verdict(nid, night)
+        except Exception:
+            logger.exception("Night verdict failed for %s %s", nid, night)
+            verdict, previous = None, ""
+
+        if verdict is None:
+            # Judging failed: keep the old behaviour rather than go silent.
+            if summary:
+                generated += 1
+                _dispatch_notifications(nid, night, summary, config)
+            elif _dispatch_missed_night(nid, night, config):
                 _store_missed_summary(nid, night)
                 generated += 1
+            continue
+
+        _store_verdict(nid, night, summary, verdict)
+        generated += 1
+        if summary:
+            _dispatch_notifications(nid, night, summary, config)
+        elif verdict["notify_owner"] and verdict["verdict"] != previous:
+            # Tell the owner once per change, not every night of an outage.
+            _dispatch_missed_night(nid, night, config, verdict)
+        try:
+            _alert_operator(node, night, verdict, previous, config)
+        except Exception:
+            logger.exception("Operator alert failed for %s %s", nid, night)
     return generated
 
 
-def _dispatch_missed_night(node_id: str, night: str, config: dict | None = None) -> bool:
+def _dispatch_missed_night(node_id: str, night: str, config: dict | None = None,
+                          verdict: dict | None = None) -> bool:
     """
     A node had a plan for `night` but produced zero measurements. Alert the
     member app so a stuck node (e.g. a plan sitting unrun, a dead ALPACA
     connection) is visible without anyone having to open the local dashboard.
     """
-    plan = db.query_one(
-        "SELECT plan_id FROM plans WHERE node_id = %s AND night = %s",
-        (node_id, night),
-    )
-    if not plan:
-        return False  # no plan was ever generated for this night — nothing to flag
+    if verdict is None:
+        plan = db.query_one(
+            "SELECT plan_id FROM plans WHERE node_id = %s AND night = %s",
+            (node_id, night),
+        )
+        if not plan:
+            return False  # no plan was ever generated for this night — nothing to flag
+    title = (verdict or {}).get("owner_title") or "Your telescope didn't observe last night"
+    body = (verdict or {}).get("owner_fix") or (
+        "A plan was scheduled but no measurements came in. Check the node — "
+        "it may need a restart or a setting re-enabled.")
 
     from cloud import push  # local import to avoid circular dependency
 
@@ -242,8 +334,9 @@ def _dispatch_missed_night(node_id: str, night: str, config: dict | None = None)
     payload = json.dumps({
         "node_id": node_id,
         "night": night,
-        "title": "Telescope missed last night",
-        "message": "A plan was scheduled, but no measurements came in.",
+        "title": title,
+        "message": body,
+        "verdict": (verdict or {}).get("verdict", "missed"),
     })
 
     for m in members:
@@ -254,9 +347,8 @@ def _dispatch_missed_night(node_id: str, night: str, config: dict | None = None)
         if config and m.get("notification_push") and m.get("push_token"):
             push.send(
                 fcm_token=m["push_token"],
-                title="Your telescope didn't observe last night",
-                body="A plan was scheduled but no measurements came in. Check the node — "
-                     "it may need a restart or a setting re-enabled.",
+                title=title,
+                body=body,
                 data={"type": "node_missed_night", "node_id": node_id, "night": night},
                 config=config,
             )
@@ -319,3 +411,57 @@ def _dispatch_notifications(
             "Dispatched night_summary notifications: %d member(s) for %s %s",
             len(members), node_id, night,
         )
+
+
+#: Silence longer than this while the node last said "dark" is an outage.
+_SILENT_ALERT_S = 30 * 60
+#: Older silences are last night's news; the morning verdict covers them.
+_SILENT_MAX_S = 12 * 3600
+
+
+def watch_live(config: dict | None = None, now: datetime | None = None) -> int:
+    """Alert the operator the moment a node goes silent during its night.
+
+    The morning verdict explains a lost night after the fact; this catches the
+    outage while there is still darkness left to save. One alert per node per
+    night, recorded as an incident so restarts don't repeat it.
+    """
+    from cloud import incidents, live, ops_alerts
+
+    now_utc = now or datetime.now(timezone.utc)
+    alerted = 0
+    rows = db.query(
+        """SELECT s.node_id, s.updated_at, s.heartbeat_s, s.target_name,
+                  n.city, n.utc_offset_hours
+             FROM node_live_state s JOIN nodes n ON n.node_id = s.node_id
+            WHERE s.is_dark = 1 AND n.status = 'active'""")
+    for r in rows:
+        try:
+            last = datetime.fromisoformat(str(r["updated_at"]))
+        except (TypeError, ValueError):
+            continue
+        if last.tzinfo is None:
+            last = last.replace(tzinfo=timezone.utc)
+        age = (now_utc - last).total_seconds()
+        threshold = max(_SILENT_ALERT_S, 3 * float(r.get("heartbeat_s") or 60.0))
+        if not threshold <= age <= _SILENT_MAX_S:
+            continue
+        night = live.night_key(float(r.get("utc_offset_hours") or 0.0), last)
+        key = f"silent_at_night:{night}"
+        if db.query_one(
+            "SELECT 1 AS x FROM reliability_incidents"
+            " WHERE node_id = %s AND idempotency_key = %s",
+            (r["node_id"], key),
+        ):
+            continue
+        minutes = int(age // 60)
+        incidents.log(r["node_id"], "silent_at_night", severity="error",
+                      detail={"last_seen": r["updated_at"], "night": night,
+                              "silent_min": minutes},
+                      idempotency_key=key)
+        name = r["node_id"] + (f" ({r['city']})" if r.get("city") else "")
+        doing = f" while on {r['target_name']}" if r.get("target_name") else ""
+        ops_alerts.send(f"🟠 {name} went silent{doing} — no heartbeat for "
+                        f"{minutes} min during its night ({night}).", config)
+        alerted += 1
+    return alerted
