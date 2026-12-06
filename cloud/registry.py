@@ -127,7 +127,9 @@ def register_node(info: dict, lp_api_key: str = "", trusted_relink: bool = False
         node_id = existing["node_id"]
         api_key = secrets.token_urlsafe(32)
         api_key_hash = _hash_api_key(api_key)
-        recovery_token = existing.get("recovery_secret") or secrets.token_urlsafe(32)
+        # Rotated with the key: whoever held the old pair loses both, so a
+        # reused ghost never leaks a still-valid secret to its new holder.
+        recovery_token = secrets.token_urlsafe(32)
     elif existing:
         node_id = existing["node_id"]
         api_key = info.get("api_key", "")
@@ -448,8 +450,60 @@ def list_nodes(active_only: bool = False) -> list:
     return rows
 
 
+#: SQL predicate: the node's agent has checked in at least once. Registration
+#: stamps last_heartbeat too, so only first_heartbeat_at (written by
+#: heartbeat()) proves real software ever ran against this row.
+CHECKED_IN_SQL = "COALESCE(first_heartbeat_at, '') <> ''"
+
+#: One physical telescope at one site. A reinstall that lost its credentials
+#: registers a new row for the same instrument; keying on serial + rounded
+#: location folds those together, and the location keeps distinct members
+#: apart even if a model reports a generic serial. Rows without a serial
+#: count individually.
+_TELESCOPE_KEY_SQL = (
+    "COALESCE(NULLIF(telescope_serial, ''), node_id) || '@' || "
+    "round(latitude::numeric, 1) || ',' || round(longitude::numeric, 1)"
+)
+
+
 def count_nodes() -> int:
+    """Telescopes that have actually connected, for public counts.
+
+    Excludes registrations that never checked in (abandoned setups, scripts)
+    and folds re-registrations of the same instrument into one.
+    """
+    return db.query_one(
+        f"SELECT COUNT(DISTINCT {_TELESCOPE_KEY_SQL}) AS n FROM nodes "
+        f"WHERE {CHECKED_IN_SQL} AND status <> 'disabled'")["n"]
+
+
+def count_registered_nodes() -> int:
+    """Every row in the nodes table, ghosts included. Admin diagnostics only."""
     return db.query_one("SELECT COUNT(*) AS n FROM nodes")["n"]
+
+
+def find_reusable_ghost(telescope_serial: str, latitude: float,
+                        longitude: float) -> Optional[str]:
+    """An earlier registration of this same telescope that never checked in.
+
+    Only unclaimed ghosts qualify: no owner, no heartbeat ever, so no agent
+    holds its key and no history hangs off it. Reusing one (with a fresh key)
+    stops an agent that keeps re-registering from minting a row each time.
+    """
+    serial = str(telescope_serial or "").strip()
+    if not serial:
+        return None
+    row = db.query_one(
+        """SELECT n.node_id FROM nodes n
+             LEFT JOIN node_members nm ON nm.node_id = n.node_id
+            WHERE nm.node_id IS NULL
+              AND COALESCE(n.first_heartbeat_at, '') = ''
+              AND n.telescope_serial = %s
+              AND round(n.latitude::numeric, 1) = round(%s::numeric, 1)
+              AND round(n.longitude::numeric, 1) = round(%s::numeric, 1)
+            ORDER BY n.registered_at DESC LIMIT 1""",
+        (serial, latitude, longitude))
+    return row["node_id"] if row else None
 
 
 def count_online_nodes() -> int:

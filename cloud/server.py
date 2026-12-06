@@ -494,9 +494,25 @@ def api_register():
     if slot is None:
         return jsonify({"error": "too many registrations — try again later"}), 429
 
+    # An agent with no credentials re-registers on every attempt. If the same
+    # telescope already left an unclaimed row that never checked in, hand
+    # that row back (re-keyed) instead of minting yet another ghost.
+    ghost = None
+    if not str(info.get("node_id") or "").strip():
+        try:
+            ghost = registry.find_reusable_ghost(
+                info.get("telescope_serial", ""),
+                float(info.get("latitude") or 0.0),
+                float(info.get("longitude") or 0.0))
+        except (TypeError, ValueError):
+            ghost = None
+        if ghost:
+            info["node_id"] = ghost
+
     try:
         creds = registry.register_node(
-            info, _config.get("light_pollution", {}).get("api_key", ""))
+            info, _config.get("light_pollution", {}).get("api_key", ""),
+            trusted_relink=bool(ghost))
     except (ValueError, TypeError) as exc:
         _register_release(source, slot)
         logger.warning("Node registration failed: %s", exc)
