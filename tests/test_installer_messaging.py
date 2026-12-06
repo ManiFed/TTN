@@ -140,7 +140,7 @@ class OpeningTest(unittest.TestCase):
 
     def test_it_tells_them_to_restart_claude(self):
         """It only notices new tools when it starts."""
-        self.assertIn("Quit and reopen Claude Desktop or ChatGPT desktop", POSTINSTALL)
+        self.assertIn("Quit and reopen Claude Desktop", POSTINSTALL)
 
 
 CONCLUSION = (REPO / "build/macos/resources/conclusion.html").read_text()
