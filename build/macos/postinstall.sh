@@ -193,7 +193,7 @@ for _ in $(seq 1 60); do
 done
 if [ "${AGENT_READY}" -eq 0 ]; then
     echo "NOTE: the node software has not answered yet. It may still be"
-    echo "      starting; give it a minute before asking Claude Desktop."
+    echo "      starting; give it a minute before asking your AI assistant."
 fi
 
 # ── Setup assistant ──────────────────────────────────────────────────────────
@@ -252,7 +252,7 @@ if [ "${MCP_REGISTERED:-0}" = "1" ]; then
     fi
     echo ""
 fi
-echo "Say to Claude Desktop:  connect my telescope"
+echo "Say to Claude Desktop or ChatGPT:  connect my telescope"
 echo "Dashboard:   ${DASHBOARD_URL}"
 echo "Service:     com.telescopenet.nodeagent (gui/${CONSOLE_UID})"
 echo "Logs:        ${LOG_DIR}/node_agent.log"

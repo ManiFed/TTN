@@ -1,6 +1,6 @@
 """MCP server over the Telescope Net cloud API.
 
-Runs either as a local stdio server (Claude Code / Claude Desktop) or as a
+Runs either as a local stdio server (Claude Code, Claude Desktop, ChatGPT desktop) or as a
 remote streamable-http server that can be added as a connector:
 
     python -m telescope_mcp.cloud_server                  # stdio
