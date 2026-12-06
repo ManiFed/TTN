@@ -7,8 +7,14 @@ identical. Where the app shows a screen, this returns the JSON behind it.
 
 from __future__ import annotations
 
+import time
+
 from ..client import ApiError, CloudClient, encode_path
 from ..guard import require_confirmation, untrusted
+
+
+SIGN_IN_WAIT_SECONDS = 45.0
+SIGN_IN_POLL_SECONDS = 2.0
 
 
 def register(server, client: CloudClient) -> None:
@@ -25,8 +31,9 @@ def register(server, client: CloudClient) -> None:
         tool call, a transcript, or a model's context.
 
         Give them the link, then call `sign_in_status` with the returned code
-        once they say they have finished. The link is single-use and lasts ten
-        minutes.
+        straight away, without waiting to be told they are done: it waits for
+        them to finish in the browser and returns the moment they do. The link
+        is single-use and lasts ten minutes.
         """
         result = client.post("/auth/browser/start", {})
         return {
@@ -34,8 +41,9 @@ def register(server, client: CloudClient) -> None:
             "code": result.get("code"),
             "expires_at": result.get("expires_at"),
             "next_step": (
-                "Ask them to open that link and sign in or create an account. "
-                "When they say they are done, call sign_in_status with the code."
+                "Give them the link, then immediately call sign_in_status with the "
+                "code. It waits for them to finish signing in, so do not ask them "
+                "to tell you when they are done."
             ),
         }
 
@@ -56,8 +64,10 @@ def register(server, client: CloudClient) -> None:
     def sign_in_status(code: str) -> dict:
         """Finish a browser sign-in started by `sign_in`.
 
-        Call after the member says they have signed in. On success the session
-        is saved on this computer so it survives an MCP process restart; the
+        Call it right after giving the member the link. It waits (up to about
+        45 seconds) for them to finish in the browser and returns as soon as
+        they have; if it comes back still pending, just call it again. On
+        success the session is saved on this computer so it survives an MCP process restart; the
         token itself is never returned.
 
         `code` may be the raw code from `sign_in`, or the full auth-link URL —
@@ -79,8 +89,13 @@ def register(server, client: CloudClient) -> None:
                     "detail": "No sign-in code was provided. Call sign_in for a fresh link.",
                     "next_step": "Call sign_in for a fresh link."}
 
-        result = client.post("/auth/browser/poll", {"code": raw})
-        status = result.get("status")
+        deadline = time.monotonic() + SIGN_IN_WAIT_SECONDS
+        while True:
+            result = client.post("/auth/browser/poll", {"code": raw})
+            status = result.get("status")
+            if status != "pending" or time.monotonic() >= deadline:
+                break
+            time.sleep(SIGN_IN_POLL_SECONDS)
         if status == "approved":
             token = result.get("token")
             if not token:
@@ -117,7 +132,7 @@ def register(server, client: CloudClient) -> None:
                     "detail": "Signed in. Everything on this account is available now."}
         return {"signed_in": False, "status": status,
                 "detail": result.get("detail", ""),
-                "next_step": ("Wait a moment and call sign_in_status again."
+                "next_step": ("They have not finished yet. Call sign_in_status again."
                               if status == "pending" else
                               "Call sign_in for a fresh link.")}
 
