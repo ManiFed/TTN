@@ -43,7 +43,7 @@ class _FakeDb:
             return self.rows.get("vacation", [])
         if "HAVING COUNT(*) > 1" in sql:
             return self.rows.get("duplicates", [])
-        if "last_heartbeat IS NULL" in sql:
+        if "first_heartbeat_at" in sql:
             return self.rows.get("ghosts", [])
         if "SELECT * FROM nodes" in sql:
             return self.rows.get("all_nodes", [])
@@ -115,9 +115,36 @@ class FleetIntegrityTest(unittest.TestCase):
         """An active node that stopped checking in — the silently-dead thread."""
         result = _run(all_nodes=[{
             "node_id": "node_quiet", "status": "active",
+            "first_heartbeat_at": _iso(days=20),
             "last_heartbeat": _iso(hours=30),
         }])
         self.assertIn("heartbeat_gap", _checks_hit(result))
+
+    def test_never_checked_in_node_is_not_a_heartbeat_gap(self):
+        """Registration stamps last_heartbeat, so an abandoned registration
+        looks 'quiet' too. It is a ghost, reported once as such -- not also as
+        a dead heartbeat thread (that doubled every ghost into two warnings)."""
+        result = _run(all_nodes=[{
+            "node_id": "node_ghost", "status": "active",
+            "first_heartbeat_at": "",
+            "last_heartbeat": _iso(days=30),
+        }])
+        self.assertNotIn("heartbeat_gap", _checks_hit(result))
+
+    def test_ghost_check_does_not_key_on_last_heartbeat(self):
+        """The old query looked for an empty last_heartbeat, which registration
+        never leaves empty -- so the check could not fire in production."""
+        seen = []
+
+        class _Spy(_FakeDb):
+            def query(self, sql, params=()):
+                seen.append(sql)
+                return super().query(sql, params)
+
+        with patch.object(integrity, "db", _Spy()):
+            integrity.ghost_registrations()
+        self.assertTrue(any("first_heartbeat_at" in q for q in seen))
+        self.assertFalse(any("last_heartbeat" in q for q in seen))
 
     def test_recent_heartbeat_is_not_flagged(self):
         result = _run(all_nodes=[{
@@ -170,6 +197,7 @@ class FleetIntegrityTest(unittest.TestCase):
             duplicates=[{"node_id": "n_dup", "n": 2}],
             no_key=[{"node_id": "n_key", "registered_at": _iso(days=1)}],
             all_nodes=[{"node_id": "n_quiet", "status": "active",
+                        "first_heartbeat_at": _iso(days=20),
                         "last_heartbeat": _iso(hours=30)}],
         )
         severities = [f["severity"] for f in result["findings"]]

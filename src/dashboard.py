@@ -2389,6 +2389,12 @@ def _cloud_conditions() -> dict:
     node status without opening the Node Agent dashboard.
     """
     out: dict = {}
+    # Which build is running, so the operator can see who has a fix.
+    try:
+        from src.app_version import current_version
+        out["agent_version"] = current_version()
+    except Exception:
+        pass
     if _safety_mgr is not None:
         try:
             s = _safety_mgr.status()
@@ -8144,6 +8150,49 @@ def api_geocode():
 
 # ── Entry point ────────────────────────────────────────────────────────────────
 
+_self_updater = None
+
+
+def _start_self_updater() -> None:
+    """Keep a packaged node current without the member reinstalling.
+
+    Only a packaged macOS app updates itself; a source checkout reports "dev"
+    and the updater does nothing. Updates install in daylight, never while a
+    schedule is running, and restart through launchd's KeepAlive.
+    """
+    global _self_updater
+    try:
+        from src.self_update import SelfUpdater
+
+        def _fetch_versions() -> dict:
+            return _cloud._get("/api/v1/versions") if _cloud is not None else {}
+
+        def _can_update_now() -> bool:
+            if _cloud_state().get("is_dark"):
+                return False
+            with _sched_lock:
+                return not _sched_state.get("running")
+
+        def _restart() -> None:
+            logger.warning("Restarting to finish a software update")
+            logging.shutdown()
+            os._exit(0)  # launchd KeepAlive starts the new version
+
+        _self_updater = SelfUpdater(
+            data_dir=_DATA_DIR.resolve(),
+            fetch_versions=_fetch_versions,
+            can_update_now=_can_update_now,
+            request_restart=_restart,
+            enabled=lambda: bool((_load_config().get("updates") or {}).get("auto", True)),
+        )
+        # Start-counting and rollback already ran in main_service, before this
+        # module was imported, so a crash during import is still counted.
+        logger.info("Self-update: running %s", _self_updater.current)
+        _self_updater.start()
+    except Exception as exc:
+        logger.warning("Self-updater not started: %s", exc)
+
+
 def launch(port: int = 5173) -> None:
     global _safety_mgr, _image_watcher, _cloud, _commissioning, _supervisor
 
@@ -8340,8 +8389,10 @@ def launch(port: int = 5173) -> None:
         discover_servers=_supervisor_discover,
         persist_default_server=_supervisor_persist_default,
         fetch_identity=_supervisor_fetch_identity,
+        is_dark=lambda: bool(_cloud_state().get("is_dark")),
     )
     _supervisor.start()
+    _start_self_updater()
 
     flask_thread = threading.Thread(
         target=lambda: app.run(

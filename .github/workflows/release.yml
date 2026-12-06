@@ -123,6 +123,10 @@ jobs:
           bash build/macos/build_dmg.sh
           # Stable-named copy so the download link never needs a code change
           cp "dist/TelescopeNetNode-${VERSION}-macOS.pkg" "dist/TelescopeNetNode-macOS.pkg"
+          # Self-update asset: the same signed bundle the pkg installs, zipped
+          # with ditto so code signatures and symlinks survive (src/self_update.py).
+          ditto -c -k --keepParent dist/TelescopeNetNode.app dist/TelescopeNetNode-macOS.app.zip
+          (cd dist && shasum -a 256 TelescopeNetNode-macOS.app.zip > TelescopeNetNode-macOS.app.zip.sha256)
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -132,6 +136,8 @@ jobs:
           gh release create "${TAG}" \
             "dist/TelescopeNetNode-${VERSION}-macOS.pkg" \
             "dist/TelescopeNetNode-macOS.pkg" \
+            dist/TelescopeNetNode-macOS.app.zip \
+            dist/TelescopeNetNode-macOS.app.zip.sha256 \
             --repo "${{ github.repository }}" \
             --title "Node Agent ${TAG}" \
             --generate-notes \

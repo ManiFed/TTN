@@ -209,7 +209,15 @@ def main() -> None:
     parser.add_argument("--mcp", action="store_true",
                         help="Serve the MCP tool interface on stdio instead of "
                              "running the dashboard (used by AI assistants)")
+    parser.add_argument("--version", action="store_true",
+                        help="print this agent's version and exit (the "
+                             "self-updater runs it to check a new build starts)")
     args = parser.parse_args()
+
+    if args.version:
+        from src.app_version import current_version
+        print(current_version())
+        return
 
     if args.install_star_catalog:
         # Before any data-dir setup: this runs as root and must not leave
@@ -290,8 +298,34 @@ def main() -> None:
         sys.exit(0)
     signal.signal(signal.SIGTERM, _sigterm)
 
+    # Before the dashboard is imported: a build that crashes while importing
+    # or initialising it must still be counted, or a bad update never rolls
+    # back and the node stays down.
+    _account_for_update_start()
+
     import src.dashboard as dashboard
     dashboard.launch(port=args.port)
+
+
+def _account_for_update_start() -> None:
+    """Count this start of a just-installed version; roll back a bad one."""
+    try:
+        from src.self_update import SelfUpdater
+
+        def _restart() -> None:
+            logger.warning("Restarting to restore the previous version")
+            logging.shutdown()
+            os._exit(0)  # launchd KeepAlive starts the restored version
+
+        outcome = SelfUpdater(
+            data_dir=pathlib.Path("data").resolve(),
+            fetch_versions=lambda: {},
+            can_update_now=lambda: False,
+            request_restart=_restart,
+        ).on_startup()
+        logger.info("Update startup check: %s", outcome)
+    except Exception as exc:
+        logger.warning("Update startup check failed: %s", exc)
 
 
 def _run_mcp_server() -> None:

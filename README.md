@@ -836,10 +836,10 @@ Check `aavso_submissions/YYYY-MM-DD/*_response.txt` for the raw WebObs error mes
 ### "Host is down" despite Seestar app showing connected
 The ALPACA HTTP server has wedged while the core firmware remains operational. The Seestar app talks to the firmware directly; ALPACA is a separate HTTP service that can fail independently. Recovery: **Settings → Restart** in the Seestar app (a full firmware reboot, not just app relaunch).
 
-### SafetyManager stuck in unsafe state after reconnect
-The SafetyManager lost contact for longer than `disconnect_timeout` and triggered emergency park. The unsafe state does not self-clear. Recovery: restart `dashboard.py`. The manager initialises safe on startup and re-attaches cleanly.
+### SafetyManager unsafe after a disconnect
+If the telescope is unreachable for longer than `disconnect_timeout`, the SafetyManager parks and marks itself unsafe. This clears by itself on the first successful heartbeat or reconnect; a restart is no longer needed. A dawn latch also clears itself once the sun is back below the threshold.
 
-Root causes: Seestar WiFi drop, Seestar app crash, host machine sleep. Prevention: increase `disconnect_timeout`, fix WiFi signal quality, ensure `sleep_prevention` is active.
+Root causes: Seestar WiFi drop, Seestar app crash, host machine sleep. Prevention: fix WiFi signal quality, ensure `sleep_prevention` is active. An outage that lasts 20 minutes after dark is reported to the cloud as `telescope_unreachable`, and the owner is told how to fix it the next morning (see [docs/NIGHT_VERDICTS.md](docs/NIGHT_VERDICTS.md)).
 
 ### "ErrorNumber 1024: Method Unpark is not implemented"
 The Seestar S50 ALPACA driver does not implement `Unpark`. Unpark from within the Seestar app. The dashboard Unpark button has no effect on this device.

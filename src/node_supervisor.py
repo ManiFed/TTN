@@ -52,6 +52,11 @@ _RECONNECT_MAX_S = 600.0
 # Wall-vs-monotonic divergence beyond this means the host slept
 _SLEEP_GAP_S = 90.0
 
+# Telescope unreachable this long after dark is an outage worth a person's
+# attention: reported to the cloud once (error severity is forwarded), so the
+# morning verdict can say "telescope unreachable" instead of guessing.
+UNREACHABLE_ALERT_S = 20 * 60
+
 
 class NodeSupervisor:
     def __init__(
@@ -65,6 +70,7 @@ class NodeSupervisor:
         discover_servers: Optional[Callable[[], list]] = None,
         persist_default_server: Optional[Callable[[str, int], None]] = None,
         fetch_identity: Optional[Callable[[str, int], dict]] = None,
+        is_dark: Optional[Callable[[], bool]] = None,
     ) -> None:
         self._load_config = load_config
         self._devices_connected = devices_connected
@@ -81,6 +87,11 @@ class NodeSupervisor:
         # simulator that happens to occupy the saved IP/port is rejected
         # rather than accepted as "reconnected".
         self._fetch_identity = fetch_identity
+        # Optional: whether it is observing-dark now. Without it, outages are
+        # never escalated (a telescope switched off by day is normal).
+        self._is_dark = is_dark
+        self._unreachable_since: Optional[float] = None   # monotonic
+        self._unreachable_reported = False
 
         self.found: list = []
         self._stop = threading.Event()
@@ -122,9 +133,56 @@ class NodeSupervisor:
     def tick(self, now_mono: Optional[float] = None) -> None:
         now = time.monotonic() if now_mono is None else now_mono
         self._check_host_sleep()
+        self._track_outage(now)
         self._check_device_connection(now)
         self._check_image_watcher(now)
         self._check_disk(now)
+
+    # ── Telescope outage escalation ────────────────────────────────────────────
+
+    def _track_outage(self, now: float) -> None:
+        """Escalate a long after-dark telescope outage to the cloud, once.
+
+        Reconnect attempts log a warning each time, but warnings stay on this
+        computer. An owner whose Seestar is off, out of Station mode, or wedged
+        needs to be told, and only the cloud can tell them.
+        """
+        try:
+            connected = bool(self._devices_connected())
+        except Exception:
+            connected = False
+        if connected:
+            if self._unreachable_reported:
+                telemetry.event(
+                    "telescope_reachable_again", severity="info",
+                    detail={"outage_min": int((now - (self._unreachable_since or now)) // 60)})
+            self._unreachable_since = None
+            self._unreachable_reported = False
+            return
+        dark = False
+        if self._is_dark is not None:
+            try:
+                dark = bool(self._is_dark())
+            except Exception:
+                dark = False
+        if not dark:
+            # Daytime outages don't count, and a new night starts the clock afresh.
+            self._unreachable_since = None
+            self._unreachable_reported = False
+            return
+        if self._unreachable_since is None:
+            self._unreachable_since = now
+            return
+        outage = now - self._unreachable_since
+        if outage >= UNREACHABLE_ALERT_S and not self._unreachable_reported:
+            self._unreachable_reported = True
+            cfg = self._load_config() or {}
+            default = (cfg.get("alpaca") or {}).get("default_server") or {}
+            telemetry.event(
+                "telescope_unreachable", severity="error",
+                detail={"outage_min": int(outage // 60),
+                        "saved_host": str(default.get("address") or ""),
+                        "saved_port": int(default.get("port") or 0)})
 
     # ── Host sleep detection ───────────────────────────────────────────────────
 

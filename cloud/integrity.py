@@ -101,9 +101,12 @@ def ghost_registrations(age_hours: float = GHOST_AGE_HOURS) -> list[dict]:
     individually, but a rising count means the onboarding path is broken again.
     """
     findings = []
+    # Not last_heartbeat: registration stamps it, so it is never empty and a
+    # check on it can never fire. first_heartbeat_at is only written by a
+    # real heartbeat.
     for row in db.query(
         "SELECT node_id, telescope_model, registered_at FROM nodes "
-        "WHERE last_heartbeat IS NULL OR last_heartbeat = ''"
+        f"WHERE NOT ({registry.CHECKED_IN_SQL})"
     ):
         age = _age_hours(row.get("registered_at"))
         if age is None or age < age_hours:
@@ -173,8 +176,8 @@ def heartbeat_gaps(gap_hours: float = HEARTBEAT_GAP_HOURS) -> list[dict]:
         if status in ("vacation", "sleeping", "disabled", "contributor"):
             continue
         last = row.get("last_heartbeat")
-        if not last:
-            continue  # covered by ghost_registrations
+        if not last or not row.get("first_heartbeat_at"):
+            continue  # never checked in: covered by ghost_registrations
         age = _age_hours(last)
         if age is None or age < gap_hours:
             continue

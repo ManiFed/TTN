@@ -1,0 +1,293 @@
+"""
+Self-update for the packaged macOS node agent.
+
+Over a 30-night trial a volunteer's node will need fixes. If every fix meant
+asking them to download and reinstall, "runs without help" would be false. So
+the agent updates itself:
+
+  1. A few times a day, only in daylight with nothing observing, it asks the
+     cloud for the newest release (GET /api/v1/versions).
+  2. It downloads the zipped app bundle over HTTPS, checks the SHA-256 the
+     release published, unpacks it, and checks it: right version, same code
+     signing team as the running app (when signed), and the new binary runs
+     `--version` successfully.
+  3. It swaps the bundle's Contents directory in place (the installer makes
+     the bundle owned by the member, so no password is needed) and exits;
+     launchd's KeepAlive starts the new version.
+  4. If the new version keeps failing to start, the next start rolls back to
+     the previous Contents and never retries that version.
+
+Every outcome is a telemetry event; failures are error severity, so they
+reach the cloud as incidents.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Callable, Optional
+
+from src import app_version, telemetry
+
+logger = logging.getLogger("self_update")
+
+CHECK_INTERVAL_S = 6 * 3600
+FIRST_CHECK_DELAY_S = 15 * 60
+#: Uptime after which a freshly installed version counts as healthy.
+HEALTHY_AFTER_S = 10 * 60
+#: Starts allowed for a new version before it is rolled back.
+MAX_START_ATTEMPTS = 3
+MAX_DOWNLOAD_BYTES = 600 * 1024 * 1024
+
+PENDING_FILE = "update_pending.json"
+SKIP_FILE = "update_skip.json"
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _download(url: str, dest: Path) -> None:
+    import requests
+    if not url.startswith("https://"):
+        raise ValueError("update URL must be https")
+    with requests.get(url, stream=True, timeout=60) as resp:
+        resp.raise_for_status()
+        total = 0
+        with dest.open("wb") as fh:
+            for chunk in resp.iter_content(1024 * 1024):
+                total += len(chunk)
+                if total > MAX_DOWNLOAD_BYTES:
+                    raise ValueError("update download too large")
+                fh.write(chunk)
+
+
+class SelfUpdater:
+    def __init__(
+        self,
+        data_dir: Path,
+        fetch_versions: Callable[[], dict],
+        can_update_now: Callable[[], bool],
+        request_restart: Callable[[], None],
+        enabled: Callable[[], bool] = lambda: True,
+        app: Optional[Path] = None,
+        current: Optional[str] = None,
+        run: Callable = subprocess.run,
+        download: Callable[[str, Path], None] = _download,
+    ) -> None:
+        self.data_dir = Path(data_dir)
+        self._fetch_versions = fetch_versions
+        self._can_update_now = can_update_now
+        self._request_restart = request_restart
+        self._enabled = enabled
+        self.app = app if app is not None else app_version.bundle_path()
+        self.current = current or (
+            app_version.bundle_version(self.app) if self.app else None
+        ) or app_version.DEV_VERSION
+        self._run = run
+        self._download = download
+        self._stop = threading.Event()
+        self._started_mono = time.monotonic()
+
+    # ── markers ────────────────────────────────────────────────────────────
+
+    def _read(self, name: str) -> dict:
+        try:
+            return json.loads((self.data_dir / name).read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def _write(self, name: str, data: dict) -> None:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        (self.data_dir / name).write_text(json.dumps(data))
+
+    def _clear(self, name: str) -> None:
+        try:
+            (self.data_dir / name).unlink()
+        except FileNotFoundError:
+            pass
+
+    # ── startup / health ───────────────────────────────────────────────────
+
+    def on_startup(self) -> str:
+        """Count starts of a just-installed version; roll back a bad one."""
+        pending = self._read(PENDING_FILE)
+        if not pending:
+            return "none"
+        if pending.get("to") != self.current:
+            # The swap never took effect; nothing to verify.
+            self._clear(PENDING_FILE)
+            telemetry.event("update_failed", severity="error",
+                            detail={"to": pending.get("to"),
+                                    "running": self.current,
+                                    "stage": "swap_not_effective"})
+            return "not_applied"
+        pending["attempts"] = int(pending.get("attempts") or 0) + 1
+        if pending["attempts"] > MAX_START_ATTEMPTS:
+            self.rollback(pending, reason="did not stay up")
+            return "rolled_back"
+        self._write(PENDING_FILE, pending)
+        return "verifying"
+
+    def mark_healthy(self) -> bool:
+        """After the new version has run a while, make the update final."""
+        pending = self._read(PENDING_FILE)
+        if not pending or pending.get("to") != self.current:
+            return False
+        self._clear(PENDING_FILE)
+        if self.app:
+            shutil.rmtree(self.app / "Contents.previous", ignore_errors=True)
+        telemetry.event("update_installed", severity="info",
+                        detail={"from": pending.get("from"), "to": self.current})
+        return True
+
+    def rollback(self, pending: dict, reason: str) -> None:
+        previous = self.app / "Contents.previous" if self.app else None
+        if previous is None or not previous.is_dir():
+            self._clear(PENDING_FILE)
+            telemetry.event("update_failed", severity="error",
+                            detail={"to": pending.get("to"),
+                                    "stage": "rollback_unavailable",
+                                    "reason": reason})
+            return
+        failed = self.app / "Contents.failed"
+        shutil.rmtree(failed, ignore_errors=True)
+        (self.app / "Contents").rename(failed)
+        previous.rename(self.app / "Contents")
+        shutil.rmtree(failed, ignore_errors=True)
+        self._clear(PENDING_FILE)
+        self._write(SKIP_FILE, {"version": pending.get("to")})
+        telemetry.event("update_rolled_back", severity="error",
+                        detail={"bad_version": pending.get("to"),
+                                "restored": pending.get("from"),
+                                "reason": reason})
+        self._request_restart()
+
+    # ── checking and installing ────────────────────────────────────────────
+
+    def check_and_install(self) -> str:
+        if self.app is None or app_version.parse(self.current) is None:
+            return "dev"
+        if not self._enabled():
+            return "disabled"
+        if self._read(PENDING_FILE):
+            return "verifying"
+        if not self._can_update_now():
+            return "busy"
+        info = self._fetch_versions() or {}
+        latest = str(info.get("latest") or "")
+        if not app_version.is_newer(latest, self.current):
+            return "current"
+        if self._read(SKIP_FILE).get("version") == latest:
+            return "skipped_bad_version"
+        url = str(info.get("node_macos_update_url") or "")
+        expected = str(info.get("node_macos_update_sha256") or "").lower()
+        if not url or len(expected) != 64:
+            return "no_asset"
+        try:
+            self._install(url, expected, latest)
+        except Exception as exc:
+            logger.warning("Self-update to %s failed: %s", latest, exc)
+            telemetry.event("update_failed", severity="error",
+                            detail={"to": latest, "from": self.current,
+                                    "stage": "install", "error": str(exc)[:300]})
+            return "failed"
+        return "installed"
+
+    def _install(self, url: str, expected_sha: str, version: str) -> None:
+        # Staged inside the bundle so the final swap is a same-directory rename.
+        staging = self.app / ".update-staging"
+        shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir()
+        try:
+            archive = staging / "update.zip"
+            self._download(url, archive)
+            got = _sha256(archive)
+            if got != expected_sha:
+                raise ValueError(f"checksum mismatch ({got[:12]}…)")
+            self._run(["/usr/bin/ditto", "-x", "-k", str(archive), str(staging)],
+                      check=True, capture_output=True, timeout=600)
+            new_app = staging / self.app.name
+            self._verify(new_app, version)
+            self._swap(new_app)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        self._write(PENDING_FILE, {"from": self.current, "to": version,
+                                   "attempts": 0, "at": time.time()})
+        telemetry.event("update_restarting", severity="info",
+                        detail={"from": self.current, "to": version})
+        self._request_restart()
+
+    def _team_id(self, app: Path) -> str:
+        proc = self._run(["/usr/bin/codesign", "-dv", str(app)],
+                         capture_output=True, text=True, timeout=60)
+        for line in (proc.stderr or "").splitlines():
+            if line.startswith("TeamIdentifier="):
+                team = line.split("=", 1)[1].strip()
+                return "" if team == "not set" else team
+        return ""
+
+    def _verify(self, new_app: Path, version: str) -> None:
+        if app_version.bundle_version(new_app) != version:
+            raise ValueError("downloaded bundle has the wrong version")
+        exe = new_app / "Contents" / "MacOS" / self.app.stem
+        if not exe.is_file():
+            raise ValueError("downloaded bundle has no executable")
+        current_team = self._team_id(self.app)
+        if current_team:
+            # A signed install only ever accepts the same team's signature.
+            self._run(["/usr/bin/codesign", "--verify", "--deep", "--strict",
+                       str(new_app)], check=True, capture_output=True, timeout=300)
+            if self._team_id(new_app) != current_team:
+                raise ValueError("downloaded bundle is signed by a different team")
+        proc = self._run([str(exe), "--version"], capture_output=True,
+                         text=True, timeout=180)
+        if proc.returncode != 0 or version not in (proc.stdout or ""):
+            raise ValueError("new version failed its start-up check")
+
+    def _swap(self, new_app: Path) -> None:
+        contents = self.app / "Contents"
+        previous = self.app / "Contents.previous"
+        shutil.rmtree(previous, ignore_errors=True)
+        contents.rename(previous)
+        try:
+            (new_app / "Contents").rename(contents)
+        except OSError:
+            previous.rename(contents)
+            raise
+
+    # ── background loop ────────────────────────────────────────────────────
+
+    def start(self) -> None:
+        threading.Thread(target=self._loop, daemon=True,
+                         name="self-update").start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _loop(self) -> None:
+        if self._stop.wait(min(HEALTHY_AFTER_S, FIRST_CHECK_DELAY_S)):
+            return
+        try:
+            self.mark_healthy()
+        except Exception as exc:
+            logger.warning("Could not finalise update: %s", exc)
+        if self._stop.wait(max(0, FIRST_CHECK_DELAY_S - HEALTHY_AFTER_S)):
+            return
+        while not self._stop.is_set():
+            try:
+                outcome = self.check_and_install()
+                logger.info("Self-update check: %s", outcome)
+            except Exception as exc:
+                logger.warning("Self-update check failed: %s", exc)
+            self._stop.wait(CHECK_INTERVAL_S)

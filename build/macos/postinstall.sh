@@ -97,6 +97,14 @@ fi
 chown "${CONSOLE_USER}:staff" "${CONFIG}"
 chmod 600 "${CONFIG}"
 
+# ── Let the agent update itself ───────────────────────────────────────────────
+# The agent runs as the console user and swaps its own bundle's Contents when
+# a new release is out (src/self_update.py), so a fix reaches every node
+# without the member reinstalling or typing an admin password. That needs the
+# bundle owned by them. The new build is only accepted if its checksum matches
+# the release and, on a signed install, it carries the same signing team.
+chown -R "${CONSOLE_USER}:staff" "${APP_DIR}"
+
 # ── Register the MCP server with Claude Desktop ───────────────────────────────
 # So members never hand-edit claude_desktop_config.json. That step is invisible
 # in an installer, easy to get subtly wrong, and fails silently -- the tools
