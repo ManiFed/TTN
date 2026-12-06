@@ -45,6 +45,7 @@ from typing import Callable, Optional
 from src.shared_models import expand_env
 from src.durable_outbox import DurableOutbox
 from src import credential_store
+from src.atomic_write import atomic_write_text
 
 _PAIR_WORDS = [
     "NOVA","STAR","MOON","LENS","DOME","VEGA","LYRA","ORYX","CRAB","HALO",
@@ -491,7 +492,7 @@ class CloudCommunicator:
         payload = {"node_id": self._node_id, "pair_token": self._pair_token}
         try:
             _STATE_FILE.parent.mkdir(exist_ok=True)
-            _STATE_FILE.write_text(json.dumps(payload, indent=2))
+            atomic_write_text(_STATE_FILE, json.dumps(payload, indent=2))
         except OSError as exc:
             logger.warning("Could not persist cloud_state.json: %s", exc)
 

@@ -316,7 +316,18 @@ class DirectInstallPathTest(unittest.TestCase):
         h = NodeHarness(CLEAN, scenario_s=5, cloud_mode="real",
                         registered=False).boot()
         try:
-            creds = h.cloud.creds     # a node row already exists in the cloud
+            # A virgin node registers itself on boot. The app reads that
+            # identity, claims it, and installs the same node's credentials.
+            deadline = time.monotonic() + 30
+            while not (identity := h.get("/api/cloud/identity")).get("registered"):
+                self.assertLess(time.monotonic(), deadline, "never self-registered")
+                time.sleep(0.2)
+
+            # Another node's credentials must not silently rename this one.
+            status, body = h.post("/api/cloud/credentials", h.cloud.creds)
+            self.assertEqual(status, 409, body)
+
+            creds = {"node_id": identity["node_id"], "api_key": identity["api_key"]}
             status, body = h.post("/api/cloud/credentials", creds)
             self.assertEqual(status, 200,
                              f"agent refused the credentials the app installs: {body}")
