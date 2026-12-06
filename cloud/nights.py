@@ -201,6 +201,24 @@ def _judgeable_nodes(now_utc: datetime) -> list:
     )
 
 
+def _enrolled_after_night_began(node: dict, night: str) -> bool:
+    """True when the node first checked in after `night` began, so the agent
+    was not installed for (all of) it and the night must not be judged."""
+    from cloud import night_verdict
+    raw = str(node.get("first_heartbeat_at") or "")
+    if not raw:
+        return False  # _judgeable_nodes already requires a first check-in
+    try:
+        first = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if first.tzinfo is None:
+            first = first.replace(tzinfo=timezone.utc)
+        start, _end = night_verdict.night_window(
+            night, float(node.get("utc_offset_hours") or 0.0))
+        return first > datetime.fromisoformat(start)
+    except (ValueError, TypeError):
+        return False
+
+
 def _store_verdict(node_id: str, night: str, summary: dict | None,
                    verdict: dict) -> None:
     """Persist the verdict inside the night's summary row."""
@@ -266,6 +284,8 @@ def generate_pending_summaries(config: dict, now: datetime | None = None) -> int
         night = _completed_night_for_node(
             now_utc, float(node.get("utc_offset_hours") or 0.0)
         )
+        if _enrolled_after_night_began(node, night):
+            continue
         if db.query_one(
             "SELECT id FROM night_summaries WHERE node_id = %s AND night = %s",
             (nid, night),

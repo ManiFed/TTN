@@ -46,6 +46,12 @@ class ClassifyTest(unittest.TestCase):
         self.assertFalse(v["clear_night"])
         self.assertFalse(v["notify_owner"])
 
+    def test_weather_hold_is_clouded_not_idle(self):
+        e = ev(weather_hold=True, dark_s=10 * HOUR, clouded_s=0.0)
+        v = night_verdict.describe(night_verdict.classify(e), e)
+        self.assertEqual(v["verdict"], "clouded")
+        self.assertFalse(v["clear_night"])
+
     def test_host_sleep_is_named(self):
         self.assertEqual(night_verdict.classify(
             ev(dark_s=0.0, events=["host_slept"])), "computer_asleep")
@@ -189,6 +195,18 @@ class PendingSummariesWithVerdictTest(unittest.TestCase):
         self.run_night(fake, "observed", previous="")
         nodes_sql = next(s for s in seen if "FROM nodes" in s)
         self.assertIn("first_heartbeat_at", nodes_sql)
+
+
+class EnrollmentTest(unittest.TestCase):
+    def test_night_before_first_check_in_is_not_judged(self):
+        node = {"utc_offset_hours": -5,
+                "first_heartbeat_at": "2026-12-04T15:00:00+00:00"}
+        # Night of 12-03 began 23:00 UTC on 12-03, before the install.
+        self.assertTrue(nights._enrolled_after_night_began(node, "2026-12-03"))
+        self.assertFalse(nights._enrolled_after_night_began(node, "2026-12-04"))
+
+    def test_missing_first_check_in_does_not_hide_the_night(self):
+        self.assertFalse(nights._enrolled_after_night_began({}, "2026-12-03"))
 
 
 class WatchLiveTest(unittest.TestCase):

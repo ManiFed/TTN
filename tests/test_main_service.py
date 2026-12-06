@@ -41,3 +41,19 @@ def test_macos_default_data_dir_is_in_user_library():
         assert main_service._default_data_dir() == pathlib.Path(
             "/Users/member/Library/Application Support/TelescopeNet/NodeAgent"
         )
+
+
+def test_update_start_is_counted_before_dashboard_import(tmp_path, monkeypatch):
+    """A build that crashes importing the dashboard must still be counted."""
+    monkeypatch.chdir(tmp_path)
+    with mock.patch("src.self_update.SelfUpdater") as updater:
+        updater.return_value.on_startup.return_value = "verifying"
+        main_service._account_for_update_start()
+    updater.return_value.on_startup.assert_called_once()
+    assert updater.call_args.kwargs["data_dir"] == (tmp_path / "data").resolve()
+
+
+def test_update_start_check_never_blocks_startup(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with mock.patch("src.self_update.SelfUpdater", side_effect=RuntimeError("x")):
+        main_service._account_for_update_start()
