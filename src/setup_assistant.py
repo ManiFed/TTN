@@ -18,6 +18,7 @@ from flask import jsonify, request, send_from_directory
 from telescope_mcp import session_store
 from telescope_mcp.client import CloudClient
 from telescope_mcp.guest_link import FAILED, OWNED, link_guest
+from telescope_mcp import codex_config
 from telescope_mcp.register_client import installed_clients
 
 logger = logging.getLogger("setup_assistant")
@@ -67,12 +68,18 @@ def register(app, *, telescope_state, load_config, cloud, set_observer,
             claude = "claude" in " ".join(installed_clients()).lower()
         except Exception:
             claude = False
+        try:
+            chatgpt = bool(codex_config.present())
+        except Exception:
+            chatgpt = False
         client = client_factory()
         return jsonify({
             "telescope": telescope_state(),
             "location": {"latitude": lat or None, "longitude": lon or None},
             "linked": bool(session_store.load(expected_base=client.base)),
-            "claude_installed": claude,
+            "assistants": {"claude": claude, "chatgpt": chatgpt},
+            # Kept for older pages: true when either assistant is here.
+            "claude_installed": claude or chatgpt,
         })
 
     @app.route("/api/setup/link", methods=["POST"])

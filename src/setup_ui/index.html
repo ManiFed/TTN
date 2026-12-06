@@ -56,8 +56,50 @@ input:focus{outline:2px solid var(--accent);outline-offset:1px}
 .pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .say{margin-top:18px;padding:14px 18px;border-radius:12px;background:rgba(143,217,255,.1);font-size:19px}
 :focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+h1:focus-visible{outline:none}
 @media (max-width:760px){body{display:block}.rail{padding:18px 22px}.rail ol{display:flex;gap:14px;margin-top:14px;overflow-x:auto}.rail li{padding:0 0 0 22px;white-space:nowrap;font-size:12px}.rail li::after{display:none}.rail p{display:none}main{padding:26px 22px}.cols,.pair{grid-template-columns:minmax(0,1fr)}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important}}
+
+.guide{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:44px;margin-top:28px;align-items:center}
+.guide .words h2{font-size:24px;font-weight:600;letter-spacing:-.02em;line-height:1.2}
+.guide .words p{margin-top:10px;color:var(--ink-2);font-size:16px;max-width:42ch}
+.dots{display:flex;gap:7px;margin-top:22px}
+.dots b{width:7px;height:7px;border-radius:50%;background:var(--line)}
+.dots b.on{background:var(--warm)}.dots b.past{background:var(--accent)}
+.nav{display:flex;gap:10px;align-items:center;margin-top:8px}
+.nav button{margin-top:12px}
+.stage{position:relative;display:grid;place-items:center;min-height:430px;border-radius:22px;border:1px solid var(--line);background:radial-gradient(90% 70% at 50% 0%,rgba(143,217,255,.16),rgba(143,217,255,.02) 75%)}
+.phone{position:relative;width:196px;height:370px;border-radius:30px;border:2px solid #3a4560;background:#0d1426;padding:18px 12px 12px;overflow:hidden}
+.phone .bar{height:6px;width:54px;margin:-8px auto 12px;border-radius:3px;background:#222c45}
+.phone .hd{font-weight:700;font-size:15px;margin:2px 4px 12px}
+.row{position:relative;display:flex;justify-content:space-between;align-items:center;padding:11px 12px;margin-bottom:6px;border-radius:12px;background:#151e36;font-size:13px;color:var(--ink-2)}
+.row.dim{opacity:.45}
+.row .sw{width:34px;height:20px;border-radius:10px;background:#2a344f;position:relative}
+.row .sw::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#8b93a8}
+.row .sw.on{background:var(--accent)}.row .sw.on::after{left:16px;background:#04121c}
+.tabs{position:absolute;left:0;right:0;bottom:0;display:flex;justify-content:space-around;padding:12px 8px 16px;background:#0a1020;border-top:1px solid var(--line);font-size:11px;color:var(--ink-3)}
+.tabs>span{position:relative;padding:4px 10px;border-radius:10px}
+.apps{display:grid;grid-template-columns:repeat(3,1fr);gap:14px 6px;margin-top:8px;text-align:center;font-size:10px;color:var(--ink-3)}
+.apps i{display:block;width:44px;height:44px;margin:0 auto 4px;border-radius:12px;background:#1a2440}
+.apps .app{position:relative}.apps .app i{background:linear-gradient(135deg,#8FD9FF,#4a7bd0)}
+.win{width:250px;border-radius:12px;border:1px solid #3a4560;background:#0d1426;overflow:hidden}
+.win .tb{display:flex;gap:6px;padding:9px 11px;background:#151e36}
+.win .tb i{width:9px;height:9px;border-radius:50%;background:#3a4560}
+.win .bd{position:relative;padding:20px 18px;font-size:13px;color:var(--ink-2)}
+.win .bd b{display:block;color:var(--ink);font-size:14px;margin-bottom:6px}
+.fake{position:relative;display:inline-block;margin-top:14px;padding:8px 18px;border-radius:100px;font-size:12px;font-weight:600;background:#27304a;color:var(--ink)}
+.fake.go{background:#cfefff;color:#04121c}
+.menu{margin-top:10px;border-radius:8px;background:#151e36;padding:4px}
+.menu div{position:relative;padding:7px 10px;font-size:12px;border-radius:6px}
+.ring{position:absolute;inset:-5px;border-radius:inherit;border:2px solid var(--warm);box-shadow:0 0 0 0 rgba(255,192,122,.55);animation:ring 1.5s ease-out infinite;pointer-events:none}
+.ring::after{content:"";position:absolute;right:-6px;bottom:-14px;width:18px;height:18px;background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M3 2l13 7-6 2 4 7-3 1-4-7-4 4z' fill='white' stroke='black' stroke-width='1.2'/%3E%3C/svg%3E") no-repeat;animation:tap 1.5s ease-in-out infinite}
+@keyframes ring{0%{box-shadow:0 0 0 0 rgba(255,192,122,.55)}80%,100%{box-shadow:0 0 0 14px rgba(255,192,122,0)}}
+@keyframes tap{50%{transform:translate(-3px,-4px) scale(.9)}}
+.mock{animation:in .35s cubic-bezier(.22,1,.36,1)}
+.caption{position:absolute;bottom:10px;left:0;right:0;text-align:center;font-size:11px;color:var(--ink-3)}
+.live{margin-top:22px}
+.quietlink{background:none;border:1px solid var(--line);color:var(--ink-2)}
+@media (max-width:760px){.guide{grid-template-columns:minmax(0,1fr)}.stage{min-height:400px}}
 </style>
 </head>
 <body>
@@ -70,26 +112,20 @@ input:focus{outline:2px solid var(--accent);outline-offset:1px}
   <section data-step="0">
     <span class="kicker">Your telescope</span>
     <h1 tabindex="-1">Bring your telescope home.</h1>
-    <p class="lead">Put it on the same Wi-Fi as this Mac. We’ll find it and connect by ourselves.</p>
-    <div class="cols">
-      <ol class="list">
-        <li>Turn the telescope on and open its app on your phone.</li>
-        <li>Find its Wi-Fi settings. On a Seestar, tap “Me”, then “Wi-Fi”.</li>
-        <li>Turn on <b>Station Mode</b> and join your home network.</li>
-        <li>Leave your phone and this Mac on that same network.</li>
-      </ol>
-      <div>
-        <div class="art" aria-hidden="true"><svg viewBox="0 0 260 200" fill="none" stroke-width="1.5" stroke-linecap="round">
-          <path d="M130 62 56 140M130 62l74 78" stroke="#8FD9FF" stroke-dasharray="2 7" class="flow"/>
-          <circle cx="130" cy="48" r="22" stroke="#8FD9FF"/><path d="M119 46q11-10 22 0M124 52q6-5 12 0" stroke="#8FD9FF"/><circle cx="130" cy="57" r="1.5" fill="#8FD9FF"/>
-          <g stroke="#F2F5FF"><path d="m36 150 34-18M40 158l34-18-8-14-34 18zM54 154l-10 24M54 154l12 24"/><rect x="180" y="136" width="48" height="31" rx="3"/><path d="M172 174h64"/></g>
-          <g fill="#8b93a8" font-size="10" text-anchor="middle" letter-spacing="1.5"><text x="130" y="16">HOME WI-FI</text><text x="54" y="194">TELESCOPE</text><text x="204" y="194">MAC</text></g></svg></div>
+    <div class="guide">
+      <div class="words">
+        <div id="g0words"></div>
+        <div class="dots" id="g0dots"></div>
+        <div class="nav"><button class="quiet" id="g0back">Back</button><button id="g0next">Next</button></div>
         <p class="note">The telescope’s app can say “connected” while it is still on its own network. Station Mode has to be on. <a href="https://thetelescope.net/wifi-setup.html" target="_blank" rel="noopener" style="color:var(--accent)">Not a Seestar?</a></p>
       </div>
+      <div class="stage" id="g0stage" aria-hidden="true"></div>
     </div>
-    <div class="status" id="scope" role="status"><i></i><span>Looking for your telescope…</span></div>
-    <div class="picks" id="picks"></div>
-    <button data-next id="scopeNext" disabled>Continue</button>
+    <div class="live">
+      <div class="status" id="scope" role="status"><i></i><span>Looking for your telescope…</span></div>
+      <div class="picks" id="picks"></div>
+      <button data-next id="scopeNext" disabled>Continue</button>
+    </div>
   </section>
 
   <section data-step="1" hidden>
@@ -109,40 +145,119 @@ input:focus{outline:2px solid var(--accent);outline-offset:1px}
   </section>
 
   <section data-step="2" hidden>
-    <span class="kicker">Claude</span>
+    <span class="kicker">Your assistant</span>
     <h1 tabindex="-1">Meet your telescope’s voice.</h1>
-    <p class="lead">From now on you run everything by asking Claude, in plain English.</p>
-    <div class="status" id="claude" role="status"><i></i><span></span></div>
-    <ol class="list" style="margin-top:20px">
-      <li>Install the Claude desktop app and sign in to it.<br><a class="button" id="getClaude" href="https://claude.ai/download" target="_blank" rel="noopener">Download Claude</a></li>
-      <li>Restart Claude so it notices your telescope.<br><button id="restart">Restart Claude for me</button><span id="byHand" hidden>Press ⌘Q in Claude, then open it again.</span></li>
-      <li>If Claude asks to use telescope-net, read the request and allow it.</li>
-    </ol>
-    <button data-next id="claudeNext" disabled>I’ve restarted Claude</button>
+    <div class="guide">
+      <div class="words">
+        <div id="g2words"></div>
+        <div class="dots" id="g2dots"></div>
+        <div class="nav"><button class="quiet" id="g2back">Back</button><button id="g2next">Next</button></div>
+        <div class="picks" id="switch" style="grid-auto-flow:column;justify-content:start" hidden></div>
+        <div class="status" id="claude" role="status" style="margin-top:18px"><i></i><span></span></div>
+      </div>
+      <div class="stage" id="g2stage" aria-hidden="true"></div>
+    </div>
   </section>
 
   <section data-step="3" hidden>
     <span class="kicker">All set</span>
     <h1 tabindex="-1">You’re online.</h1>
     <p class="lead" id="doneLead">Your telescope observes on its own on clear nights.</p>
-    <p class="lead">Open a new chat in Claude and say:</p>
+    <p class="lead">Open a new chat in <span class="aName">Claude</span> and say:</p>
     <p class="say">“What’s the plan tonight?”</p>
     <ul class="list" style="margin-top:20px">
       <li>Put the telescope where it can see the sky, and keep it powered.</li>
       <li>Leave this Mac on. A MacBook needs to be plugged in with its lid open.</li>
-      <li>Want to keep your history if this Mac is lost? Ask Claude to add your email.</li>
+      <li>Want to keep your history if this Mac is lost? Ask <span class="aName">Claude</span> to add your email.</li>
     </ul>
     <button id="finish">Finish and remove this assistant</button>
-    <p class="note" id="closeNote" hidden>You can close this window. Everything else happens in Claude.</p>
+    <p class="note" id="closeNote" hidden>You can close this window. Everything else happens in <span class="aName">Claude</span>.</p>
   </section>
 </main>
 <script>
 (function(){
-  var NAMES=['Telescope','About you','Claude','All set'];
+  var NAMES=['Telescope','About you','Assistant','All set'];
   var $=function(id){return document.getElementById(id)};
   // Present only inside the setup app, which can do what a web page cannot.
   var native=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.setup;
   var step=0, restarted=false, owned=false, last=null;
+
+  // ---- Guided frames: a drawn copy of the screen, with a ring on what to press.
+  var R='<span class="ring"></span>';
+  function phone(inner,tabs){return '<div class="mock phone"><div class="bar"></div>'+inner+(tabs||'')+'</div>'}
+  function tabbar(on){return '<div class="tabs">'+['Home','Sky','Me'].map(function(t){return '<span>'+t+(t===on?R:'')+'</span>'}).join('')+'</div>'}
+  var SCOPE_FRAMES=[
+    {t:'Turn the telescope on.',d:'Give it a minute to start, then open its app on your phone.',
+     m:phone('<div class="hd">Your phone</div><div class="apps"><div><i></i>Maps</div><div class="app"><i></i>Seestar'+R+'</div><div><i></i>Mail</div><div><i></i>Photos</div><div><i></i>Music</div><div><i></i>Notes</div></div>')},
+    {t:'Tap “Me”.',d:'It’s the last tab along the bottom of the app.',
+     m:phone('<div class="hd">Seestar</div><div class="row dim">Live view</div><div class="row dim">Planetarium</div>',tabbar('Me'))},
+    {t:'Tap “Wi-Fi”.',d:'In the list under your profile.',
+     m:phone('<div class="hd">Me</div><div class="row dim">My photos</div><div class="row">Wi-Fi'+R+'</div><div class="row dim">Settings</div>',tabbar(''))},
+    {t:'Turn on Station Mode and pick your home network.',d:'Choose the same Wi-Fi this Mac is on. Keep your phone on it too.',
+     m:phone('<div class="hd">Wi-Fi</div><div class="row">Station Mode<span class="sw on"></span>'+R+'</div><div class="row dim">Your home network</div><div class="row dim">Neighbour’s network</div>')}
+  ];
+  // The assistants a person can use. Both run on this Mac and read their own config.
+  var AS={
+    claude:{name:'Claude',url:'https://claude.ai/download',host:'claude.ai/download',bundle:'com.anthropic.claudefordesktop'},
+    chatgpt:{name:'ChatGPT',url:'https://openai.com/chatgpt/desktop/',host:'openai.com/chatgpt/desktop',bundle:'com.openai.codex'}
+  };
+  var have={claude:false,chatgpt:false}, chosen=null;
+  function current(){
+    if(chosen&&have[chosen]) return chosen;
+    return have.claude?'claude':have.chatgpt?'chatgpt':null;
+  }
+  function who(){return AS[current()||'claude'].name}
+  function win(inner){return '<div class="mock win"><div class="tb"><i></i><i></i><i></i></div><div class="bd">'+inner+'</div></div>'}
+  function claudeFrames(){
+    var a=AS[current()||'claude'];
+    return [
+    {t:'Get Claude or ChatGPT.',d:'Either one works, and both are free to download. Open it and sign in. This page notices when it’s there.',
+     m:win('<b>Pick one</b>Claude · ChatGPT<br><span class="fake go">Download'+R+'</span>'),
+     act:'<a class="button" href="'+AS.claude.url+'" target="_blank" rel="noopener">Download Claude</a> <a class="button quietlink" href="'+AS.chatgpt.url+'" target="_blank" rel="noopener">Download ChatGPT</a>'},
+    {t:'Restart '+a.name+'.',d:'So it notices your telescope.',
+     m:win('<b>'+a.name+'</b><div class="menu"><div>About '+a.name+'</div><div>Settings…</div><div>Quit '+a.name+'  ⌘Q'+R+'</div></div>'),
+     act:'<button id="restart">Restart '+a.name+' for me</button><span id="byHand" hidden>Press ⌘Q in '+a.name+', then open it again.</span>'},
+    {t:'Allow telescope-net.',d:a.name+' will ask before it uses your telescope. Read the request, then press Allow.',
+     m:win('<b>Allow telescope-net?</b>'+a.name+' wants to use your telescope.<br><span class="fake">Deny</span> <span class="fake go">Allow'+R+'</span>')}
+  ]}
+  var guides={0:{frames:SCOPE_FRAMES,i:0,pre:'g0'},2:{frames:null,i:0,pre:'g2'}};
+
+  function render(n){
+    var g=guides[n]; if(!g) return;
+    if(n===2) g.frames=claudeFrames();
+    var f=g.frames[g.i], p=g.pre;
+    $(p+'words').innerHTML='<h2></h2><p></p><div class="act"></div>';
+    $(p+'words').querySelector('h2').textContent=f.t;
+    $(p+'words').querySelector('p').textContent=f.d;
+    $(p+'words').querySelector('.act').innerHTML=f.act||'';
+    $(p+'stage').innerHTML=f.m+'<div class="caption">'+(g.i+1)+' of '+g.frames.length+'</div>';
+    $(p+'dots').innerHTML=g.frames.map(function(_,i){return '<b class="'+(i===g.i?'on':i<g.i?'past':'')+'"></b>'}).join('');
+    $(p+'back').hidden=g.i===0;
+    $(p+'next').hidden=g.i===g.frames.length-1&&n===0;
+    $(p+'next').textContent=g.i===g.frames.length-1?'Done':'Next';
+    if(n===2) bindClaude();
+    document.querySelectorAll('.aName').forEach(function(e){e.textContent=who()});
+    if(last) paint(last);
+  }
+  function go(n,d){var g=guides[n]; g.i=Math.max(0,Math.min(g.frames.length-1,g.i+d)); render(n)}
+  $('g0back').onclick=function(){go(0,-1)}; $('g0next').onclick=function(){go(0,1)};
+  $('g2back').onclick=function(){go(2,-1)};
+  $('g2next').onclick=function(){
+    var g=guides[2];
+    if(g.i===g.frames.length-1) show(3); else go(2,1);
+  };
+  function bindClaude(){
+    var r=$('restart'); if(!r) return;
+    if(native){
+      r.onclick=function(){r.textContent='Restarting…';native.postMessage('restart:'+AS[current()||'claude'].bundle)};
+    }else{r.hidden=true;$('byHand').hidden=false}
+  }
+  window.claudeRestarted=function(ok){
+    var r=$('restart'); if(!r) return;
+    r.textContent=ok?who()+' restarted':'Restart '+who()+' for me';
+    $('byHand').hidden=ok;
+    if(ok) setTimeout(function(){if(step===2&&guides[2].i===1) go(2,1)},900);
+  };
 
   function show(n){
     step=n;
@@ -152,7 +267,8 @@ input:focus{outline:2px solid var(--accent);outline-offset:1px}
     }).join('');
     var h=document.querySelector('section[data-step="'+n+'"] h1');
     h.focus({preventScroll:true});
-    if(owned) $('doneLead').textContent='This telescope already has an account. Ask Claude to sign you in.';
+    if(owned) $('doneLead').textContent='This telescope already has an account. Ask your assistant to sign you in.';
+    render(n);
   }
   function status(el, kind, text){
     el.className='status'+(kind?' '+kind:'');
@@ -161,7 +277,7 @@ input:focus{outline:2px solid var(--accent);outline-offset:1px}
   }
   function post(url, body){
     return fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})})
-      .then(function(r){return r.json().then(function(j){j.status_ok=r.ok;return j})});
+      .then(function(r){return r.json().catch(function(){return {}}).then(function(j){j.status_ok=r.ok;return j})});
   }
 
   function picks(found){
@@ -183,24 +299,45 @@ input:focus{outline:2px solid var(--accent);outline-offset:1px}
     });
   }
 
-  function apply(s){
-    var first=!last; last=s;
+  var advanced=false;
+  function paint(s){
     var t=s.telescope;
     if(t.connected) status($('scope'),'ok','Connected to '+(t.name||'your telescope')+'.');
     else if(t.error) status($('scope'),'bad',t.error);
-    else if(t.found.length) status($('scope'),'','Choose your telescope below.');
+    else if(t.found.length) status($('scope'),'','Found one. Choose your telescope below.');
     else status($('scope'),'','Looking for your telescope… this can take a minute.');
     picks(t.connected?[]:t.found);
     $('scopeNext').disabled=!t.connected;
-
+    var as=s.assistants||{claude:!!s.claude_installed,chatgpt:false};
+    var changed=as.claude!==have.claude||as.chatgpt!==have.chatgpt;
+    have=as;
+    var cur=current();
+    status($('claude'), cur?'ok':'', cur?AS[cur].name+' is installed on this Mac.':'Waiting for Claude or ChatGPT to be installed…');
+    var sw=$('switch'), both=as.claude&&as.chatgpt;
+    sw.hidden=!both;
+    if(both&&sw.dataset.cur!==cur){
+      sw.dataset.cur=cur; sw.textContent='';
+      ['claude','chatgpt'].forEach(function(k){
+        var b=document.createElement('button'); b.type='button'; b.className='quiet'; b.style.margin='0';
+        b.textContent=(k===cur?'✓ ':'')+AS[k].name;
+        b.onclick=function(){chosen=k; paint(last); render(2)};
+        sw.appendChild(b);
+      });
+    }
+    var r=$('restart'); if(r) r.disabled=!cur;
+    if(changed&&step===2) render(2);
+    $('g2next').disabled=!current();
+  }
+  function apply(s){
+    var first=!last; last=s;
     if(first){
       if(s.location.latitude!=null){$('lat').value=s.location.latitude;$('lon').value=s.location.longitude}
       show(s.linked?2:0);
     }
-    status($('claude'), s.claude_installed?'ok':'', s.claude_installed?'Claude is installed on this Mac.':'Claude isn’t installed yet.');
-    $('getClaude').hidden=s.claude_installed;
-    $('restart').disabled=!s.claude_installed;
-    $('claudeNext').disabled=!s.claude_installed;
+    paint(s);
+    // The page moves on by itself as soon as the thing it asked for happens.
+    if(step===0&&s.telescope.connected&&!advanced){advanced=true;setTimeout(function(){if(step===0)show(1)},1200)}
+    if(step===2&&current()&&guides[2].i===0) go(2,1);
   }
   function tick(){
     return fetch('/api/setup/status').then(function(r){if(!r.ok) throw new Error(); return r.json()}).then(apply)
@@ -229,14 +366,8 @@ input:focus{outline:2px solid var(--accent);outline-offset:1px}
   };
 
   if(native){
-    $('restart').onclick=function(){$('restart').textContent='Restarting…';native.postMessage('restartClaude')};
-    window.claudeRestarted=function(ok){
-      $('restart').textContent=ok?'Claude restarted':'Restart Claude for me';
-      $('byHand').hidden=ok;
-    };
     $('finish').onclick=function(){native.postMessage('finish')};
   }else{
-    $('restart').hidden=true; $('byHand').hidden=false;
     $('finish').hidden=true; $('closeNote').hidden=false;
   }
 
