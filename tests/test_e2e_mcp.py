@@ -82,7 +82,7 @@ class EndToEndMcpTest(unittest.TestCase):
 
     # ── the real protocol ─────────────────────────────────────────────────
 
-    def _session(self, admin: bool = False):
+    def _session(self, admin: bool = False, token: str = ""):
         """A real MCP client talking to the server as a subprocess."""
         import asyncio
         from mcp import ClientSession
@@ -91,6 +91,8 @@ class EndToEndMcpTest(unittest.TestCase):
         env = {**os.environ,
                "TELESCOPE_MCP_CLOUD_BASE": self.base,
                "TELESCOPE_MCP_ENV": "sim"}
+        if token:
+            env["TELESCOPE_MCP_TOKEN"] = token
         if admin:
             env["TELESCOPE_MCP_ADMIN_KEY"] = self.ADMIN_KEY
         else:
@@ -102,9 +104,9 @@ class EndToEndMcpTest(unittest.TestCase):
             cwd=REPO, env=env)
         return params, asyncio, ClientSession, stdio_client
 
-    def _run(self, body, admin: bool = False):
+    def _run(self, body, admin: bool = False, token: str = ""):
         """Drive `body(call)` inside a live MCP session; returns its result."""
-        params, asyncio, ClientSession, stdio_client = self._session(admin)
+        params, asyncio, ClientSession, stdio_client = self._session(admin, token)
 
         async def main():
             async with stdio_client(params) as (read, write):
@@ -138,15 +140,8 @@ class EndToEndMcpTest(unittest.TestCase):
             tools = (await session.list_tools()).tools
             steps["tools_advertised"] = len(tools)
 
-            # -- a brand new member -------------------------------------------
-            import requests
-            reg = requests.post(f"{self.base}/api/v1/auth/register", json={
-                "email": "e2e@example.invalid", "password": "correct horse battery",
-                "display_name": "E2E Member"}, timeout=10)
-            steps["register_status"] = reg.status_code
-
-            ok, me = await call("auth_login", {"email": "e2e@example.invalid",
-                                               "password": "correct horse battery"})
+            # -- who is signed in ---------------------------------------------
+            ok, me = await call("member_me")
             steps["login"] = (ok, me)
 
             # A session token must never come back in the transcript.
@@ -194,7 +189,20 @@ class EndToEndMcpTest(unittest.TestCase):
 
             return steps
 
-        s = self._run(journey)
+        # Members sign in through a browser link; the password never goes
+        # through a tool call. Here the test signs in over REST and hands the
+        # resulting session to the server, as a browser sign-in would.
+        import requests
+        reg = requests.post(f"{self.base}/api/v1/auth/register", json={
+            "email": "e2e@example.invalid", "password": "correct horse battery",
+            "display_name": "E2E Member"}, timeout=10)
+        login = requests.post(f"{self.base}/api/v1/auth/login", json={
+            "email": "e2e@example.invalid", "password": "correct horse battery"},
+            timeout=10)
+        token = (login.json() or {}).get("token", "")
+
+        s = self._run(journey, token=token)
+        s["register_status"] = reg.status_code
 
         self.assertGreater(s["tools_advertised"], 70)
         self.assertEqual(s["register_status"], 200, "member registration failed")

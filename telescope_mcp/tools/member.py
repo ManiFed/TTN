@@ -122,25 +122,6 @@ def register(server, client: CloudClient) -> None:
                               "Call sign_in for a fresh link.")}
 
     @server.tool()
-    def auth_login(email: str, password: str) -> dict:
-        """Sign in to an existing Telescope Net member account.
-
-        Holds the session on this computer (user-only file) so it survives an
-        MCP process restart, and never returns the token. Signing in here does
-        not sign the member out of the app — sessions are per-device.
-
-        There is no sign-up tool: creating an account needs a password, and a
-        password typed into a chat is a password in a transcript. Someone
-        without an account should create one in the Telescope Net app first.
-        """
-        result = client.post("/auth/login", {"email": email, "password": password})
-        token = result.get("token")
-        if not token:
-            return {"signed_in": False, "error": "No token returned."}
-        client.set_token(token)
-        return {"signed_in": True, "user_id": result.get("user_id")}
-
-    @server.tool()
     def auth_logout() -> dict:
         """Sign out, revoking only this session. Other signed-in devices are unaffected."""
         try:
@@ -162,8 +143,7 @@ def register(server, client: CloudClient) -> None:
                 "authenticated": False,
                 "cloud": client.base,
                 "detail": (
-                    "Not signed in. Call sign_in, then sign_in_status "
-                    "(or auth_login)."
+                    "Not signed in. Call sign_in, then sign_in_status."
                 ),
             }
         try:

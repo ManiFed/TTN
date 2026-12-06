@@ -188,14 +188,15 @@ class SecretRedactionTest(unittest.TestCase):
         _, text = call(server, "node_cloud_state", {})
         self.assertNotIn("SUPER-SECRET-KEY-VALUE", text)
 
-    def test_auth_login_does_not_echo_the_session_token(self):
+    def test_sign_in_status_does_not_echo_the_session_token(self):
         client = MagicMock(spec=CloudClient)
         client.base = "https://example.invalid"
-        client.post.return_value = {"token": "SECRET-SESSION-TOKEN",
+        client.post.return_value = {"status": "approved",
+                                    "token": "SECRET-SESSION-TOKEN",
                                     "user_id": "user_1"}
+        client.get.return_value = {"user_id": "user_1"}
         server = build_cloud(client)
-        _, text = call(server, "auth_login",
-                       {"email": "a@b.c", "password": "hunter2"})
+        _, text = call(server, "sign_in_status", {"code": "abc123"})
         self.assertNotIn("SECRET-SESSION-TOKEN", text)
         self.assertIn("user_1", text)
         client.set_token.assert_called_once_with("SECRET-SESSION-TOKEN")

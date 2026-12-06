@@ -33,8 +33,8 @@ AGENT_CLIENT = REPO / "app" / "lib" / "api" / "node_agent_client.dart"
 #: means "deliberately not exposed", and must say why.
 CLOUD_PARITY: dict[str, tuple[str, ...]] = {
     # auth
-    "register":                ("auth_login",),   # sign-up stays in the app; see NOT_EXPOSED
-    "login":                   ("auth_login",),
+    "register":                ("sign_in",),      # browser link; the password is typed there
+    "login":                   ("sign_in", "sign_in_status"),
     "logout":                  ("auth_logout",),
     # member data
     "me":                      ("member_me",),

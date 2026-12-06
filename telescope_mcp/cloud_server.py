@@ -8,7 +8,7 @@ remote streamable-http server that can be added as a connector:
 
 Configuration is by environment:
     TELESCOPE_MCP_CLOUD_BASE   default https://api.thetelescope.net
-    TELESCOPE_MCP_TOKEN        member session token (or use auth_login)
+    TELESCOPE_MCP_TOKEN        member session token (or use sign_in)
     TELESCOPE_MCP_ADMIN_KEY    X-Admin-Key, for the admin and integrity tools
     TELESCOPE_MCP_ENV          sim | staging | production   (default sim)
 """
@@ -40,7 +40,7 @@ photometry for AAVSO.
 Orientation:
   - `member_list_nodes` is the usual starting point for "how is my telescope".
   - Most `network_*` and target tools need no sign-in. Everything `member_*`
-    does — call `auth_login` first, or set TELESCOPE_MCP_TOKEN.
+    does — call `sign_in` first, or set TELESCOPE_MCP_TOKEN.
   - `fleet_integrity_check` is the health check for the whole fleet.
 
 Two things to be careful about:

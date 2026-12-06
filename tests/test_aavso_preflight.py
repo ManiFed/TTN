@@ -161,8 +161,8 @@ class TonightAcceptAavsoPreflightTest(unittest.TestCase):
         path = self.client.post.call_args[0][0]
         self.assertIn("node_600334db", path)
 
-    def test_scheduled_night_accept_also_refuses(self):
-        text, _ = _call(self.server, "scheduled_night_accept", {
+    def test_dated_tonight_accept_also_refuses(self):
+        text, _ = _call(self.server, "tonight_accept", {
             "node_id": "node_600334db", "date": "2026-09-10",
         })
         self.client.post.assert_not_called()
@@ -186,9 +186,9 @@ class TonightAcceptAavsoPreflightTest(unittest.TestCase):
         self.assertIn("could not verify", text.lower())
         self.assertIn("aavso", text.lower())
 
-    def test_scheduled_night_accept_skips_local_preflight_for_sibling(self):
+    def test_dated_tonight_accept_skips_local_preflight_for_sibling(self):
         """Local /api/aavso only gates this computer's node (Codex P2)."""
-        text, _ = _call(self.server, "scheduled_night_accept", {
+        text, _ = _call(self.server, "tonight_accept", {
             "node_id": "node_sibling", "date": "2026-09-10",
         })
         self.client.post.assert_called_once()
@@ -196,6 +196,20 @@ class TonightAcceptAavsoPreflightTest(unittest.TestCase):
         self.assertIn("node_sibling", path)
         # Local node is unready in setUp; sibling must not inherit that refuse.
         self.assertNotIn("aavso.dry_run", text)
+
+    def test_tonight_and_decline_accept_a_future_date(self):
+        """The old scheduled_night* tools are now a `date` argument."""
+        self.client.get.return_value = {"node_id": "node_sibling"}
+        _call(self.server, "tonight", {"node_id": "node_sibling", "date": "2026-09-10"})
+        self.assertIn("/nights/2026-09-10", self.client.get.call_args[0][0])
+
+        _call(self.server, "tonight_decline",
+              {"node_id": "node_sibling", "date": "2026-09-10"})
+        self.assertIn("/nights/2026-09-10", self.client.post.call_args[0][0])
+        self.assertEqual(self.client.post.call_args[0][1]["decision"], "decline")
+
+        text, _ = _call(self.server, "tonight", {"date": "2026-09-10"})
+        self.assertIn("which node", text.lower())
 
 
 # ── node: schedule start gate ─────────────────────────────────────────────────
