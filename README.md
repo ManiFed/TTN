@@ -1002,19 +1002,3 @@ Non-fatal — no cover calibrator device is configured at ALPACA index 0. Suppre
 | Marketing site | HTML/CSS/JavaScript (static) | `tour.html` — interactive scrollytelling, Aladin Lite sky vis, live API data |
 | Member app | Flutter / Dart (macOS) | Real backend integration, AI Help assistant, TTS, and strong accessibility focus |
 | AI member support | OpenRouter (Claude Haiku) | Rate-limited chat in-app; queues safe config patches for node agents |
-
----
-
-## Further Reading
-
-- [ALPACA Specification](https://ascom-standards.org/Developer/Alpaca.pdf)
-- [AAVSO Extended File Format](https://www.aavso.org/aavso-extended-file-format)
-- [AAVSO WebObs](https://www.aavso.org/webobs)
-- [ASTAP plate solver](https://www.hnsky.org/astap.htm)
-- [photutils documentation](https://photutils.readthedocs.io/)
-- [Astroquery (Gaia / AAVSO VSP)](https://astroquery.readthedocs.io/)
-
----
-
-*The Telescope Net — The night sky belongs to everyone.*
-*Founded 2025.*
