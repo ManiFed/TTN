@@ -54,13 +54,18 @@ def register(server, client: CloudClient) -> None:
 
     @server.tool()
     def sky_quality(latitude: float, longitude: float) -> dict:
-        """Sky darkness at a location: mpsas and Bortle class."""
-        return client.get("/sky-quality", {"lat": latitude, "lon": longitude})
-
-    @server.tool()
-    def light_pollution(latitude: float, longitude: float) -> dict:
-        """Sky brightness at a location, with the measurement source."""
-        return client.get("/light-pollution", {"lat": latitude, "lon": longitude})
+        """Sky darkness at a location: mpsas and Bortle class, plus the
+        light-pollution reading and where it came from (under ``light_pollution``)."""
+        params = {"lat": latitude, "lon": longitude}
+        result = client.get("/sky-quality", params)
+        try:
+            detail = client.get("/light-pollution", params)
+        except Exception:
+            detail = None
+        if isinstance(result, dict) and detail:
+            result = dict(result)
+            result["light_pollution"] = detail
+        return result
 
     # ── Fleet ─────────────────────────────────────────────────────────────
 
@@ -70,15 +75,13 @@ def register(server, client: CloudClient) -> None:
         return client.get("/network/status")
 
     @server.tool()
-    def network_fleet() -> dict:
-        """Every node on the network with its public status."""
-        return client.get("/network/fleet")
+    def network_fleet(live: bool = False) -> dict:
+        """Every node on the network with its public status.
 
-    @server.tool()
-    def network_live_fleet() -> dict:
-        """Live fleet: what each telescope is doing now, plus mid-night reflows
-        and reflex confirmations as they happen."""
-        return client.get("/network/live-fleet")
+        With ``live=true``: what each telescope is doing now, plus mid-night
+        reflows and reflex confirmations as they happen.
+        """
+        return client.get("/network/live-fleet" if live else "/network/fleet")
 
     @server.tool()
     def network_activity() -> dict:

@@ -44,7 +44,7 @@ CLOUD_PARITY: dict[str, tuple[str, ...]] = {
     "observations":            ("member_observations",),
     "timeline":                ("member_timeline",),
     "notifications":           ("member_notifications",),
-    "markNotificationRead":    ("member_mark_notification_read",),
+    "markNotificationRead":    ("member_mark_read",),
     "telescopes":              ("list_telescope_specs",),
     "latestVersion":           ("latest_version",),
     "attachNode":              ("member_attach_node",),
@@ -57,7 +57,7 @@ CLOUD_PARITY: dict[str, tuple[str, ...]] = {
     "disconnectNode":          ("member_disconnect_node",),
     "updateNodeDisplayName":   ("member_rename_node",),
     "skyQuality":              ("sky_quality",),
-    "liveFleet":               ("network_live_fleet",),
+    "liveFleet":               ("network_fleet",),
     "discoveries":             ("member_discoveries",),
     "setNotificationPrefs":    ("member_notification_prefs",),
     "deleteAccount":           ("member_delete_account",),
@@ -67,8 +67,8 @@ CLOUD_PARITY: dict[str, tuple[str, ...]] = {
     "objectDetails":           ("target_details",),
     "suggestScienceProgram":   ("suggest_science_program",),
     "helpSession":             ("help_session",),
-    "helpChat":                ("help_chat",),
     # deliberately not exposed
+    "helpChat":                (),
     "pushPairCredentials":     (),
     "close":                   (),
 }
@@ -92,6 +92,11 @@ NOT_EXPOSED = {
     "pushPairCredentials": (
         "Pushes a node api_key to a pairing agent. Exposing it would mean a "
         "tool argument carrying a live credential."
+    ),
+    "helpChat": (
+        "A model talking to a model: the caller is already an assistant and "
+        "can answer from the other tools. help_session still returns the "
+        "support contact and the member's existing chat history."
     ),
     "close": "Transport teardown, not a product capability.",
 }

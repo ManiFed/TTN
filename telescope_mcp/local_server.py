@@ -53,7 +53,7 @@ point at something and build a stacked image of it.
 
 If the telescope is not found it is almost always in Access Point mode --
 making its own Wi-Fi rather than joining theirs, which its own app will not
-warn about. `network_help` has the rest.
+warn about. `connect_my_telescope` lists the other checks when it cannot find it.
 
 Be careful:
   - Tools that move the mount, open the enclosure or expose the camera refuse
@@ -94,7 +94,7 @@ Setting one up, in order:
 If the telescope is not found, the reason is almost always that it is in
 Access Point mode -- making its own Wi-Fi network rather than joining theirs.
 Its own app says "connected" in either mode, so it will not warn them.
-`network_help` has the rest.
+`connect_my_telescope` lists the other checks when it cannot find it.
 
 Two families of tool: `node_*` drives the telescope in front of you, everything
 else talks to the network -- `member_*` for this account, `network_*` and the

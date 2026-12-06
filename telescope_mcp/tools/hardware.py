@@ -63,8 +63,17 @@ def register(server, agent: AgentClient) -> None:
         return agent.get("/api/safety")
 
     @server.tool()
-    def node_photometry() -> dict:
-        """Photometry pipeline state and queue depth."""
+    def node_photometry(queue: bool = False) -> dict:
+        """Photometry pipeline state and queue depth.
+
+        With ``queue=true``, lists the queue in processing order instead:
+        priority, age, target. Pinned / science coadds / named-target frames
+        run before watcher backlog. Also lists dead-lettered frames (failed
+        repeatedly, no longer retried) and whether ASTAP is busy and who is
+        waiting for it.
+        """
+        if queue:
+            return agent.get("/api/photometry/queue")
         return agent.get("/api/photometry")
 
     @server.tool()
@@ -92,51 +101,43 @@ def register(server, agent: AgentClient) -> None:
         return agent.post("/api/photometry/enqueue", body, timeout=30.0)
 
     @server.tool()
-    def node_photometry_queue() -> dict:
-        """Photometry queue in processing order: priority, age, target.
+    def node_photometry_queue_edit(action: str,
+                                   match: str = "",
+                                   stale_only: bool = True,
+                                   dead_letter: bool = False,
+                                   confirm: bool = False) -> dict:
+        """Change the photometry queue. action: clear | prioritize.
 
-        Pinned / science coadds / named-target frames run before watcher
-        backlog. Also lists dead-lettered frames (failed repeatedly, no
-        longer retried) and whether ASTAP is busy and who is waiting for it.
+        clear: purge stale photometry jobs, or cancel specific ones. Default
+        drops stale jobs (earlier night, expired, FITS gone, dead-lettered).
+        ``match`` (file name or target substring, e.g. ``HD 209458``) cancels
+        just those queued jobs. ``dead_letter=true`` also forgets failure
+        history so those frames can be queued again. ``stale_only=false`` with
+        no ``match`` drops every queued job, including tonight's, and requires
+        confirm=true.
+
+        prioritize: move jobs to the front. ``match`` (file name or target
+        substring, e.g. ``SS Cyg`` or ``SS_Cyg_coadd05``) pins those jobs;
+        empty pins every science job still queued this session (coadds and
+        named-target captures).
         """
-        return agent.get("/api/photometry/queue")
-
-    @server.tool()
-    def node_photometry_queue_clear(stale_only: bool = True,
-                                    match: str = "",
-                                    dead_letter: bool = False,
-                                    confirm: bool = False) -> dict:
-        """Purge stale photometry jobs, or cancel specific ones.
-
-        Default: drop stale jobs (earlier night, expired, FITS gone,
-        dead-lettered). ``match`` (file name or target substring, e.g.
-        ``HD 209458``) cancels just those queued jobs. ``dead_letter=true``
-        also forgets failure history so those frames can be queued again.
-        ``stale_only=false`` with no ``match`` drops every queued job,
-        including tonight's, and requires confirm=true.
-        """
+        act = (action or "").strip().lower()
         m = (match or "").strip()
+        if act == "prioritize":
+            body: dict = {}
+            if m:
+                body["match"] = m
+            return agent.post("/api/photometry/queue/prioritize", body, timeout=30.0)
+        if act != "clear":
+            return {"error": "action must be 'clear' or 'prioritize'."}
         if not stale_only and not m:
             require_confirmation(confirm, "clear the whole photometry queue")
-        body: dict = {"stale_only": bool(stale_only)}
+        body = {"stale_only": bool(stale_only)}
         if m:
             body["match"] = m
         if dead_letter:
             body["dead_letter"] = True
         return agent.post("/api/photometry/queue/clear", body, timeout=30.0)
-
-    @server.tool()
-    def node_photometry_queue_prioritize(match: str = "") -> dict:
-        """Move photometry jobs to the front of the queue.
-
-        ``match`` (file name or target substring, e.g. ``SS Cyg`` or
-        ``SS_Cyg_coadd05``) pins those jobs; empty pins every science job
-        still queued this session (coadds and named-target captures).
-        """
-        body: dict = {}
-        if (match or "").strip():
-            body["match"] = match.strip()
-        return agent.post("/api/photometry/queue/prioritize", body, timeout=30.0)
 
     @server.tool()
     def node_aavso() -> dict:
@@ -159,11 +160,6 @@ def register(server, agent: AgentClient) -> None:
                          "node agent event log")
 
     @server.tool()
-    def node_history(limit: int = 50) -> dict:
-        """Images this node has captured, newest first."""
-        return agent.get("/api/history", {"limit": int(limit)})
-
-    @server.tool()
     def node_fits_list() -> dict:
         """FITS frames on disk on this node."""
         return agent.get("/api/fits/list")
@@ -180,19 +176,22 @@ def register(server, agent: AgentClient) -> None:
         result = agent.get("/api/cloud/identity")
         if not isinstance(result, dict):
             return {"registered": False}
-        return {
+        out = {
             "registered": bool(result.get("registered")),
             "node_id": result.get("node_id"),
             "has_api_key": bool(result.get("api_key")),
         }
-
-    @server.tool()
-    def node_cloud_state() -> dict:
-        """This node's cloud connection state and pairing token, if pairing."""
-        result = agent.get("/api/cloud")
-        if isinstance(result, dict):
-            result.pop("api_key", None)
-        return result
+        # Connection state and pairing token, if pairing. Best effort: the
+        # identity above is the part callers rely on.
+        try:
+            cloud = agent.get("/api/cloud")
+        except Exception:
+            cloud = None
+        if isinstance(cloud, dict):
+            cloud = dict(cloud)
+            cloud.pop("api_key", None)
+            out["cloud"] = cloud
+        return out
 
     @server.tool()
     def node_install_credentials(node_id: str, api_key: str) -> dict:
@@ -248,8 +247,8 @@ def register(server, agent: AgentClient) -> None:
         return agent.post("/api/telescope/tracking", {"enabled": bool(enabled)})
 
     @server.tool()
-    def node_mount_site_time() -> dict:
-        """Read-only: the mount's own clock and site, and how far off they are.
+    def node_mount_site_time(sync: bool = False) -> dict:
+        """The mount's own clock and site, and how far off they are.
 
         Returns the device's ``utcdate``, ``sitelatitude``, ``sitelongitude``
         (east-positive) and ``siteelevation``, plus ``clock_offset_s`` (device
@@ -257,20 +256,17 @@ def register(server, agent: AgentClient) -> None:
         configured site, and the last automatic sync. A Seestar that lost its
         clock on a power cycle reports ``tracking: true`` but trails stars
         (issue #149) -- a large offset or wrong site here is that failure.
-        Never moves or writes to the mount.
+
+        By default this is read-only. With ``sync=true`` it pushes the
+        configured site and this node's UTC time to the mount now (SiteLatitude,
+        SiteLongitude, SiteElevation -- skipped if the driver refuses it -- and
+        UTCDate), then reads them back with the clock offset. That also runs
+        automatically on connect, schedule start, before slews and after
+        tracking is enabled. Neither mode moves the mount.
         """
+        if sync:
+            return agent.post("/api/telescope/site-time/sync", timeout=30.0)
         return agent.get("/api/telescope/site-time")
-
-    @server.tool()
-    def node_mount_sync_site_time() -> dict:
-        """Push the configured site and this node's UTC time to the mount now.
-
-        Sets SiteLatitude, SiteLongitude, SiteElevation (skipped if the driver
-        refuses it) and UTCDate, then reads them back with the clock offset.
-        This also runs automatically on connect, schedule start, before
-        slews and after tracking is enabled. It does not move the mount.
-        """
-        return agent.post("/api/telescope/site-time/sync", timeout=30.0)
 
     @server.tool()
     def node_slew(ra_hours: float, dec_deg: float) -> dict:

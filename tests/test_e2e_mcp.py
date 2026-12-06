@@ -204,7 +204,7 @@ class EndToEndMcpTest(unittest.TestCase):
         s = self._run(journey, token=token)
         s["register_status"] = reg.status_code
 
-        self.assertGreater(s["tools_advertised"], 70)
+        self.assertGreater(s["tools_advertised"], 60)  # sanity floor, not an exact count
         self.assertEqual(s["register_status"], 200, "member registration failed")
         self.assertTrue(s["login"][0], f"login failed: {s['login'][1]}")
         self.assertFalse(s["token_leaked"], "a session token reached the transcript")
