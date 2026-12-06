@@ -597,7 +597,10 @@ def api_auth_browser_upgrade():
     try:
         guest.upgrade(user_id, body.get("email", ""), body.get("password", ""))
     except ValueError as exc:
-        return jsonify({"error": str(exc)}), 400
+        logger.info("Guest upgrade rejected: %s", exc)
+        return jsonify({"error": "That did not work. Use an email not already "
+                                 "registered and a password of 8 or more "
+                                 "characters."}), 400
     browser_auth.finish_upgrade(code)
     return _no_store(jsonify({"ok": True}))
 

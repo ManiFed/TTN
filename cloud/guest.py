@@ -19,6 +19,7 @@ Rules:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import secrets
 
@@ -60,27 +61,37 @@ def claim(node_id: str, display_name: str = "") -> dict:
         return {"user_id": user_id, "token": auth._issue_session(user_id),
                 "created": False}
 
-    user_id = f"u_{secrets.token_hex(8)}"
+    # The id comes from the node, so two overlapping requests arrive at the same
+    # account instead of splitting one telescope's history across two.
+    user_id = "u_g" + hashlib.sha256(node_id.encode()).hexdigest()[:20]
     salt = secrets.token_hex(16)
     unusable = auth._hash_password(secrets.token_urlsafe(32), salt)
-    db.execute(
+    created = db.execute(
         """INSERT INTO users
                (user_id, email, password_hash, salt, role, created_at, last_login)
-           VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+           VALUES (%s,%s,%s,%s,%s,%s,%s)
+           ON CONFLICT DO NOTHING""",
         (user_id, f"{user_id}@guest.invalid", unusable, salt, ROLE,
          auth._now(), auth._now()),
-    )
+    ) == 1
+    # That id may since have gained an email and then let go of this node. A
+    # node key must not open it.
+    row = db.query_one("SELECT role FROM users WHERE user_id = %s", (user_id,))
+    if row is None or row.get("role") != ROLE:
+        raise AlreadyOwned(node_id)
     db.execute(
-        "INSERT INTO members (user_id, display_name, created_at) VALUES (%s,%s,%s)",
+        """INSERT INTO members (user_id, display_name, created_at) VALUES (%s,%s,%s)
+           ON CONFLICT DO NOTHING""",
         (user_id, name or "New observer", auth._now()),
     )
     db.execute(
-        "INSERT INTO node_members (node_id, user_id, claimed_at) VALUES (%s,%s,%s)",
+        """INSERT INTO node_members (node_id, user_id, claimed_at) VALUES (%s,%s,%s)
+           ON CONFLICT DO NOTHING""",
         (node_id, user_id, auth._now()),
     )
-    logger.info("Guest account %s created for node %s", user_id, node_id)
+    logger.info("Guest account %s ready for node %s", user_id, node_id)
     return {"user_id": user_id, "token": auth._issue_session(user_id),
-            "created": True}
+            "created": created}
 
 
 def set_location(node_id: str, latitude, longitude) -> bool:

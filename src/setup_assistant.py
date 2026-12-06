@@ -45,7 +45,10 @@ def _valid_location(lat, lon) -> tuple[float, float] | None:
 
 def _save_location(lat: float, lon: float) -> None:
     from src.config_patch import apply_config_patch
-    apply_config_patch({"observatory": {"latitude": lat, "longitude": lon}})
+    where = {"latitude": lat, "longitude": lon}
+    # Both: `safety.observer` takes precedence where it exists, so leaving an old
+    # one behind would point the mount from the wrong place.
+    apply_config_patch({"observatory": where, "safety": {"observer": dict(where)}})
 
 
 def register(app, *, telescope_state, load_config, cloud, set_observer,
