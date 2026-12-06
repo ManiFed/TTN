@@ -43,7 +43,6 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from src.shared_models import expand_env
-from src.autonomy import AutonomyStore
 from src.durable_outbox import DurableOutbox
 from src import credential_store
 
@@ -93,8 +92,7 @@ class CloudCommunicator:
         get_conditions: Optional[Callable[[], dict]] = None,
         on_plan: Optional[Callable[[list, dict], None]] = None,
         on_interrupt: Optional[Callable[[dict], None]] = None,
-        on_task_cancel: Optional[Callable[[str], None]] = None,
-        get_telescope_specs: Optional[Callable[[], dict]] = None,
+                get_telescope_specs: Optional[Callable[[], dict]] = None,
         get_state: Optional[Callable[[], dict]] = None,
         on_location: Optional[Callable[[float, float], None]] = None,
         on_dry_run: Optional[Callable[[bool], None]] = None,
@@ -120,7 +118,6 @@ class CloudCommunicator:
         self._get_state = get_state
         self._on_plan = on_plan
         self._on_interrupt = on_interrupt
-        self._on_task_cancel = on_task_cancel
         self._on_location = on_location
         self._last_observer: Optional[tuple] = None
         self._on_dry_run = on_dry_run
@@ -157,10 +154,10 @@ class CloudCommunicator:
         # just installed -- an unbounded reject/repair/reject thrash observed
         # live in production.
         self._creds_lock = threading.Lock()
-        autonomy_cfg = config.get("autonomy") or {}
+        cloud_cfg = config.get("cloud") or {}
         self._outbox = DurableOutbox(
             _OUTBOX_FILE,
-            max_bytes=int(autonomy_cfg.get("outbox_max_bytes", 2 * 1024**3)))
+            max_bytes=int(cloud_cfg.get("outbox_max_bytes", 2 * 1024**3)))
         # One-time upgrade only. The bounded JSON files below become diagnostic
         # mirrors after SQLite exists and must never be re-imported on restart.
         if self._outbox.count("measurement") == 0:
@@ -168,13 +165,10 @@ class CloudCommunicator:
         if self._outbox.count("survey") == 0:
             self._outbox.migrate_json(_SURVEY_QUEUE_FILE, "survey", priority=95)
         self._mirror_legacy_queues()
-        self._autonomy = AutonomyStore()
         self._clock_samples: list[float] = []
         self._clock_reference: tuple[float, float] | None = None
-        self._clock_qualified = self._autonomy.recent_clock_qualified()
+        self._clock_qualified = False
         self._last_plan_id: Optional[str] = None
-        self._seen_task_ids: set[str] = set()
-        self._cancelled_task_ids: set[str] = set()
         self._threads: list[threading.Thread] = []
         self._register_failures = 0
         self._register_next_attempt = 0.0  # monotonic
@@ -195,7 +189,6 @@ class CloudCommunicator:
             "outbox_capacity_bytes": self._outbox.max_bytes,
             "clock_skew_s": None,
             "clock_qualified": self._clock_qualified,
-            "autonomy_bundle_id": "",
             "error": None,
         })
         self._sync_credential_store_status()
@@ -270,6 +263,8 @@ class CloudCommunicator:
         if self._get_telescope_specs is not None:
             try:
                 live = self._get_telescope_specs() or {}
+                if live.get("catalog_mismatch"):
+                    derived = {}  # configured model is not this hardware
                 derived.update({k: v for k, v in live.items() if v not in (None, "", 0, 0.0)})
             except Exception as exc:
                 logger.debug("Live telescope spec callback failed: %s", exc)
@@ -715,7 +710,6 @@ class CloudCommunicator:
                         self._flush_queue()
                         self._flush_survey_queue()
                         self._flush_telemetry_queue()
-                        self._flush_execution_outcomes()
             except Exception as exc:
                 # Last-resort catch-all: anything unexpected here (a malformed
                 # server response, a bug in a helper) must never silently kill
@@ -799,7 +793,6 @@ class CloudCommunicator:
                 self._poll_tonight()
                 self._poll_plan()
                 self._poll_interrupts()
-                self._poll_tasks()
             elif kind == "interrupt":
                 self._poll_interrupts()
             elif kind == "config":
@@ -853,10 +846,6 @@ class CloudCommunicator:
                 except Exception as exc:
                     logger.debug("Tonight poll failed: %s", exc)
                 try:
-                    self._poll_autonomy_bundle()
-                except Exception as exc:
-                    logger.debug("Autonomy bundle poll failed: %s", exc)
-                try:
                     self._poll_plan()
                 except Exception as exc:
                     logger.warning("Plan poll failed: %s", exc)
@@ -864,10 +853,6 @@ class CloudCommunicator:
                     self._poll_interrupts()
                 except Exception as exc:
                     logger.debug("Interrupt poll failed: %s", exc)
-                try:
-                    self._poll_tasks()
-                except Exception as exc:
-                    logger.debug("Observation task poll failed: %s", exc)
                 try:
                     self._poll_config_patches()
                 except Exception as exc:
@@ -902,41 +887,8 @@ class CloudCommunicator:
                                  and abs(self._clock_samples[-1] - self._clock_samples[-2]) <= 30.0)
         self.status["clock_skew_s"] = round(skew, 3)
         self.status["clock_qualified"] = self._clock_qualified
-        self._autonomy.set_clock_qualified(self._clock_qualified, skew)
         if abs(skew) > 60.0:
             self._telemetry_event("clock_skew", "error", {"skew_s": round(skew, 3)})
-
-    def _poll_autonomy_bundle(self) -> None:
-        if not (self._config.get("autonomy") or {}).get("enabled", False):
-            return
-        data = self._get("/api/v1/autonomy/bundle")
-        bundle = data.get("bundle")
-        if not bundle:
-            return
-        keys = dict((self._config.get("autonomy") or {}).get("public_keys") or {})
-        commissioning_complete = False
-        try:
-            commissioning_complete = json.loads(
-                (Path("data") / "commissioning.json").read_text()).get("status") == "complete"
-        except Exception:
-            pass
-        acfg = self._config.get("autonomy") or {}
-        obs = self._config.get("observatory") or {}
-        try:
-            float(obs["latitude"]); float(obs["longitude"])
-            location_valid = math.isfinite(float(obs["latitude"])) and math.isfinite(float(obs["longitude"]))
-        except (KeyError, TypeError, ValueError):
-            location_valid = False
-        accepted = self._autonomy.verify_and_store(
-            bundle, self._node_id, keys, agent_version=AGENT_VERSION,
-            commissioning_complete=commissioning_complete,
-            location_valid=location_valid,
-            max_storage_bytes=int(acfg.get("max_bundle_storage_bytes", 20 * 1024**3)))
-        self.status["autonomy_bundle_id"] = accepted["bundle_id"]
-
-    def active_autonomy_bundle(self) -> Optional[dict]:
-        return self._autonomy.active(self._node_id,
-                                     clock_qualified=self._clock_qualified)
 
     def outbox_at_capacity(self) -> bool:
         """Backpressure gate used before starting another offline item."""
@@ -948,45 +900,7 @@ class CloudCommunicator:
         self._clock_qualified = False
         self._clock_samples.clear()
         self.status["clock_qualified"] = False
-        self._autonomy.set_clock_qualified(False, float(self.status.get("clock_skew_s") or 0))
         self._telemetry_event("clock_jump", "error", {"reason": reason})
-
-    def autonomy_remaining_items(self) -> list:
-        bundle = self.active_autonomy_bundle()
-        return self._autonomy.remaining_items(bundle) if bundle else []
-
-    def autonomy_contingency_items(self) -> list:
-        bundle = self.active_autonomy_bundle()
-        if not bundle:
-            return []
-        items = self._autonomy.contingency_items(bundle)
-        for item in items:
-            item["bundle_id"] = bundle["bundle_id"]
-        return items
-
-    def _flush_execution_outcomes(self) -> None:
-        outcomes = self._autonomy.pending_outcomes()
-        if not outcomes:
-            return
-        public = [{k: v for k, v in o.items() if k != "_rowid"} for o in outcomes]
-        try:
-            response = self._post("/api/v1/nodes/execution-outcomes",
-                                  {"outcomes": public})
-        except Exception as exc:
-            # Mirror _flush_queue/_flush_survey_queue/_flush_telemetry_queue:
-            # a failure here must not escape to the heartbeat loop's own
-            # try/except, which would mark an otherwise-successful heartbeat
-            # as failed (last_heartbeat_ok=False) and fire a spurious
-            # cloud_heartbeat_restored on the next good one. Outcomes stay
-            # pending and are retried on the next heartbeat.
-            logger.warning("Execution-outcomes upload failed: %s", exc)
-            return
-        if response.get("ok"):
-            self._autonomy.mark_uploaded(outcomes)
-
-    def record_execution_outcome(self, bundle_id: str, item_id: str,
-                                 state: str, **kwargs) -> str:
-        return self._autonomy.record(bundle_id, item_id, state, **kwargs)
 
     def rearm_plan_delivery(self) -> None:
         """Allow the current cloud plan to be delivered again on the next poll.
@@ -1042,11 +956,6 @@ class CloudCommunicator:
         self._last_plan_id = plan_id
         items = plan.get("items", [])
         contingencies = plan.get("contingencies") or {}
-        bundle = self.active_autonomy_bundle()
-        if bundle and bundle.get("plan_id") == plan_id:
-            items = self._autonomy.remaining_items(bundle)
-            for item in items:
-                item["bundle_id"] = bundle["bundle_id"]
         logger.info("New plan from cloud: %s (%d items, %d alternates, night %s)",
                     plan_id, len(items), len(contingencies.get("alternates", [])),
                     plan.get("night", "?"))
@@ -1161,24 +1070,6 @@ class CloudCommunicator:
             if not self._tonight:
                 return True
             return bool(self._tonight.get("observing"))
-
-    def _poll_tasks(self) -> None:
-        data = self._get("/api/v1/tasks")
-        for task_id in data.get("cancelled_task_ids", []):
-            task_id = str(task_id)
-            if task_id not in self._cancelled_task_ids and self._on_task_cancel:
-                self._on_task_cancel(task_id)
-            self._cancelled_task_ids.add(task_id)
-        for item in data.get("tasks", []):
-            task_id = str(item.get("task_id") or "")
-            if not task_id or task_id in self._seen_task_ids:
-                continue
-            if self._on_interrupt:
-                self._on_interrupt(item)
-            self._seen_task_ids.add(task_id)
-
-    def task_cancelled(self, task_id: str) -> bool:
-        return str(task_id) in self._cancelled_task_ids
 
     # ── Measurement upload ─────────────────────────────────────────────────────
 

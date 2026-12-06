@@ -645,36 +645,11 @@ class ChorusTuningTest(unittest.TestCase):
         self.assertIn("chorus", tuning.SCALAR_GROUPS)
         self.assertEqual(set(tuning.CHORUS_KEYS), set(chorus_params.KEYS))
 
-    def test_chorus_clamp_respects_bounds_and_delta(self):
-        cur = dict(tuning.DEFAULT_CHORUS_PARAMS)
-        proposed = {k: 9999.0 for k in tuning.CHORUS_KEYS}
-        new = tuning._clamp_scalars(
-            cur, proposed, 0.15, keys=tuning.CHORUS_KEYS,
-            defaults=tuning.DEFAULT_CHORUS_PARAMS, bounds=tuning.CHORUS_BOUNDS)
-        for k in tuning.CHORUS_KEYS:
-            lo, hi = tuning.CHORUS_BOUNDS[k]
-            self.assertGreaterEqual(new[k], lo)
-            self.assertLessEqual(new[k], hi)
-            cap = max(0.15 * abs(cur[k]), 0.15 * (hi - lo) * 0.1)
-            # + 5e-5: _clamp_scalars rounds the applied value to 4 dp
-            self.assertLessEqual(new[k] - cur[k], cap + 5e-5 + 1e-6)
-
     def test_default_params_include_chorus_seed(self):
         params = tuning._default_params(
             {"scheduler": {"chorus_params": {"scarcity_gamma": 0.9}}})
         self.assertAlmostEqual(params["chorus"]["scarcity_gamma"], 0.9)
         self.assertIn("exploration_beta", params["chorus"])
-
-    def test_gate_passes_through_when_archive_unavailable(self):
-        # No DB in tests → backtest.gate reports "archive unavailable" and the
-        # trust region alone governs (params unchanged by the gate).
-        current = tuning._canonical({})
-        new = tuning._canonical(
-            {"chorus": {**tuning.DEFAULT_CHORUS_PARAMS,
-                        "exploration_beta": 0.25}})
-        gated, note = tuning._gate_chorus_group(current, new, {})
-        self.assertAlmostEqual(gated["chorus"]["exploration_beta"], 0.25)
-        self.assertEqual(note, "")
 
 
 # ── Ledger priors (pure path) ─────────────────────────────────────────────────

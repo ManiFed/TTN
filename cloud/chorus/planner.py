@@ -27,7 +27,6 @@ from typing import Optional
 from cloud import db, incidents, objective, registry, tuning
 from cloud.chorus import assign as assign_mod
 from cloud.chorus import backtest, cells as cellmod, horizon, ledger, perform
-from cloud.chorus import ring2
 from cloud.chorus import params as chorus_params
 from cloud.network_planner import build_node_context
 from cloud.scheduler import _save_plan
@@ -81,7 +80,6 @@ def _plan(config: dict, nodes: list, save: bool = True,
     p_exec_by_node = {nid: v["p_exec"] for nid, v in vecs.items()}
 
     targets = db.query("SELECT * FROM targets WHERE active = 1")
-    class_templates = ring2.active_templates()
 
     # ── T1: scarcity + cell compilation ───────────────────────────────────────
     fleet_rows = list(node_by_id.values())
@@ -97,7 +95,7 @@ def _plan(config: dict, nodes: list, save: bool = True,
             s = horizon.scarcity(t, fleet_rows, p_exec_by_node, clim, ch,
                                  today=span_t0)
             cl = cellmod.compile_cells(t, state, span_t0, span_t1, ch, s,
-                                       band_union, templates=class_templates)
+                                       band_union)
         except Exception as exc:
             logger.warning("Cell compile failed for %s: %s", t.get("name"), exc)
             continue

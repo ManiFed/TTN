@@ -155,6 +155,12 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
                                 f"unexpected data shape {data.shape}", fits_path,
                                 shape=list(data.shape))
 
+    # Colour sensors: never measure the raw mosaic.
+    full_scale = header.get("SATURATE")
+    if data.ndim == 2 and header.get("BAYERPAT"):
+        from src.telescope_specs import bayer_luminance
+        data = bayer_luminance(data, full_scale)
+
     # ── Reject non-science frames ──────────────────────────────────────────────
     image_type = str(header.get("IMAGETYP", "LIGHT")).strip().upper()
     if image_type not in ("LIGHT", "LIGHT FRAME", ""):
@@ -336,8 +342,8 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
                 field_radius_deg = short_half
     except Exception as exc:
         logger.debug("field_radius short-axis clamp skipped: %s", exc)
-    mag_limit        = float(phot_cfg.get("mag_limit", 15.0))
-    mag_min          = float(phot_cfg.get("mag_min", 10.0))  # skip bright/saturated stars
+    mag_limit        = float(phot_cfg.get("mag_limit") or 15.0)
+    mag_min          = float(phot_cfg.get("mag_min") or 10.0)  # skip bright/saturated stars
 
     # Catalog chain, queried in order and accumulated until we have enough.
     # AAVSO sequence stars are best (curated V mags) but sparse; APASS and ATLAS
@@ -486,7 +492,10 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
     # A clipped PSF core biases the aperture sum faint, and the catalog cannot
     # warn us (mag_min is only a proxy).  Check the actual peak pixel around
     # every measured position against the detector's usable full-scale value.
-    sat_adu = float(phot_cfg.get("saturation_adu", 60000))
+    sat_adu = float(phot_cfg.get("saturation_adu") or 60000)
+    if full_scale:  # a 12- or 14-bit camera clips far below the 16-bit default
+        from src.telescope_specs import SATURATION_FRACTION
+        sat_adu = min(sat_adu, SATURATION_FRACTION * float(full_scale))
     peak_r  = max(3, int(round(fwhm_px)))
 
     def _local_peak(px_x: float, px_y: float) -> float:
@@ -2946,6 +2955,9 @@ def run_survey_pipeline(fits_path: str, config: dict) -> Optional[dict]:
     if data.ndim != 2:
         logger.error("Unexpected data shape %s in %s", data.shape, fits_path)
         return None
+    if header.get("BAYERPAT"):
+        from src.telescope_specs import bayer_luminance
+        data = bayer_luminance(data, header.get("SATURATE"))
 
     image_type = str(header.get("IMAGETYP", "LIGHT")).strip().upper()
     if image_type not in ("LIGHT", "LIGHT FRAME", ""):
@@ -3016,7 +3028,7 @@ def run_survey_pipeline(fits_path: str, config: dict) -> Optional[dict]:
     scale = _wcs_pixel_scale(wcs) or float(phot_cfg.get("pixel_scale", 2.4))
     half_diag_deg = 0.5 * math.hypot(w, h) * scale / 3600.0
     survey_mag_limit = float(phot_cfg.get("survey_mag_limit",
-                                          float(phot_cfg.get("mag_limit", 15.0)) + 2.0))
+                                          float(phot_cfg.get("mag_limit") or 15.0) + 2.0))
     catalog_stars = _load_survey_catalog(
         center_ra, center_dec, half_diag_deg, survey_mag_limit,
         n_max=int(phot_cfg.get("survey_catalog_max", 600)))

@@ -1,0 +1,133 @@
+/* "Get started" walkthrough. Colours and fonts come from tour.html's :root. */
+html.ob-open{overflow:hidden}
+.ob{position:fixed; inset:0; margin:auto; width:min(1120px, calc(100vw - 40px)); max-width:none; height:min(740px, calc(100dvh - 40px)); max-height:none;
+  padding:0; overflow:hidden; border:1px solid rgba(215,228,255,.14); border-radius:20px; background:#070c19; color:var(--ink);
+  font-family:var(--font); box-shadow:0 50px 140px rgba(0,0,0,.65)}
+.ob[open]{display:flex; animation:ob-up .5s cubic-bezier(.22,1,.36,1)}
+.ob::backdrop{background:rgba(2,3,10,.74); backdrop-filter:blur(10px)}
+@keyframes ob-up{from{opacity:0; transform:translateY(14px)}}
+
+.ob-rail{flex:0 0 232px; display:flex; flex-direction:column; padding:30px 26px; border-right:1px solid rgba(215,228,255,.09);
+  background:radial-gradient(140% 60% at 0% 100%, rgba(143,217,255,.12), transparent 70%), #050916}
+.ob-brand{font:900 17px 'Inter',system-ui,sans-serif; letter-spacing:-.05em}
+.ob-brand span{margin-left:8px; font:500 11px var(--font); letter-spacing:.18em; text-transform:uppercase; color:var(--ink-3)}
+.ob-rail ol{list-style:none; margin-top:44px}
+.ob-rail li{position:relative; padding:0 0 22px 24px; font-size:13.5px; line-height:1.3; color:var(--ink-3)}
+.ob-rail li::before{content:''; position:absolute; left:0; top:4px; width:7px; height:7px; border-radius:50%; border:1px solid currentColor}
+.ob-rail li:not(:last-child)::after{content:''; position:absolute; left:4px; top:16px; bottom:1px; width:1px; background:rgba(215,228,255,.12)}
+.ob-rail li.past{color:var(--ink-2)}
+.ob-rail li.past::before{background:var(--accent); border-color:var(--accent)}
+.ob-rail li.now{color:var(--ink); font-weight:500}
+.ob-rail li.now::before{border-color:var(--warm); background:var(--warm); box-shadow:0 0 0 5px rgba(255,192,122,.14)}
+.ob-rail p{margin-top:auto; font-size:12px; line-height:1.6; color:var(--ink-3)}
+
+.ob-main{flex:1; min-width:0; display:flex; flex-direction:column}
+.ob-head{display:flex; justify-content:flex-end; align-items:center; padding:14px 18px 0}
+.ob-bar{display:none}
+.ob-x{border:0; background:none; color:var(--ink-3); font-size:24px; line-height:1; cursor:pointer; padding:6px}
+.ob-x:hover{color:var(--ink)}
+
+.ob-body{position:relative; flex:1; overflow-y:auto; overflow-x:hidden; overscroll-behavior:contain; padding:6px 52px 36px;
+  font-size:14.5px; line-height:1.6; color:var(--ink-2)}
+.ob-step{position:relative; animation:ob-slide .45s cubic-bezier(.22,1,.36,1)}
+.ob.ob-back-dir .ob-step{animation-name:ob-slide-back}
+@keyframes ob-slide{from{opacity:0; transform:translateX(18px)}}
+@keyframes ob-slide-back{from{opacity:0; transform:translateX(-18px)}}
+.ob-kicker{font-size:11px; font-weight:600; letter-spacing:.2em; text-transform:uppercase; color:var(--warm)}
+.ob h2{margin-top:12px; color:var(--ink); font-size:clamp(28px,3.6vw,44px); font-weight:500; line-height:1.08; letter-spacing:-.04em; text-wrap:balance; outline:none}
+.ob-lead{margin-top:12px; max-width:54ch; font-size:17px; line-height:1.55}
+.ob-cols{display:grid; grid-template-columns:minmax(0,1.15fr) minmax(0,1fr); gap:44px; align-items:start; margin-top:30px}
+.ob p{margin-top:12px}
+.ob b{color:var(--ink); font-weight:500}
+.ob a{color:var(--accent)}
+
+.ob-list{list-style:none; counter-reset:n}
+.ob-list li{counter-increment:n; position:relative; padding:13px 0 13px 42px; border-top:1px solid rgba(215,228,255,.1); animation:ob-up .5s calc(var(--i) * 55ms) both}
+.ob-list li::before{content:"0" counter(n); position:absolute; left:0; top:14px; font-size:12px; font-variant-numeric:tabular-nums; color:var(--accent); letter-spacing:.05em}
+.ob-list b{display:block; font-size:15.5px}
+.ob-list li>div{margin-top:2px; font-size:13.5px; overflow-wrap:anywhere}
+
+.ob a.ob-get{display:inline-block; margin-top:8px; padding:9px 18px; border-radius:100px; background:#cfefff; color:#04121c; font-weight:600; font-size:13.5px; text-decoration:none}
+.ob a.ob-get:hover{background:#fff}
+.ob pre{margin-top:8px; padding:10px; overflow-x:auto; border-radius:8px; background:rgba(0,0,0,.35); font-size:11px; line-height:1.6; color:var(--ink)}
+.ob-say{display:flex; align-items:center; justify-content:space-between; gap:10px; margin-top:8px; padding:8px 8px 8px 14px;
+  border-radius:10px; background:rgba(143,217,255,.09); font-size:14.5px; color:var(--ink)}
+.ob-copy{border:0; border-radius:7px; background:rgba(170,195,245,.14); color:var(--ink); font:500 12px var(--font); padding:6px 12px; cursor:pointer}
+
+.ob-fig{position:sticky; top:0}
+.ob-art{display:grid; place-items:center; min-height:270px; padding:26px; border-radius:16px; border:1px solid rgba(215,228,255,.1);
+  background:radial-gradient(90% 80% at 50% 0%, rgba(143,217,255,.13), rgba(143,217,255,.02) 75%)}
+.ob-art svg{width:100%; max-width:300px}
+.ob-flow{animation:ob-flow 1.4s linear infinite}
+@keyframes ob-flow{to{stroke-dashoffset:-18}}
+.ob figcaption{margin-top:14px; padding-left:14px; border-left:2px solid var(--warm); font-size:13px; line-height:1.55}
+.ob-win{width:100%; max-width:300px; border-radius:11px; overflow:hidden; background:#0e1528; border:1px solid rgba(215,228,255,.16); box-shadow:0 18px 40px rgba(0,0,0,.4)}
+.ob-dots{display:flex; align-items:center; gap:6px; padding:9px 11px; border-bottom:1px solid rgba(215,228,255,.1)}
+.ob-dots i{width:8px; height:8px; border-radius:50%; background:rgba(215,228,255,.22)}
+.ob-dots span{margin-left:6px; font-size:11px; color:var(--ink-3)}
+.ob-drag{display:flex; align-items:center; gap:22px}
+.ob-drag b{font-size:24px; color:var(--warm); animation:ob-nudge 1.6s ease-in-out infinite}
+@keyframes ob-nudge{50%{transform:translateX(8px)}}
+.ob-app{display:grid; place-items:center; width:76px; height:76px; border-radius:18px; background:linear-gradient(150deg,#cfefff,#6fb9e6); color:#04121c; font-size:32px; font-weight:600}
+.ob-folder{display:grid; place-items:end center; width:100px; height:76px; padding-bottom:12px; border-radius:6px 12px 12px 12px; background:rgba(143,217,255,.14); border:1px solid rgba(143,217,255,.35); font-size:11px; color:var(--ink)}
+.ob-pkg{display:flex; gap:14px; padding:20px 18px}
+.ob-pkg>span{flex:0 0 46px; height:54px; border-radius:6px; background:linear-gradient(160deg,rgba(255,192,122,.75),rgba(255,192,122,.25))}
+.ob-pkg div{flex:1}
+.ob-pkg u{display:block; height:6px; margin:6px 0 10px; border-radius:4px; background:rgba(215,228,255,.14)}
+.ob-pkg u:last-child{width:60%}
+.ob-fake{margin:0 14px 14px auto; width:max-content; padding:5px 16px; border-radius:6px; background:var(--accent); color:#04121c; font-size:12px; font-weight:600}
+.ob-chat{display:flex; flex-direction:column; gap:10px; padding:14px; min-height:150px}
+.ob .ob-chat p{margin:0; max-width:85%; font-size:12.5px; color:var(--ink-2)}
+.ob .ob-chat p.me{align-self:flex-end; padding:8px 12px; border-radius:12px 12px 3px 12px; background:rgba(143,217,255,.16); color:var(--ink)}
+.ob-typing{display:flex; gap:4px}
+.ob-typing i{width:5px; height:5px; border-radius:50%; background:var(--ink-3); animation:ob-blink 1.2s infinite}
+.ob-typing i:nth-child(2){animation-delay:.2s}.ob-typing i:nth-child(3){animation-delay:.4s}
+@keyframes ob-blink{40%{opacity:.25}}
+
+.ob fieldset{border:0; margin-top:16px; min-width:0}
+.ob legend{margin-bottom:9px; font-size:13px; color:var(--ink)}
+.ob-choices{display:grid; gap:10px; grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}
+.ob-choice{position:relative; cursor:pointer}
+.ob-choice input{position:absolute; opacity:0}
+.ob-choice span{display:block; height:100%; padding:9px 14px; border-radius:12px; border:1px solid rgba(215,228,255,.14); color:var(--ink); font-size:14.5px; transition:border-color .2s, background .2s}
+.ob-choice small{display:block; margin-top:2px; font-size:12px; line-height:1.45; color:var(--ink-3)}
+.ob-choice:hover span{border-color:rgba(215,228,255,.34)}
+.ob-choice input:checked + span{border-color:var(--accent); background:rgba(143,217,255,.1)}
+.ob-choice input:focus-visible + span{outline:2px solid var(--accent); outline-offset:2px}
+
+.ob-name{display:block; color:var(--ink); font-size:13px}
+.ob-name input{display:block; width:100%; margin-top:10px; padding:10px 0; border:0; border-bottom:1px solid rgba(215,228,255,.3); border-radius:0; background:none; color:var(--ink); font:400 22px var(--font); outline:none}
+.ob-name input:focus{border-color:var(--accent)}
+.ob-need h3{font-size:11px; font-weight:600; letter-spacing:.18em; text-transform:uppercase; color:var(--ink-3); margin-bottom:8px}
+.ob-need ul{list-style:none}
+.ob-need li{padding:10px 0; border-top:1px solid rgba(215,228,255,.1); color:var(--ink)}
+.ob-card{padding:44px 20px; text-align:center; border-radius:16px; border:1px solid rgba(255,192,122,.45);
+  background:radial-gradient(120% 130% at 50% 0%, rgba(255,192,122,.2), transparent 70%); box-shadow:0 0 60px rgba(255,192,122,.13)}
+.ob-card span{display:block; font-size:11px; letter-spacing:.22em; text-transform:uppercase; color:var(--warm)}
+.ob-card strong{display:block; margin:12px 0; font-size:38px; font-weight:500; letter-spacing:-.035em; color:var(--ink); overflow-wrap:anywhere}
+.ob-card small{font-size:12px}
+.ob-stars{position:absolute; inset:0; pointer-events:none}
+.ob-stars i{position:absolute; width:2px; height:2px; border-radius:50%; background:#cfefff; opacity:.12; animation:ob-twinkle 3.2s ease-in-out infinite}
+@keyframes ob-twinkle{50%{opacity:.7}}
+
+.ob-foot{display:flex; justify-content:space-between; align-items:center; gap:12px; padding:14px 22px 14px 52px; border-top:1px solid rgba(215,228,255,.09)}
+.ob-foot button{border:0; cursor:pointer; font:500 14px var(--font)}
+.ob-back{background:none; color:var(--ink-2); padding:10px 0}
+.ob-count{margin-left:auto; font-size:12px; color:var(--ink-3); font-variant-numeric:tabular-nums}
+.ob-next{padding:12px 26px; border-radius:100px; background:#cfefff; color:#04121c; transition:background .2s, opacity .2s}
+.ob-next:hover{background:#fff}
+.ob-next:disabled{opacity:.35; cursor:default}
+
+@media (max-width:860px){
+  .ob-rail{display:none}
+  .ob-head{justify-content:space-between; gap:16px; padding-left:22px}
+  .ob-bar{display:block; flex:1; height:3px; border-radius:3px; background:rgba(190,210,255,.14); overflow:hidden}
+  .ob-bar i{display:block; height:100%; background:var(--accent); transition:width .45s}
+  .ob-body{padding:10px 22px 30px}
+  .ob-cols{grid-template-columns:minmax(0,1fr); gap:28px}
+  .ob-fig{position:static}
+  .ob-foot{padding-left:22px}
+}
+@media (max-width:600px){
+  .ob{width:100vw; height:100dvh; border:0; border-radius:0}
+}

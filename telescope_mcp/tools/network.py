@@ -87,17 +87,6 @@ def register(server, client: CloudClient) -> None:
 
     # ── Events ────────────────────────────────────────────────────────────
 
-    @server.tool()
-    def event_details(event_id: str) -> dict:
-        """Detail for one transient/alert event the network is responding to."""
-        return untrusted(client.get(f"/events/{encode_path(event_id)}"),
-                         "cloud event feed (ingested from external alert brokers)")
-
-    @server.tool()
-    def event_coverage(event_id: str) -> dict:
-        """Which nodes covered an event, and how completely."""
-        return client.get(f"/events/{encode_path(event_id)}/coverage")
-
     # ── Catalogue and releases ────────────────────────────────────────────
 
     @server.tool()
@@ -116,8 +105,3 @@ def register(server, client: CloudClient) -> None:
     def aavso_files() -> dict:
         """AAVSO submission files the network has generated."""
         return client.get("/aavso-files")
-
-    @server.tool()
-    def mpc_files() -> dict:
-        """Minor Planet Center submission files the network has generated."""
-        return client.get("/mpc-files")
