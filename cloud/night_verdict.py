@@ -118,6 +118,13 @@ def gather(node: dict, night: str) -> dict:
         "SELECT 1 AS x FROM node_live_state WHERE node_id = %s",
         (node_id,)) is not None
     util = live.utilization_for(node_id, night) or {}
+    try:
+        hold = db.query_one(
+            "SELECT 1 AS x FROM night_intents WHERE node_id = %s AND night = %s"
+            " AND status = 'weather_hold'", (node_id, night)) is not None
+    except Exception as exc:  # table absent on an un-migrated database
+        logger.debug("Could not read weather hold for %s: %s", node_id, exc)
+        hold = False
 
     return {
         "night": night,
@@ -125,6 +132,7 @@ def gather(node: dict, night: str) -> dict:
         "n_usable": int(counts.get("usable") or 0),
         "n_accepted": int(counts.get("accepted") or 0),
         "opted_out": night in registry.opted_out_nights(node_id, node, window_days=40),
+        "weather_hold": hold,
         "has_plan": has_plan,
         "reports_state": reports_state,
         "dark_s": float(util.get("dark_s") or 0.0),
@@ -143,6 +151,10 @@ def classify(ev: dict) -> str:
         return "observed"
     if ev.get("opted_out"):
         return "stood_down"
+    if ev.get("weather_hold"):
+        # The cloud held the night for clouds or rain: the node correctly stayed
+        # idle, so this is weather, not a fault.
+        return "clouded"
     if "host_slept" in events:
         return "computer_asleep"
     if ev.get("dark_s", 0.0) < MIN_DARK_S:

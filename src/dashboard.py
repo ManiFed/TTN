@@ -8185,8 +8185,9 @@ def _start_self_updater() -> None:
             request_restart=_restart,
             enabled=lambda: bool((_load_config().get("updates") or {}).get("auto", True)),
         )
-        logger.info("Self-update: running %s (%s)", _self_updater.current,
-                    _self_updater.on_startup())
+        # Start-counting and rollback already ran in main_service, before this
+        # module was imported, so a crash during import is still counted.
+        logger.info("Self-update: running %s", _self_updater.current)
         _self_updater.start()
     except Exception as exc:
         logger.warning("Self-updater not started: %s", exc)
