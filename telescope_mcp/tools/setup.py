@@ -298,16 +298,6 @@ def register(server, agent: AgentClient, client: CloudClient) -> None:
         return _diagnose(agent, client, node_id)
 
 
-    @server.tool()
-    def network_help() -> dict:
-        """Why the telescope cannot be found, and what to check.
-
-        Setup fails at the network step more than anywhere else, almost always
-        for the same reason: the telescope is in Access Point mode and is not
-        on the same network as this computer.
-        """
-        return {"most_common_cause": NO_TELESCOPE_FOUND, "checks": NETWORK_CHECKS}
-
 
 def _diagnose(agent: AgentClient, client: "CloudClient | None",
               node_id: str = "") -> dict:

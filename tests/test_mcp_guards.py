@@ -178,15 +178,16 @@ class SecretRedactionTest(unittest.TestCase):
         self.assertNotIn("SUPER-SECRET-KEY-VALUE", text)
         self.assertIn("has_api_key", text)
 
-    def test_node_cloud_state_strips_the_api_key(self):
+    def test_node_identity_cloud_state_strips_the_api_key(self):
         agent = MagicMock(spec=AgentClient)
         agent.get.return_value = {
             "registered": True, "node_id": "node_abc",
             "pair_token": "ABC123", "api_key": "SUPER-SECRET-KEY-VALUE",
         }
         server = build_local(agent, with_cloud=False)
-        _, text = call(server, "node_cloud_state", {})
+        _, text = call(server, "node_identity", {})
         self.assertNotIn("SUPER-SECRET-KEY-VALUE", text)
+        self.assertIn("ABC123", text)
 
     def test_sign_in_status_does_not_echo_the_session_token(self):
         client = MagicMock(spec=CloudClient)

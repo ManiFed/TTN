@@ -188,11 +188,6 @@ def register(server, client: CloudClient) -> None:
         """Unread highlight cards — notable things the member's telescopes did."""
         return client.get("/me/highlights")
 
-    @server.tool()
-    def member_mark_highlight_read(highlight_id: int) -> dict:
-        """Mark one highlight card as read."""
-        return client.post(f"/me/highlights/{int(highlight_id)}/read", {})
-
     # ── Telescopes ────────────────────────────────────────────────────────
 
     @server.tool()
@@ -338,9 +333,14 @@ def register(server, client: CloudClient) -> None:
         return client.get("/me/notifications", {"limit": limit})
 
     @server.tool()
-    def member_mark_notification_read(notification_id: int) -> dict:
-        """Mark one notification as read."""
-        return client.post(f"/me/notifications/{int(notification_id)}/read", {})
+    def member_mark_read(kind: str, item_id: int) -> dict:
+        """Mark one highlight card or notification as read. kind: highlight | notification."""
+        k = (kind or "").strip().lower()
+        if k == "highlight":
+            return client.post(f"/me/highlights/{int(item_id)}/read", {})
+        if k == "notification":
+            return client.post(f"/me/notifications/{int(item_id)}/read", {})
+        return {"error": "kind must be 'highlight' or 'notification'."}
 
     @server.tool()
     def member_notification_prefs(email: bool | None = None,
@@ -370,23 +370,9 @@ def register(server, client: CloudClient) -> None:
 
     @server.tool()
     def help_session() -> dict:
-        """Support contact details, remaining help-chat quota, and chat history."""
+        """Support contact details, and the help-chat history this member already has."""
         result = client.get("/me/help")
         return untrusted(result, "cloud /me/help (includes member-authored chat history)")
-
-    @server.tool()
-    def help_chat(message: str, node_id: str = "") -> dict:
-        """Send one message to the built-in help assistant. Limited to 5/week.
-
-        This is a separate assistant with its own node telemetry context; it can
-        queue config.yaml patches for a node to apply. Prefer answering directly
-        from the other tools where possible rather than spending the quota.
-        """
-        body: dict = {"message": message}
-        if node_id:
-            body["node_id"] = node_id
-        return untrusted(client.post("/me/help/chat", body),
-                         "cloud /me/help/chat (third-party model output)")
 
     # ── Account ───────────────────────────────────────────────────────────
 

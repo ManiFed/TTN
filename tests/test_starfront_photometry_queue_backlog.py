@@ -330,7 +330,7 @@ class QueueOperatorControlsTest(_Base):
         import inspect
         from telescope_mcp.tools import hardware
         src = inspect.getsource(hardware).replace("\r\n", "\n")
-        self.assertIn("@server.tool()\n    def node_photometry_queue_prioritize(", src)
+        self.assertIn("@server.tool()\n    def node_photometry_queue_edit(", src)
         self.assertIn('"/api/photometry/queue/prioritize"', src)
         self.assertIn('body["match"] = m', src)
         self.assertIn('body["dead_letter"] = True', src)
@@ -517,8 +517,8 @@ class QueueApiTest(_Base):
         import inspect
         from telescope_mcp.tools import hardware
         src = inspect.getsource(hardware).replace("\r\n", "\n")
-        self.assertIn("@server.tool()\n    def node_photometry_queue()", src)
-        self.assertIn("@server.tool()\n    def node_photometry_queue_clear(", src)
+        self.assertIn("@server.tool()\n    def node_photometry(queue: bool = False)", src)
+        self.assertIn("@server.tool()\n    def node_photometry_queue_edit(", src)
         self.assertIn('require_confirmation(confirm, "clear the whole photometry queue")', src)
 
 

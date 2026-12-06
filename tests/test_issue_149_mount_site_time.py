@@ -349,7 +349,7 @@ class McpToolsTest(unittest.TestCase):
             ok, _ = call(server, "node_mount_site_time", {})
             self.assertTrue(ok)
             agent.get.assert_called_with("/api/telescope/site-time")
-            ok, _ = call(server, "node_mount_sync_site_time", {})
+            ok, _ = call(server, "node_mount_site_time", {"sync": True})
             self.assertTrue(ok)
         self.assertEqual(agent.post.call_args.args[0], "/api/telescope/site-time/sync")
 

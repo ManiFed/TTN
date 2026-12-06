@@ -180,12 +180,6 @@ class FlowTest(_Fixture):
         for phrase in ("guest network", "client isolation", "finished booting"):
             self.assertIn(phrase, text)
 
-    def test_network_help_is_available_without_running_a_connect(self):
-        """So "why can't you find my telescope" is answerable on its own."""
-        _, text, _ = call(self.server, "network_help", {})
-        self.assertIn("Station Mode", text)
-        self.assertIn("client isolation", text)
-
     def test_an_explicit_host_skips_discovery(self):
         call(self.server, "connect_my_telescope",
              {"host": "10.0.0.5", "port": 11111})
