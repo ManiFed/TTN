@@ -36,9 +36,26 @@ def atomic_write_text(path: str | os.PathLike, text: str) -> None:
         if mode is not None:
             os.chmod(tmp, mode)
         _replace(tmp, target)
+        _sync_directory(target.parent)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+
+
+def _sync_directory(directory: Path) -> None:
+    """Make the rename itself durable. Windows cannot open a directory."""
+    if os.name == "nt":
+        return
+    # Best effort: the new file is already in place, and some filesystems
+    # reject fsync on a directory.
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
 
 
 def _replace(source: str, target: Path) -> None:

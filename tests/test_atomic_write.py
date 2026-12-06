@@ -32,6 +32,25 @@ class AtomicWriteTest(unittest.TestCase):
             self.assertEqual(self.path.read_text(encoding="utf-8"), "old: true\n")
             self.assertEqual(os.listdir(self.dir), ["config.yaml"])
 
+    @unittest.skipIf(os.name == "nt", "no directory fsync on Windows")
+    def test_syncs_the_directory_after_the_swap(self):
+        events = []
+        real_replace, real_fsync = os.replace, os.fsync
+
+        def replace(a, b):
+            events.append("replace")
+            real_replace(a, b)
+
+        def fsync(fd):
+            is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
+            events.append("sync dir" if is_dir else "sync file")
+            real_fsync(fd)
+
+        with patch("src.atomic_write.os.replace", side_effect=replace), \
+             patch("src.atomic_write.os.fsync", side_effect=fsync):
+            atomic_write_text(self.path, "new: true\n")
+        self.assertEqual(events, ["sync file", "replace", "sync dir"])
+
     def test_retries_a_briefly_locked_target(self):
         real = os.replace
         calls = []
