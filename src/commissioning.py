@@ -15,30 +15,13 @@ from typing import Callable, Optional
 import numpy as np
 from astropy.io import fits
 
+from .solver_path import resolve_solver
+
 SCHEMA_VERSION = 1
 
-_SOLVER_DIRS = (
-    "/Applications/ASTAP.app/Contents/MacOS",
-    "/usr/local/bin", "/opt/homebrew/bin", "/opt/astap", "/usr/local/opt/astap",
-)
-
-
 def _solver_available(solver: str) -> bool:
-    """Is the configured solver reachable from this process?
-
-    Also looks in the frozen bundle and the usual install locations: a
-    Finder-launched app gets a minimal PATH, so `which astap` fails even when
-    ASTAP is installed or shipped inside the app.
-    """
-    if Path(solver).expanduser().is_file() or shutil.which(solver) is not None:
-        return True
-    if Path(solver).name != solver:
-        return False
-    dirs = list(_SOLVER_DIRS)
-    meipass = getattr(sys, "_MEIPASS", None)
-    if meipass:
-        dirs.insert(0, meipass)
-    return any((Path(d) / solver).is_file() for d in dirs)
+    """Is the configured solver reachable from this process?"""
+    return resolve_solver(solver) is not None
 
 
 def _utc_now() -> str:

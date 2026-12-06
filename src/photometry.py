@@ -57,6 +57,7 @@ from astropy.io import fits
 from astropy.time import Time
 from astropy.wcs import WCS, FITSFixedWarning
 import astropy.units as u
+from .solver_path import resolve_solver
 import warnings
 
 warnings.filterwarnings("ignore", category=FITSFixedWarning)
@@ -1532,8 +1533,10 @@ def _run_astap_unlocked(fits_path: str, ra_deg: float, dec_deg: float,
     ra_hours = ra_deg / 15.0
     spd      = 90.0 + dec_deg   # SPD = 90 + dec
 
+    # Use the same lookup commissioning used to report the solver as present, so
+    # a Finder-launched app with a minimal PATH still launches it.
     cmd = [
-        astap_path,
+        resolve_solver(astap_path) or astap_path,
         "-f",   fits_path,
         "-ra",  f"{ra_hours:.6f}",
         "-spd", f"{spd:.4f}",
