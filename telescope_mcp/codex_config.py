@@ -3,7 +3,7 @@
 ChatGPT desktop shares ~/.codex/config.toml with Codex. The file holds the
 member's own settings, so edits are made to our lines only, and the result is
 parsed and compared with the original before anything is written: if anything
-other than our entry would change, the file is left alone.
+other than what we meant to change would differ, the file is left alone.
 """
 
 from __future__ import annotations
@@ -63,14 +63,17 @@ def _others(data: dict) -> dict:
     return rest
 
 
-def _save(path: Path, old: str, new: str) -> str | None:
+def _save(path: Path, old: str, new: str, entry: dict | None = None) -> str | None:
     """Verify, back up and atomically replace. Returns why it refused."""
     import tomllib
 
     try:
-        if _others(tomllib.loads(new)) != _others(tomllib.loads(old)):
+        parsed = tomllib.loads(new)
+        if _others(parsed) != _others(tomllib.loads(old)):
             return "the edit would have changed other settings"
-    except (ValueError, TypeError):
+        if entry is not None and parsed["mcp_servers"][NAME] != entry:
+            return "the edit would have changed settings you added to our entry"
+    except (ValueError, TypeError, KeyError):
         return "the entry is written in a form this cannot safely edit"
     target = path.resolve()  # keep a symlinked config a symlink
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -113,9 +116,10 @@ def register(command: str, args: list[str], path: Path | None = None) -> tuple[b
             kept = [line for line in lines[start + 1:end]
                     if not re.match(r"\s*(command|args)\s*=", line)]
             new = "".join(lines[:start + 1] + ours + kept + lines[end:])
-        # An args array spread over several lines leaves debris behind; the
-        # parse in _save rejects that rather than writing it.
-        refused = _save(path, text, new)
+        # The line edit does not understand multi-line values, so _save also
+        # checks that only command and args differ within our entry.
+        wanted = {**(entry or {}), "command": command, "args": args}
+        refused = _save(path, text, new, wanted)
     except ImportError:
         return False, f"Left {path} alone: this Python cannot read TOML."
     except (OSError, ValueError, AttributeError, TypeError) as exc:

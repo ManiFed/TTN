@@ -83,6 +83,15 @@ class CodexConfigTest(unittest.TestCase):
                     self.assertFalse(self.add()[0])
                     self.assertEqual(self.path.read_text(), text)
 
+    def test_multiline_values_in_our_entry_are_not_rewritten(self):
+        for value in ('env = { SCRIPT = """\ncommand = x\nargs = y\n""" }\n',
+                      'note = """\n  args = y\n"""\n'):
+            with self.subTest(value=value):
+                text = '[mcp_servers.telescope-net]\ncommand = "old"\nargs = []\n' + value
+                self.put(text)
+                self.assertFalse(self.add("new")[0])
+                self.assertEqual(self.path.read_text(), text)
+
     def test_permissions_are_kept(self):
         self.put("a = 1\n")
         self.path.chmod(0o600)
