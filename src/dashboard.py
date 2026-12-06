@@ -55,6 +55,7 @@ from src import telemetry as _telemetry
 from src.node_supervisor import NodeSupervisor
 from src.commissioning import CommissioningManager
 from src import seestar_smb
+from src.atomic_write import atomic_write_text
 
 
 app = Flask(__name__)
@@ -1214,8 +1215,8 @@ def _save_history_to_disk() -> None:
         _DATA_DIR.mkdir(exist_ok=True)
         with _img_history_lock:
             history_copy = list(_img_history)
-        with open(_HISTORY_FILE, "w") as _f:
-            json.dump({"history": history_copy}, _f, separators=(",", ":"))
+        atomic_write_text(_HISTORY_FILE, json.dumps(
+            {"history": history_copy}, separators=(",", ":")))
     except Exception as _exc:
         logger.warning("Could not save camera history: %s", _exc)
 
@@ -3746,8 +3747,8 @@ def _on_cloud_location(lat: float, lon: float) -> None:
             or abs(float(old_lon) - lon) > 0.01
         )
         cfg["safety"]["observer"] = {**observer, "latitude": lat, "longitude": lon}
-        with open("config.yaml", "w") as fh:
-            yaml.dump(cfg, fh, default_flow_style=False, sort_keys=False, allow_unicode=True)
+        atomic_write_text("config.yaml", yaml.dump(
+            cfg, default_flow_style=False, sort_keys=False, allow_unicode=True))
         if _safety_mgr is not None:
             _safety_mgr.set_observer(lat, lon)
     except Exception as exc:
@@ -4145,8 +4146,8 @@ def _auto_horizon_scan() -> None:
         if "safety" not in cfg or cfg["safety"] is None:
             cfg["safety"] = {}
         cfg["safety"]["horizon_mask"] = result
-        with open("config.yaml", "w") as fh:
-            yaml.dump(cfg, fh, default_flow_style=False, sort_keys=False, allow_unicode=True)
+        atomic_write_text("config.yaml", yaml.dump(
+            cfg, default_flow_style=False, sort_keys=False, allow_unicode=True))
         if _safety_mgr is not None:
             _safety_mgr.set_horizon_mask(result)
         logger.info("Auto horizon scan applied new mask: %s", result)
@@ -6231,8 +6232,7 @@ def api_config_post():
                      "with Content-Type: application/json?)" % missing
         }), 400
     try:
-        with open("config.yaml", "w") as fh:
-            fh.write(raw)
+        atomic_write_text("config.yaml", raw)
     except OSError as exc:
         logger.exception("Writing config.yaml failed")
         return jsonify({"error": "Could not save configuration"}), 500
@@ -6252,8 +6252,7 @@ def api_config_parsed_post():
         return jsonify({"error": "Invalid JSON"}), 400
     try:
         raw = yaml.dump(data, default_flow_style=False, allow_unicode=True, sort_keys=False)
-        with open("config.yaml", "w") as fh:
-            fh.write(raw)
+        atomic_write_text("config.yaml", raw)
     except Exception as exc:
         logger.exception("Writing parsed configuration failed")
         return jsonify({"error": "Could not save configuration"}), 500
@@ -6288,8 +6287,8 @@ def api_horizon_mask_post():
     else:
         cfg["safety"].pop("horizon_mask", None)
     try:
-        with open("config.yaml", "w") as fh:
-            yaml.dump(cfg, fh, default_flow_style=False, sort_keys=False, allow_unicode=True)
+        atomic_write_text("config.yaml", yaml.dump(
+            cfg, default_flow_style=False, sort_keys=False, allow_unicode=True))
     except OSError as exc:
         logger.exception("Writing horizon mask failed")
         return jsonify({"error": "Could not save horizon mask"}), 500
@@ -7916,9 +7915,8 @@ def api_standdown_local():
         try:
             cfg = _load_config()
             cfg.setdefault("cloud", {})["auto_run_plans"] = False
-            with open("config.yaml", "w") as fh:
-                yaml.dump(cfg, fh, default_flow_style=False, sort_keys=False,
-                          allow_unicode=True)
+            atomic_write_text("config.yaml", yaml.dump(
+                cfg, default_flow_style=False, sort_keys=False, allow_unicode=True))
         except Exception as exc:
             logger.warning("Could not persist auto_run_plans=false: %s", exc)
     return jsonify({
@@ -7939,9 +7937,8 @@ def api_standdown_rearm():
         try:
             cfg = _load_config()
             cfg.setdefault("cloud", {})["auto_run_plans"] = bool(enable_auto)
-            with open("config.yaml", "w") as fh:
-                yaml.dump(cfg, fh, default_flow_style=False, sort_keys=False,
-                          allow_unicode=True)
+            atomic_write_text("config.yaml", yaml.dump(
+                cfg, default_flow_style=False, sort_keys=False, allow_unicode=True))
         except Exception as exc:
             logger.warning("Could not persist auto_run_plans: %s", exc)
     return jsonify({"ok": True, "stood_down": False})

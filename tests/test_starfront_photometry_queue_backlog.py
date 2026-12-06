@@ -502,7 +502,8 @@ class QueueApiTest(_Base):
         client = dash.app.test_client()
         for i in range(dash._PHOT_QUEUE_MAX):
             p = _touch(os.path.join(self.tonight, f"SS_Cyg_coadd{i:02d}_x.fits"))
-            self.q.put_nowait(p, priority=dash._PHOT_PRIO_SCIENCE, key=p)
+            self.q.put_nowait(p, priority=dash._PHOT_PRIO_SCIENCE,
+                              key=os.path.realpath(p))
         frame = _touch(os.path.join(self.tonight, "Manual_01.fits"))
         resp = client.post("/api/photometry/enqueue", json={"path": frame})
         self.assertEqual(resp.status_code, 409)
