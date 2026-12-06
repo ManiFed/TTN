@@ -107,7 +107,7 @@
 
   h1,h2{font-weight:600; letter-spacing:-.035em; line-height:1.0}
 
-  .stop{position:relative; min-height:185vh}
+  .stop{position:relative; min-height:130vh}
   .steps{list-style:none; margin-top:22px; display:flex; flex-direction:column; gap:16px}
   .steps li{display:flex; gap:14px; align-items:flex-start}
   .steps .nm{flex:0 0 30px; height:30px; border-radius:50%; border:1px solid rgba(143,217,255,.30);
@@ -173,21 +173,6 @@
   .panel h2{font-size:clamp(28px,3.4vw,42px); letter-spacing:-.035em; text-shadow:0 1px 30px rgba(143,217,255,.12)}
   .panel p{margin-top:18px; font-size:16.5px; line-height:1.6; color:var(--ink-2); font-weight:400}
   .panel p.lead{color:var(--ink)}
-  .chapter-visual{position:absolute;z-index:1;left:max(8vw,calc((100vw - 1120px)/2));top:18%;width:min(40vw,520px);height:34%;pointer-events:none;color:var(--warm);filter:drop-shadow(0 0 18px rgba(255,192,122,.14))}
-  .chapter-visual svg{width:100%;height:100%;overflow:visible}
-  .chapter-visual .grid{stroke:rgba(242,245,255,.09);stroke-width:1}
-  .chapter-visual .trace{fill:none;stroke:currentColor;stroke-width:3;stroke-linecap:round;stroke-linejoin:round;filter:drop-shadow(0 0 7px rgba(255,192,122,.55))}
-  .chapter-visual .trace-fill{fill:url(#traceGlow)}
-  .chapter-visual .event{fill:var(--warm);filter:drop-shadow(0 0 10px var(--warm))}
-  .chapter-visual .v-kicker{position:absolute;left:0;top:0;font-size:10px;font-weight:600;letter-spacing:.2em;text-transform:uppercase;color:var(--warm)}
-  .chapter-visual .v-title{position:absolute;left:0;bottom:6px;font-family:'Inter',sans-serif;font-size:clamp(27px,3.2vw,44px);font-weight:900;letter-spacing:-.05em;color:var(--ink);line-height:.92}
-  .chapter-visual .v-title small{display:block;margin-top:12px;font-family:var(--font);font-size:10px;font-weight:500;letter-spacing:.16em;text-transform:uppercase;color:var(--ink-3)}
-  .chapter-visual.network{color:var(--accent);filter:drop-shadow(0 0 24px rgba(143,217,255,.22))}
-  .chapter-visual.network .v-kicker{color:var(--accent)}
-  .chapter-visual.network .trace{filter:drop-shadow(0 0 7px rgba(143,217,255,.55))}
-  #why .chapter-visual{left:max(6vw,calc((100vw - 1240px)/2));top:13%;width:min(47vw,640px);height:43%;filter:drop-shadow(0 0 24px rgba(255,192,122,.18))}
-  #why .chapter-visual .v-title{font-size:clamp(34px,4vw,58px)}
-  #idea .chapter-visual{left:auto;right:max(6vw,calc((100vw - 1240px)/2));}
   .readout{margin-top:24px; display:flex; align-items:center; gap:11px; font-size:12.5px; letter-spacing:.02em; color:var(--ink-2); font-weight:450}
   .readout .live{width:7px;height:7px;border-radius:50%;background:var(--warm);box-shadow:0 0 10px var(--warm); animation:livepulse 2.2s ease-in-out infinite}
   .readout .live.cy{background:var(--accent);box-shadow:0 0 10px var(--accent)}
@@ -223,7 +208,6 @@
     .panel{ max-width:none; width:100%; padding:24px 22px; border-radius:22px; }
     /* The scrollytelling illustrations are a desktop layer. On tablet/phone,
        the sky and panel need one clear reading order. */
-    .chapter-visual{display:none}
     .panel h2{ font-size:clamp(24px,6.6vw,32px); }
     .panel p{ font-size:15.5px; margin-top:14px; }
     .panel .top-row{ margin-bottom:12px; }
@@ -301,7 +285,7 @@
     <span class="brand-type">The Telescope Net</span>
   </a>
   <nav class="topnav" aria-label="Primary navigation">
-    <a href="#control">Talk to it</a><a href="#uses">What it's for</a><a href="#idea">The network</a><a href="#how">How it works</a><a href="#science">The science</a><a class="nav-cta" href="#start" data-start>Get started</a>
+    <a href="#control">Talk to it</a><a href="#catch">Why it matters</a><a href="#research">What we research</a><a href="#science">The science</a><a class="nav-cta" href="#join">Join TTN</a>
   </nav>
   <div class="progress" id="progress"></div>
   <div class="utcclock" id="utcclock"></div>
@@ -351,65 +335,15 @@
       </div></div>
     </section>
 
-    <!-- 1.5 — the other things people ask for -->
-    <section class="stop center" id="uses" data-ra="90" data-dec="10" data-fov="8" data-side="0" data-time="">
-      <div class="sticky"><div class="wrap">
-        <span class="kicker">Same sentence, different night</span>
-        <h2 style="font-size:clamp(30px,4vw,52px); margin-top:16px; letter-spacing:-.04em">One interface. Not just for research.</h2>
-        <p style="margin:18px auto 0; max-width:54ch; font-size:17px; line-height:1.55; color:var(--ink-2)">Research comes first — but the same sentence runs everything else, too.</p>
-        <div class="trust-list" style="width:100%; max-width:820px; margin-top:30px; text-align:left">
-          <div class="trust-item"><b>Research, on autopilot</b><span>&ldquo;What's the plan tonight?&rdquo; Real AAVSO-grade research, scheduled and submitted under your name.</span></div>
-          <div class="trust-item"><b>Imaging, for you</b><span>&ldquo;Then image the Whirlpool.&rdquo; Point it at anything you want — same conversation, personal target.</span></div>
-          <div class="trust-item"><b>Status, on demand</b><span>&ldquo;Is it clear tonight?&rdquo; &ldquo;Is my telescope okay?&rdquo; Weather, history, and health — no dashboard.</span></div>
-        </div>
-      </div></div>
-    </section>
-
-    <!-- 2 — why it matters -->
-    <section class="stop" id="why" data-ra="305.5" data-dec="40.7" data-fov="5.5" data-side="1" data-time="">
-      <span class="section-index"><b>02</b> Why it's worth talking to</span>
-      <div class="sticky"><div class="chapter-visual" aria-hidden="true">
-        <span class="v-kicker">SS Cygni · brightness over six hours</span>
-        <svg viewBox="0 0 640 360" preserveAspectRatio="none">
-          <defs><linearGradient id="traceGlow" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFC07A" stop-opacity=".22"/><stop offset="1" stop-color="#FFC07A" stop-opacity="0"/></linearGradient></defs>
-          <g class="grid"><path d="M0 75H640M0 145H640M0 215H640M0 285H640"/><path d="M80 45V305M200 45V305M320 45V305M440 45V305M560 45V305"/></g>
-          <path class="trace-fill" d="M0 270C70 268 118 272 164 267C210 262 230 250 257 222C282 196 302 102 329 88C355 74 371 173 399 205C430 241 481 251 530 256C575 261 609 258 640 254V305H0Z"/>
-          <path class="trace" d="M0 270C70 268 118 272 164 267C210 262 230 250 257 222C282 196 302 102 329 88C355 74 371 173 399 205C430 241 481 251 530 256C575 261 609 258 640 254"/>
-          <circle class="event" cx="329" cy="88" r="5"/><path d="M329 88V42" stroke="#FFC07A" stroke-width="1" stroke-dasharray="3 4"/>
-          <text x="340" y="55" fill="#FFC07A" font-family="Geist,sans-serif" font-size="11" letter-spacing="1.4">ERUPTION CAUGHT</text>
-        </svg>
-        <div class="v-title">The sky does not wait.<small>Magnitude 12.1 → 8.4 · one event · one missing observer</small></div>
-      </div><div class="wrap split">
-        <div></div>
+    <!-- 4 — what it catches (concrete, explained) -->
+    <section class="stop" id="catch" data-ra="325.68" data-dec="43.59" data-fov="1.1" data-side="-1" data-time="">
+      <span class="section-index"><b>02</b> The network on watch</span>
+      <div class="sticky"><div class="wrap split">
         <div class="panel glass">
-          <span class="kicker">Why it's worth talking to</span>
-          <h2 style="margin-top:16px">The sky changes. Our coverage doesn't.</h2>
-          <p class="lead">Stars pulse, flare, explode — and astronomers can't predict when. Catching it means telescopes on the sky all night, everywhere.</p>
-          <p>Giant observatories are few, costly, booked years out. Most of it gets missed.</p>
-          <p>Meanwhile millions of telescopes sit idle in closets and gardens. That's the gap TTN closes: <b style="color:var(--ink); font-weight:500">your downtime is the coverage astronomy is missing.</b> Closing it takes one sentence.</p>
-        </div>
-      </div></div>
-    </section>
-
-    <!-- 3 — the idea -->
-    <section class="stop" id="idea" data-ra="307" data-dec="39" data-fov="9" data-side="-1" data-time="">
-      <span class="section-index"><b>03</b> What your one sentence joins</span>
-      <div class="sticky"><div class="chapter-visual network" aria-hidden="true">
-        <span class="v-kicker">Distributed observing · longitude handoff</span>
-        <svg viewBox="0 0 640 360" preserveAspectRatio="xMidYMid meet">
-          <defs><linearGradient id="skyRibbon" x1="0" x2="1"><stop stop-color="#8FD9FF" stop-opacity=".08"/><stop offset=".5" stop-color="#8FD9FF" stop-opacity=".55"/><stop offset="1" stop-color="#8FD9FF" stop-opacity=".08"/></linearGradient></defs>
-          <path d="M24 178C106 70 203 64 320 178S537 286 616 178" fill="none" stroke="url(#skyRibbon)" stroke-width="54" stroke-linecap="round"/>
-          <path d="M24 178C106 70 203 64 320 178S537 286 616 178" fill="none" stroke="#8FD9FF" stroke-opacity=".7" stroke-width="2"/>
-          <g fill="#07111e" stroke="#8FD9FF" stroke-width="2"><circle cx="99" cy="111" r="11"/><circle cx="239" cy="112" r="11"/><circle cx="399" cy="242" r="11"/><circle cx="548" cy="243" r="11"/></g>
-          <g fill="#8FD9FF"><circle cx="99" cy="111" r="3"/><circle cx="239" cy="112" r="3"/><circle cx="399" cy="242" r="3"/><circle cx="548" cy="243" r="3"/></g>
-          <g fill="rgba(242,245,255,.55)" font-family="Geist,sans-serif" font-size="10" letter-spacing="1.2"><text x="66" y="88">LOCAL NIGHT</text><text x="205" y="89">HANDOFF</text><text x="365" y="274">LOCAL NIGHT</text><text x="514" y="275">HANDOFF</text></g>
-        </svg>
-        <div class="v-title">Night moves through the net.<small>Each node watches locally · the network carries the observation onward</small></div>
-      </div><div class="wrap split">
-        <div class="panel glass">
-          <span class="kicker">The TTN principle</span>
-          <h2>Small telescopes. Planet-sized advantage.</h2>
-          <p class="lead">One little telescope isn't much. But thousands of them, spread across the planet and running every clear night, become an instrument no single observatory can match.</p>
+          <span class="kicker">Live target story</span><h2 style="margin-top:16px">The sky changes. Our coverage doesn't.</h2>
+          <p class="lead">That marked star is SS Cygni, 370 light-years away, stealing gas from a neighbor. Every few weeks it erupts many times brighter, in hours.</p>
+          <p>Big observatories are few and booked years out, so only a handful of telescopes catch each eruption. Tonight, yours could be one — recording it automatically while you sleep. You didn't need to know it was due; you just asked.</p>
+          <div class="readout"><span class="live"></span> ← Your telescope · SS Cyg · <span id="mag-live" style="font-variant-numeric:tabular-nums; color:var(--warm); font-weight:500">11.4 mag</span> · catching it brighten</div>
         </div>
         <div></div>
       </div></div>
@@ -430,23 +364,9 @@
       </div></div>
     </section>
 
-    <!-- 4 — what it catches (concrete, explained) -->
-    <section class="stop" id="catch" data-ra="325.68" data-dec="43.59" data-fov="1.1" data-side="-1" data-time="">
-      <span class="section-index"><b>05</b> The network on watch</span>
-      <div class="sticky"><div class="wrap split">
-        <div class="panel glass">
-          <span class="kicker">Live target story</span><h2 style="margin-top:16px">This is what continuous watch catches.</h2>
-          <p class="lead">That marked star is SS Cygni, 370 light-years away, stealing gas from a neighbor. Every few weeks it erupts many times brighter, in hours.</p>
-          <p>Only a handful of telescopes catch each eruption. Tonight, yours could be one — recording it automatically while you sleep. You didn't need to know it was due; you just asked.</p>
-          <div class="readout"><span class="live"></span> ← Your telescope · SS Cyg · <span id="mag-live" style="font-variant-numeric:tabular-nums; color:var(--warm); font-weight:500">11.4 mag</span> · catching it brighten</div>
-        </div>
-        <div></div>
-      </div></div>
-    </section>
-
     <!-- 5 — your name on real science -->
     <section class="stop" id="science" data-ra="210.80" data-dec="54.35" data-fov="0.7" data-side="1" data-time="">
-      <span class="section-index"><b>06</b> From node to discovery</span>
+      <span class="section-index"><b>03</b> From node to discovery</span>
       <div class="sticky"><div class="wrap split">
         <div></div>
         <div class="panel glass">
@@ -455,20 +375,6 @@
           <p class="lead">Every measurement your telescope makes is checked and filed into a 100-year-old scientific database that professional astronomers — and even NASA missions — actually use. Your name is attached to each one.</p>
           <p style="margin-top:14px; font-size:14px; color:var(--ink-3); line-height:1.5">We submit every observation to the <b style="color:var(--ink-2); font-weight:500">American Association of Variable Star Observers</b> (AAVSO) — the 100-year-old archive that NASA, ESA, and professional observatories depend on.</p>
           <div class="readout" style="margin-top:18px"><span class="live cy"></span> AAVSO · <span id="aavso-count" style="font-feature-settings:'tnum' 1">52,847,203</span> observations in archive · growing</div>
-        </div>
-      </div></div>
-    </section>
-
-    <!-- 6 — founding -->
-    <section class="stop" id="founding" data-ra="56.75" data-dec="24.11" data-fov="1.9" data-side="1" data-time="">
-      <span class="section-index"><b>07</b> Founding the network</span>
-      <div class="sticky"><div class="wrap split">
-        <div></div>
-        <div class="panel glass">
-          <span class="kicker">Founding nodes</span><h2 style="margin-top:16px">Don't just join TTN. Help define it.</h2>
-          <p class="lead">We're just starting. Join now and you're on the founding charter — your telescope helps shape how this works.</p>
-          <p>There are only a few of us. That's the point — you'd be here before anyone had heard of this.</p>
-          <div class="readout" style="margin-top:22px"><span class="live cy"></span> A few founders on watch right now</div>
         </div>
       </div></div>
     </section>
