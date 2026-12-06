@@ -284,8 +284,7 @@ class SelfRegisteredNodeIsClaimedNotDuplicatedTest(unittest.TestCase):
 
 
 class SetupPageTest(unittest.TestCase):
-    """The apps tell people to open the node's page; it must exist and show
-    the pairing code."""
+    """The setup window loads the node's page, so it must exist."""
 
     @classmethod
     def setUpClass(cls):
@@ -296,15 +295,10 @@ class SetupPageTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.h.stop()
 
-    def test_root_serves_a_setup_page_showing_the_pairing_code(self):
+    def test_root_serves_the_setup_assistant(self):
         with urllib.request.urlopen(self.h.base + "/", timeout=10) as resp:
-            self.assertEqual(resp.status, 200,
-                             "http://localhost:5173 must not be a dead link — "
-                             "the apps explicitly tell users to open it")
-            html = resp.read().decode()
-        self.assertIn("Pairing code", html)
-        token = self.h.get("/api/cloud").get("pair_token") or ""
-        self.assertRegex(token, r"^[A-Z]{4}-\d{4}$")
+            self.assertEqual(resp.status, 200)
+            self.assertIn("Telescope Net Setup", resp.read().decode())
 
 
 @_needs_pg

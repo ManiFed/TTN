@@ -17,8 +17,9 @@ class _SqliteDb:
             CREATE TABLE users (user_id TEXT PRIMARY KEY, email TEXT UNIQUE,
                 password_hash TEXT, salt TEXT, role TEXT DEFAULT 'member',
                 created_at TEXT, last_login TEXT);
-            CREATE TABLE members (user_id TEXT, display_name TEXT, created_at TEXT);
-            CREATE TABLE node_members (node_id TEXT, user_id TEXT, claimed_at TEXT);
+            CREATE TABLE members (user_id TEXT PRIMARY KEY, display_name TEXT, created_at TEXT);
+            CREATE TABLE node_members (node_id TEXT, user_id TEXT, claimed_at TEXT,
+                PRIMARY KEY (node_id, user_id));
             CREATE TABLE sessions (token_hash TEXT, user_id TEXT, created_at TEXT,
                 last_used_at TEXT, expires_at TEXT);
             CREATE TABLE auth_browser_sessions (code TEXT, status TEXT,
@@ -27,7 +28,8 @@ class _SqliteDb:
         """)
 
     def execute(self, sql, params=(), returning_id=False):
-        return self.c.execute(sql.replace("%s", "?"), params).rowcount
+        self.c.execute(sql.replace("%s", "?"), params)
+        return 0  # as cloud.db.execute does without returning_id
 
     def query(self, sql, params=()):
         return [dict(r) for r in self.c.execute(sql.replace("%s", "?"), params)]
@@ -75,6 +77,20 @@ class GuestClaim(_Base):
         guest.upgrade(user_id, "me@example.com", "long enough")
         self.assertEqual(self.user(user_id)["role"], "member")
         self.assertEqual(auth.login("me@example.com", "long enough")["user_id"], user_id)
+        with self.assertRaises(guest.AlreadyOwned):
+            guest.claim("node_a")
+
+    def test_overlapping_claims_share_one_account(self):
+        first = guest.claim("node_a")
+        with patch.object(guest, "_owners", return_value=[]):
+            second = guest.claim("node_a")
+        self.assertEqual(second["user_id"], first["user_id"])
+        self.assertFalse(second["created"])
+
+    def test_released_node_cannot_reopen_an_upgraded_account(self):
+        user_id = guest.claim("node_a")["user_id"]
+        guest.upgrade(user_id, "me@example.com", "long enough")
+        self.db.execute("DELETE FROM node_members")
         with self.assertRaises(guest.AlreadyOwned):
             guest.claim("node_a")
 
