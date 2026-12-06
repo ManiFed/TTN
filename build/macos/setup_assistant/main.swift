@@ -6,7 +6,11 @@ import WebKit
 /// once setup is finished.
 
 let setupURL = URL(string: "http://127.0.0.1:5173/setup")!
-let claudeBundleID = "com.anthropic.claudefordesktop"
+// The assistants the page may ask us to restart. Anything else is refused.
+let assistantBundleIDs: Set<String> = [
+    "com.anthropic.claudefordesktop",  // Claude
+    "com.openai.codex",                // ChatGPT desktop
+]
 
 final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
                          WKUIDelegate, WKScriptMessageHandler {
@@ -61,26 +65,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         // Only our own local page may ask for either action.
         guard message.frameInfo.securityOrigin.host == "127.0.0.1",
               let action = message.body as? String else { return }
-        if action == "restartClaude" { restartClaude() }
+        if action == "restartClaude" { restartAssistant("com.anthropic.claudefordesktop") }
+        if action.hasPrefix("restart:") {
+            let id = String(action.dropFirst("restart:".count))
+            if assistantBundleIDs.contains(id) { restartAssistant(id) }
+        }
         if action == "finish" { removeSelf() }
     }
 
-    private func restartClaude() {
-        let running = NSRunningApplication.runningApplications(withBundleIdentifier: claudeBundleID)
+    private func restartAssistant(_ bundleID: String) {
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
         running.forEach { $0.terminate() }
-        waitThenOpen(running, attempt: 0)
+        waitThenOpen(bundleID, running, attempt: 0)
     }
 
-    private func waitThenOpen(_ old: [NSRunningApplication], attempt: Int) {
+    private func waitThenOpen(_ bundleID: String, _ old: [NSRunningApplication], attempt: Int) {
         if old.contains(where: { !$0.isTerminated }) {
             // Claude may be asking about unsaved work: never force it.
             if attempt >= 20 { return report(false) }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                self.waitThenOpen(old, attempt: attempt + 1)
+                self.waitThenOpen(bundleID, old, attempt: attempt + 1)
             }
             return
         }
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: claudeBundleID)
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
         else { return report(false) }
         NSWorkspace.shared.openApplication(at: url, configuration: .init()) { _, error in
             DispatchQueue.main.async { self.report(error == nil) }

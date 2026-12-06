@@ -92,6 +92,34 @@ class LinkEndpoint(unittest.TestCase):
         self.assertTrue(self.post(latitude=40, longitude=-74).get_json()["owned"])
 
 
+class StatusEndpoint(unittest.TestCase):
+    def status(self, claude, chatgpt):
+        from unittest.mock import patch
+        app = Flask(__name__)
+        setup_assistant.register(
+            app, telescope_state=lambda: {"connected": False, "found": []},
+            load_config=lambda: {}, cloud=lambda: None, set_observer=lambda *a: None,
+            client_factory=lambda: MagicMock(base="https://x.invalid"))
+        with patch.object(setup_assistant, "installed_clients",
+                          return_value=["Claude Desktop"] if claude else []), \
+             patch.object(setup_assistant.codex_config, "present", return_value=chatgpt), \
+             patch.object(setup_assistant.session_store, "load", return_value=None):
+            return app.test_client().get("/api/setup/status").get_json()
+
+    def test_each_assistant_is_detected_on_its_own(self):
+        self.assertEqual(self.status(True, False)["assistants"],
+                         {"claude": True, "chatgpt": False})
+        self.assertEqual(self.status(False, True)["assistants"],
+                         {"claude": False, "chatgpt": True})
+
+    def test_neither_and_both(self):
+        none = self.status(False, False)
+        self.assertEqual(none["assistants"], {"claude": False, "chatgpt": False})
+        self.assertFalse(none["claude_installed"])
+        both = self.status(True, True)
+        self.assertTrue(both["claude_installed"])
+
+
 class GuestLink(unittest.TestCase):
     def run_link(self, status, payload=None):
         client = MagicMock(base="https://x.invalid")
