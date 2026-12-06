@@ -130,6 +130,20 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(n2, 0)
         mail2.assert_not_called()
 
+    def test_ended_vacation_with_stale_status_is_still_checked(self):
+        self.node.update(status="vacation", vacation_from="2020-01-01",
+                         vacation_until="2020-02-01")
+        n, _, mail, _ = self.run_check(_Db(self.node, self.members))
+        self.assertEqual(n, 1)
+        mail.assert_called_once()
+
+    def test_current_vacation_is_left_alone(self):
+        self.node.update(status="vacation", vacation_from="2020-01-01",
+                         vacation_until="2099-01-01")
+        n, _, mail, _ = self.run_check(_Db(self.node, self.members))
+        self.assertEqual(n, 0)
+        mail.assert_not_called()
+
     def test_stood_down_night_is_left_alone(self):
         fake = _Db(self.node, self.members)
         n, _, mail, _ = self.run_check(fake, opted_out={"2026-12-04"})

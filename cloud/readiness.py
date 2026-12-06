@@ -126,9 +126,13 @@ def check(config: dict | None = None, now: datetime | None = None) -> int:
     since = (now - timedelta(days=30)).isoformat()
     warned = 0
     for node in db.query(
-        f"SELECT * FROM nodes WHERE status = 'active' AND {registry.CHECKED_IN_SQL}"
-        " AND last_heartbeat >= %s", (since,)):
+        f"SELECT * FROM nodes WHERE status IN ('active', 'vacation')"
+        f" AND {registry.CHECKED_IN_SQL} AND last_heartbeat >= %s", (since,)):
         try:
+            # A node that went quiet during a vacation keeps the stored
+            # 'vacation' status after it ends; judge by the effective status.
+            if registry.effective_status(node) != "active":
+                continue
             conditions = db.loads(node.get("last_conditions"), {}) or {}
             threshold = conditions.get("dawn_threshold")
             threshold = (float(threshold) if isinstance(threshold, (int, float))
