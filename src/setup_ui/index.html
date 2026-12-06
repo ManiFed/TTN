@@ -195,8 +195,10 @@ h1:focus-visible{outline:none}
      m:phone('<div class="hd">Me</div><div class="row dim">S50_xxxxxxxx · 55%</div><div class="row">Wi-Fi · Station Mode Off'+R+'</div><div class="row dim">Device Management</div><div class="row dim">App Settings</div>',tabbar(''))},
     {t:'Tap “Station Mode”.',d:'It’s the last row on the Wi-Fi screen.',
      m:phone('<div class="hd">Wi-Fi</div><div class="row dim">Frequency · 2.4G / 5G</div><div class="row dim">Name & Password</div><div class="row">Station Mode · Off'+R+'</div>')},
-    {t:'Turn Station Mode on and pick your home network.',d:'Choose the same Wi-Fi this Mac is on, then type its password. Not on the list? Tap “Add Other Network”. The app may drop its connection for a moment. That’s normal. Keep your phone on your home Wi-Fi too.',
-     m:phone('<div class="hd">Station Mode<span class="sw on"></span>'+R+'</div><div class="row dim">Available Networks</div><div class="row">Your home network</div><div class="row dim">Neighbour’s network</div><div class="row dim">Add Other Network</div>')}
+    {t:'Turn Station Mode on and pick your home network.',d:'Choose the same Wi-Fi this Mac is on, then type its password. Not on the list? Tap “Add Other Network”. The telescope will leave its own network and join yours.',
+     m:phone('<div class="hd">Station Mode<span class="sw on"></span>'+R+'</div><div class="row dim">Available Networks</div><div class="row">Your home network</div><div class="row dim">Neighbour’s network</div><div class="row dim">Add Other Network</div>')},
+    {t:'Switch your phone back to your home Wi-Fi.',d:'The Seestar app will now say the telescope is disconnected. That’s expected: the telescope is on your home Wi-Fi now, not the network the app was using. You’re done with the app. This setup window picks it up from here.',
+     m:phone('<div class="hd">Seestar</div><div class="row">Disconnected'+R+'</div><div class="row dim">Your phone is on your home Wi-Fi</div>',tabbar("Seestar"))}
   ];
   // The assistants a person can use. Both run on this Mac and read their own config.
   var AS={
