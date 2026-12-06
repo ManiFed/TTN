@@ -56,3 +56,25 @@ def test_unreadable_input_is_recorded_without_aborting_night(tmp_path):
     report = review([(tmp_path / "missing.fits", {})], tmp_path / "review", "TEST")
     assert report["counts"]["error"] == 1
     assert not report["has_candidates"]
+
+
+def test_review_does_not_record_characterization(tmp_path, monkeypatch):
+    """Rehearsals must not feed synthetic optics into the node's real state."""
+    from src import photometry
+
+    calls = []
+    monkeypatch.setattr(photometry, "_record_characterization",
+                        lambda *a, **k: calls.append(a))
+
+    def fake_pipeline(path, cfg):
+        photometry._record_characterization(None, 1, 1, 1.0, [])
+        return None, "stub"
+
+    monkeypatch.setattr("scripts.review_night.run_pipeline_ex", fake_pipeline)
+    f = tmp_path / "a.fits"
+    f.write_bytes(b"x")
+    review([(f, {})], tmp_path / "out", "TEST")
+    assert calls == []
+    # and the real hook is restored afterwards
+    photometry._record_characterization(None, 1, 1, 1.0, [])
+    assert len(calls) == 1

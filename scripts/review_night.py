@@ -16,6 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from src import photometry
 from src.aavso_submission import submit
 from src.photometry import run_pipeline_ex
 
@@ -30,6 +31,19 @@ def digest(path: Path) -> str:
 
 def review(frames: list[tuple[Path, dict]], out: Path, observer: str,
            synthetic: bool = False) -> dict:
+    # The pipeline feeds each solved frame into the node's rolling
+    # data/characterization.json, which the dashboard reports as real hardware
+    # capability. Rehearsals and re-reviewed frames must not touch it.
+    original = photometry._record_characterization
+    photometry._record_characterization = lambda *a, **k: None
+    try:
+        return _review(frames, out, observer, synthetic)
+    finally:
+        photometry._record_characterization = original
+
+
+def _review(frames: list[tuple[Path, dict]], out: Path, observer: str,
+            synthetic: bool = False) -> dict:
     # New directories prevent stale drafts from masquerading as this run's output.
     out.mkdir(parents=True, exist_ok=False)
     records, seen = [], set()
