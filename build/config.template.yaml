@@ -62,7 +62,7 @@ photometry:
   pixel_scale: null         # arcsec/px (autodetected; needed early only for the pointing-WCS fallback)
   field_radius: null        # deg (autodetected from optics)
   mag_limit: null           # faintest comparison star (autodetected from optics)
-  mag_min: 10.0             # skip stars brighter than this — likely saturated
+  mag_min: null             # bright cutoff for comp stars (autodetected from optics)
   astap_search_radius: 10
   aperture_factor: 1.5
   annulus_inner: 4.0

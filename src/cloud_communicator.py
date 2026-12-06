@@ -270,6 +270,8 @@ class CloudCommunicator:
         if self._get_telescope_specs is not None:
             try:
                 live = self._get_telescope_specs() or {}
+                if live.get("catalog_mismatch"):
+                    derived = {}  # configured model is not this hardware
                 derived.update({k: v for k, v in live.items() if v not in (None, "", 0, 0.0)})
             except Exception as exc:
                 logger.debug("Live telescope spec callback failed: %s", exc)

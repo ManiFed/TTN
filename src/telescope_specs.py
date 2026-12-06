@@ -926,6 +926,47 @@ def enrich_config_with_telescope(config: dict) -> dict:
     return config
 
 
+# ── Raw frame helpers ───────────────────────────────────────────────────────────
+
+#: Fraction of the camera's full scale above which a pixel counts as clipped.
+SATURATION_FRACTION = 0.92
+
+
+def camera_number(camera, prop: str) -> Optional[float]:
+    """A numeric ALPACA camera property, or None when it can't be read."""
+    try:
+        value = camera._c._get(prop)
+    except Exception:
+        return None
+    return value if isinstance(value, (int, float)) else None
+
+
+def is_bayer_camera(camera) -> bool:
+    """ALPACA SensorType: 0 mono, 1 already-colour, 2 and up are mosaics."""
+    return (camera_number(camera, "sensortype") or 0) >= 2
+
+
+def bayer_luminance(data, full_scale: Optional[float] = None):
+    """
+    Turn a 2-D Bayer mosaic into a same-sized luminance image.
+
+    Every 2x2 window of any Bayer pattern holds one red, two green and one blue
+    pixel, so its mean has no checkerboard. Geometry (and so the WCS) is kept to
+    within half a pixel. Windows containing a clipped pixel are set to
+    ``full_scale`` so averaging cannot hide saturation.
+    """
+    import numpy as np
+
+    raw = np.asarray(data, dtype=np.float32)
+    p = np.pad(raw, ((0, 1), (0, 1)), mode="reflect")
+    quad = (p[:-1, :-1], p[1:, :-1], p[:-1, 1:], p[1:, 1:])
+    out = (quad[0] + quad[1] + quad[2] + quad[3]) / 4.0
+    if full_scale:
+        peak = np.maximum.reduce(quad)
+        out[peak >= SATURATION_FRACTION * full_scale] = full_scale
+    return out
+
+
 # ── ALPACA autodetection (the "any ALPACA equipment" path) ──────────────────────
 
 def detect_telescope_specs(telescope=None, camera=None,
@@ -946,6 +987,8 @@ def detect_telescope_specs(telescope=None, camera=None,
     spec = lookup(fallback_model) or TelescopeSpec()
     spec = TelescopeSpec.from_dict(spec.to_dict())  # copy so we don't mutate CATALOG
     got_anything = False
+    catalog_px = spec.pixel_size_um
+    live_optics: set = set()
 
     # Telescope optics (metres in ALPACA → mm)
     if telescope is not None:
@@ -956,6 +999,7 @@ def detect_telescope_specs(telescope=None, camera=None,
                 val = float(conn._get(prop)) * scale if conn is not None else None
                 if val and val > 0:
                     setattr(spec, attr, round(val, 2))
+                    live_optics.add(attr)
                     got_anything = True
             except Exception as exc:
                 logger.debug("ALPACA telescope %s unavailable: %s", prop, exc)
@@ -991,9 +1035,28 @@ def detect_telescope_specs(telescope=None, camera=None,
         except Exception:
             pass
 
+    # A camera whose pixels don't match the configured model is a different rig
+    # (e.g. the shipped Seestar default): don't borrow that model's optics.
+    mismatch = bool(catalog_px and spec.pixel_size_um
+                    and abs(spec.pixel_size_um - catalog_px) > 0.05 * catalog_px)
+    if mismatch:
+        blank = TelescopeSpec()
+        for attr in ("display_name", "aperture_mm", "focal_length_mm",
+                     "mount_type", "max_exposure_s"):
+            if attr not in live_optics:
+                setattr(spec, attr, getattr(blank, attr))
+
+    # AlignmentMode: 0 alt-az, 1 polar, 2 German equatorial.
+    mode = camera_number(telescope, "alignmentmode") if telescope is not None else None
+    if mode in (0, 1, 2):
+        spec.mount_type = "alt_az" if mode == 0 else "equatorial"
+        got_anything = True
+
     if not got_anything:
         return {}
 
     derived = derive_params(spec)
+    if mismatch:
+        derived["catalog_mismatch"] = True
     logger.info("ALPACA autodetect: %s → %s", spec.sensor_name or fallback_model, derived)
     return derived

@@ -1448,6 +1448,14 @@ def _capture_image(fits_path: Optional[str] = None,
                     hdr["CCD-TEMP"] = _cam.ccd_temperature()
                 except Exception:
                     pass
+                # What photometry needs to treat this sensor correctly
+                from src.telescope_specs import camera_number, is_bayer_camera
+                full_scale = camera_number(_cam, "maxadu")
+                if full_scale:
+                    hdr["SATURATE"] = full_scale
+                if sci.ndim == 2 and is_bayer_camera(_cam):
+                    # Marks a mosaic; the pattern itself doesn't affect luminance.
+                    hdr["BAYERPAT"] = "CFA"
                 # Telescope pointing
                 with _state_lock:
                     ra  = _state["telescope"].get("ra")
@@ -3239,6 +3247,12 @@ def _run_stacking_bg(
                 logger.error("Live stacking: frame %d capture failed: %s", i + 1, exc)
                 continue
 
+            import numpy as np
+            from src.telescope_specs import (
+                bayer_luminance, camera_number, is_bayer_camera)
+            if is_bayer_camera(_cam) and np.ndim(img) == 2:
+                # Align and co-add luminance: shifting a mosaic mixes colours.
+                img = bayer_luminance(img, camera_number(_cam, "maxadu"))
             info = stacker.add_frame(img)
             logger.info("Live stacking: frame %d/%d — %s (stacked=%d offset=%s)",
                         i + 1, n_frames, info["reason"], info["frames_stacked"],
@@ -6596,6 +6610,10 @@ def _export_live_stack_science(
         logger.error("Coadd export path escaped fits_export dir: %s", out_path)
         return None
     cards = dict(header_cards or {})
+    from src.telescope_specs import camera_number
+    full_scale = camera_number(_cam, "maxadu")
+    if full_scale:
+        cards.setdefault("SATURATE", full_scale)
     if target_name:
         cards.setdefault("OBJECT", str(target_name)[:68])
     cmd_ra, cmd_dec = _commanded_slew_radec()
