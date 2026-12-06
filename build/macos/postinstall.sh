@@ -117,7 +117,7 @@ HAS_ASSISTANT=0
 # Written as an `if` for legibility. (`[ -d x ] && VAR=1` also works here --
 # `set -e` does not fire on a failing AND-list in a loop body -- but a reader
 # has to know that to be sure, and this script is one people edit rarely.)
-if [ -d "/Applications/Claude.app" ]; then
+if [ -d "/Applications/Claude.app" ] || [ -d "/Applications/ChatGPT.app" ]; then
     HAS_ASSISTANT=1
 fi
 
@@ -185,7 +185,7 @@ for _ in $(seq 1 60); do
 done
 if [ "${AGENT_READY}" -eq 0 ]; then
     echo "NOTE: the node software has not answered yet. It may still be"
-    echo "      starting; give it a minute before asking Claude Desktop."
+    echo "      starting; give it a minute before asking your AI assistant."
 fi
 
 # ── Unwrap a Gatekeeper ".localized" quarantine rename ─────────────────────────
@@ -210,19 +210,22 @@ echo ""
 # Nothing else in the product mentions this, so if it is not said here a member
 # has no way of discovering that their telescope can be driven by asking.
 if [ "${MCP_REGISTERED:-0}" = "1" ]; then
-    # ChatGPT is deliberately not counted: it reaches MCP servers only as
-    # remote connectors, so it cannot start this one or see the telescope.
     if [ "${HAS_ASSISTANT}" -eq 1 ]; then
-        echo "Quit and reopen Claude Desktop, then say: set up my telescope"
+        echo "Quit and reopen Claude Desktop or ChatGPT desktop, then say: set up my telescope"
         echo "(It only notices new tools when it starts.)"
     else
-        echo "Install Claude Desktop from https://claude.ai/download, open it,"
+        echo "Install Claude Desktop (https://claude.ai/download) or ChatGPT desktop"
+        echo "(https://chatgpt.com/download), open it,"
         echo "and say: set up my telescope"
         echo "Your telescope is already configured inside it."
     fi
+    if [ -f "${USER_HOME}/.codex/config.toml" ] && \
+            grep -q 'mcp_servers.telescope-net' "${USER_HOME}/.codex/config.toml"; then
+        echo "Using ChatGPT desktop instead? Quit and reopen it."
+    fi
     echo ""
 fi
-echo "Say to Claude Desktop:  set up my telescope"
+echo "Say to Claude Desktop or ChatGPT:  set up my telescope"
 echo "Dashboard:   ${DASHBOARD_URL}"
 echo "Service:     com.telescopenet.nodeagent (gui/${CONSOLE_UID})"
 echo "Logs:        ${LOG_DIR}/node_agent.log"

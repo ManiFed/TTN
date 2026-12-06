@@ -1,6 +1,6 @@
 """MCP server over the Telescope Net cloud API.
 
-Runs either as a local stdio server (Claude Code / Claude Desktop) or as a
+Runs either as a local stdio server (Claude Code, Claude Desktop, ChatGPT desktop) or as a
 remote streamable-http server that can be added as a connector:
 
     python -m telescope_mcp.cloud_server                  # stdio
@@ -16,12 +16,22 @@ Configuration is by environment:
 from __future__ import annotations
 
 import argparse
+import base64
+from pathlib import Path
 
+import mcp.types as types
 from mcp.server import MCPServer
 
 from .client import CloudClient
 from .guard import environment
 from .tools import admin, integrity, member, network, tonight
+
+_WORDMARK_SVG = (Path(__file__).resolve().parent.parent / "website" / "favicon.svg").read_bytes()
+_WORDMARK_ICON = types.Icon(
+    src=f"data:image/svg+xml;base64,{base64.b64encode(_WORDMARK_SVG).decode()}",
+    mimeType="image/svg+xml",
+    sizes=["any"],
+)
 
 INSTRUCTIONS = """\
 Tools for the Telescope Net: a network of member-owned telescopes doing
@@ -47,9 +57,10 @@ def build_server(client: CloudClient | None = None) -> MCPServer:
     client = client or CloudClient()
     server = MCPServer(
         name="telescope-net",
-        title="Telescope Net",
+        title="The Telescope Net",
         instructions=INSTRUCTIONS,
         version="0.1.0",
+        icons=[_WORDMARK_ICON],
     )
     member.register(server, client)
     network.register(server, client)

@@ -27,10 +27,16 @@ pip install "mcp>=2.0"
 
 **On a member's machine, there is nothing to do.** `postinstall.sh` runs
 `scripts/register_mcp_client.py`, which merges one entry into Claude Desktop's
-config pointing at the packaged agent with `--mcp`. It keeps a backup, writes
+config (and ChatGPT desktop's, where present) pointing at the packaged agent with `--mcp`. It keeps a backup, writes
 atomically, and refuses outright if the existing config cannot be parsed — that
 file may list other MCP servers the member depends on, and rewriting it would
 delete them. `uninstall.sh` removes only that one key.
+
+On a Mac with ChatGPT desktop (or an existing `~/.codex`), the same step also
+adds `[mcp_servers.telescope-net]` to `~/.codex/config.toml`
+(`telescope_mcp/codex_config.py`). It changes only that entry, and leaves the
+file alone if it cannot do so safely. ChatGPT installed *after* the node
+software is not picked up until the installer is run again.
 
 **From a checkout, over stdio:**
 

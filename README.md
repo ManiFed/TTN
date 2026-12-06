@@ -11,6 +11,26 @@ manual intervention required.
 
 ---
 
+## Current Tech Specs
+
+| Area | Spec |
+|------|------|
+| Member interface | **Claude Desktop or ChatGPT desktop over MCP** (`telescope_mcp/`) — the single way in. Both are registered when present (`~/.codex/config.toml` for ChatGPT). No separate member UI ships. |
+| MCP servers | `local_server` (node + cloud, 130 tools; `--local` standalone mode, 50 tools, no account) and `cloud_server` (79 tools; stdio or `--http`). Requires `mcp>=2.0`. |
+| Node agent | Python 3.10+ (dev-tested on 3.12), Flask on `127.0.0.1:5173`, packaged with PyInstaller; **macOS only** (`.pkg` / `.dmg` via `build/macos/`) |
+| Telescope control | ALPACA REST (Seestar Station mode or seestar_alp) — pure ALPACA client |
+| Plate solving | ASTAP bundled in the installer; star catalog (D50/D80) installable from the assistant. Astrometry.net supported from source |
+| Photometry | astropy + photutils aperture photometry, differential against AAVSO/Gaia comps, RANSAC stacking (NumPy) |
+| Cloud API | Python / Flask under gunicorn (`cloud.wsgi:app`, port 8800), SQLite (WAL) locally / Postgres (`psycopg2`) in production |
+| Scheduler | CHORUS (`cloud/chorus/`) — `(target × node)` assignment solver, plus reflow and reflex confirmation |
+| Services (Railway) | `api` (`Dockerfile.cloud`), `realtime` SSE gateway (gevent), `solver`, `gcn` worker, `website` (static, nginx) |
+| Secrets on node | OS keychain via `keyring` (`keyrings.alt` fallback); installer entitlements in `build/macos/node_agent.entitlements` |
+| Optional AI | Claude API (`anthropic>=0.92`, default `claude-opus-4-8`) for the opt-in weight-tuning monitor; help chat via OpenRouter |
+| Push | FCM HTTP v1 (`google-auth`) |
+| Retired | Flutter app (`app/`, no longer built or shipped), iOS apps (`archive/ios/`), local chat page/gateway, activation codes, Windows/Linux installers |
+
+---
+
 ## Fleet Digital Twin
 
 The network can be simulated offline as an evolving instrument: synthetic
@@ -29,6 +49,10 @@ See `SIMULATION.md` (model + assumptions + how to run) and
 `docs/FLEET_DIGITAL_TWIN_REPORT.md` (partner-facing results).
 
 ## Beta-node readiness
+
+For a complete captured-night review and local submission drafts, see
+[First observing night](docs/validation/FIRST_NIGHT.md). A hardware-free rehearsal
+is available with `python3 scripts/review_night.py --synthetic --out cloud_data/night-rehearsal`.
 
 ```bash
 make preflight        # read-only node/config/cloud/storage readiness check
@@ -113,8 +137,18 @@ node_v1-main/
 │   ├── README.md         Website documentation and API integration guide
 │   └── future/           Phase 2+ portal and future interfaces
 │
-├── app/                 Flutter desktop member app — the only member app (macOS, Windows, Linux, Raspberry Pi OS)
-│   ├── lib/              Screens (dashboard, observations, help/AI chat, nodes, notifications, more), API client, state, Aladin widgets
+├── telescope_mcp/       MCP servers — Claude Desktop / ChatGPT desktop are the member interface
+│   ├── local_server.py       Node + cloud tools (130; `--local` = 50, no account)
+│   ├── cloud_server.py       Cloud-only tools (79); stdio or `--http`
+│   ├── register_client.py    Registers the server in Claude Desktop's and ChatGPT desktop's config
+│   ├── codex_config.py       Registers it in ChatGPT/Codex `config.toml`
+│   └── tools/                setup, tonight, hardware, images, sky tour, member, admin…
+│
+├── realtime/            SSE gateway for live fleet state (own Railway service)
+├── sim/                 Fleet digital twin (`python -m sim`)
+│
+├── app/                 Retired Flutter desktop app — no longer built or shipped; kept as reference
+│   ├── lib/              Screens, API client, state, Aladin widgets
 │   ├── pubspec.yaml
 │   └── README.md         App build and accessibility notes
 │
@@ -549,10 +583,17 @@ Then refresh your browser and watch the stats, map, and light curve populate.
 
 ---
 
-## Member App (`app/`) — Flutter Desktop Member Experience
+## Member App (`app/`) — Retired Flutter Desktop App
 
-The Flutter **desktop** app is *the* place members control a telescope — the only
-member application, on macOS, Windows, and Linux/Raspberry Pi OS. It provides
+> **Retired.** Members now use Claude Desktop or ChatGPT desktop over MCP (see
+> [telescope_mcp/README.md](telescope_mcp/README.md)); the installer registers the
+> telescope server automatically. The Flutter app is no longer built, signed, or
+> released, and `/api/v1/versions` returns null update fields. The source stays in
+> the tree as a reference (light-curve narration, Semantics layer). The text below
+> describes the app as it was.
+
+The Flutter **desktop** app was the place members controlled a telescope, on
+macOS only. It provided
 telescope status, observation history, night summaries, an AI help assistant,
 science program suggestions, and push notifications. Designed with strong
 accessibility principles (large text, haptics, audio descriptions, screen reader
@@ -592,7 +633,7 @@ flutter run --dart-define=BS_API_BASE=http://localhost:8800
 # For a real device on same LAN: use your host IP instead of localhost
 ```
 
-**Desktop builds:** `flutter build macos`, `flutter build windows`, or `flutter build linux`.
+**Desktop build:** `flutter build macos`.
 
 See `app/README.md` for full setup, accessibility notes, and API contract details.
 
@@ -757,33 +798,18 @@ python3 build/build.py
 python3 build/build.py --bundle-only
 
 # Outputs:
-#   Windows  → dist/TelescopeNetNode-Setup.exe   (requires NSIS + NSSM on PATH)
 #   macOS    → dist/TelescopeNetNode-X.Y.Z.pkg
-#   Linux    → dist/TelescopeNetNode-linux-x86_64
 ```
 
-**Windows (NSIS + NSSM)**
-- Writes `config.yaml` from the template; no code to enter — the member links the
-  telescope from the desktop app after install
-- Registers the agent as a Windows service via NSSM; auto-starts at boot
-- Calls `powercfg /change standby-timeout-ac 0` to disable AC idle sleep
+Only macOS is supported for the time being. The Windows (`build/windows/`) and
+Linux (`build/linux/`) installer scripts are kept but are not built, released,
+or supported.
 
 **macOS (.pkg)**
 - Installs to `/Applications/TelescopeNetNode/`
 - Installs a launchd plist → `/Library/LaunchDaemons/` (auto-start at boot)
 - Calls `pmset -c sleep 0` to disable AC idle sleep
 - Data: `/Library/Application Support/TelescopeNet/NodeAgent/`
-
-**Linux (systemd)**
-```bash
-# One-line install
-curl -sSL https://telescopenet.org/install.sh | sudo bash --code BS-2026-XXXXXXXX
-
-# Or manually
-sudo bash build/linux/install.sh --code BS-2026-XXXXXXXX
-```
-- Creates `telescopenet` service user; installs systemd unit; enables at boot
-- Masks `sleep.target`, `suspend.target`, `hibernate.target`, `hybrid-sleep.target`
 
 ---
 
@@ -1133,20 +1159,22 @@ Non-fatal — no cover calibrator device is configured at ALPACA index 0. Suppre
 
 | Layer | Technology | Notes |
 |-------|-----------|-------|
-| Node Agent | Python 3.10+ / Flask | Runs Windows, macOS, Linux; pip only |
+| Node Agent | Python 3.10+ / Flask | macOS only for now; pip only; secrets in OS keychain |
+| Member interface | Claude Desktop or ChatGPT desktop via MCP (`mcp>=2.0`) | `telescope_mcp/`; both registered when present |
 | Telescope control | ALPACA REST — Seestar's native server (Station mode) or [seestar_alp](https://github.com/smart-underworld/seestar_alp) | Vendor-neutral; node agent is a pure ALPACA client either way |
 | Plate solving | ASTAP + D50/D80 catalogue | Fast, offline, accurate on Seestar images |
 | Image stacking | NumPy + RANSAC | Sub-pixel alignment, no external binaries |
 | Photometry | astropy + custom aperture code | Differential against AAVSO/Gaia comp stars |
-| Cloud server | Python / Flask | Upgrade to FastAPI + async at Phase 2 scale |
+| Cloud server | Python / Flask + gunicorn | Services: api, realtime (gevent SSE), solver, GCN worker, website |
+| Scheduler | CHORUS (`cloud/chorus/`) | Production solver; evaluated offline in `sim/` |
 | Scoring weights | Claude API (opt-in) | Advisory monitor for observability tuning; hot path stays procedural |
-| Database | SQLite (WAL mode) | Zero-config; migrate to Postgres at ~50 nodes |
+| Database | SQLite (WAL) dev / Postgres (`psycopg2`) prod | Zero-config locally; Railway Postgres in production |
 | Member auth | PBKDF2-SHA256 + bearer tokens | 260K rounds, per-user salt, hashed token storage |
-| Sleep prevention | OS-native APIs | `SetThreadExecutionState` (Win), `caffeinate` (Mac), `systemd-inhibit` (Linux) |
-| Packaging | PyInstaller one-file | NSIS (Win), pkgbuild/productbuild (Mac), systemd install.sh (Linux) |
+| Sleep prevention | OS-native APIs | `caffeinate` (Mac) |
+| Packaging | PyInstaller one-file | pkgbuild/productbuild (Mac) |
 | Marketing site | HTML/CSS/JavaScript (static) | `tour.html` — interactive scrollytelling, Aladin Lite sky vis, live API data |
-| Member app | Flutter / Dart (macOS, Windows, Linux, Raspberry Pi OS) | Real backend integration, AI Help assistant, TTS, and strong accessibility focus |
-| AI member support | OpenRouter (Claude Haiku) | Rate-limited chat in-app; queues safe config patches for node agents |
+| Member app (retired) | Flutter / Dart (macOS) | No longer shipped; source kept in `app/` |
+| AI member support | Claude Desktop or ChatGPT desktop (member's own account) + OpenRouter help chat | Members pay their assistant provider directly; TTN has no credits or card handling |
 
 ---
 

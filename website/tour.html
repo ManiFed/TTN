@@ -117,9 +117,6 @@
     background:rgba(143,217,255,.09); box-shadow:0 0 12px rgba(143,217,255,.15); font-feature-settings:'tnum' 1}
   .steps .tx{font-size:15.5px; line-height:1.5; color:var(--ink-2); padding-top:4px}
   .steps .tx b{color:var(--ink); font-weight:500}
-  .setup-steps{list-style:none}
-  .setup-steps .tx{font-size:15px}
-  .setup-steps .tx a{color:var(--accent)}
   .cost{margin-top:22px; font-size:13.5px; color:var(--ink-3); padding:12px 16px; border-radius:12px; background:rgba(143,217,255,.05); border:1px solid rgba(143,217,255,.10)}
   .cost b{color:var(--accent); font-weight:500}
   .proof-strip{display:flex; gap:9px; flex-wrap:wrap; margin-top:22px}
@@ -300,6 +297,7 @@
     *, *::before, *::after{ animation-duration:.01ms !important; animation-iteration-count:1 !important; transition-duration:.01ms !important; }
   }
 </style>
+<link rel="stylesheet" href="/onboarding.css" />
 </head>
 <body>
   <a href="#top" class="skip-link">Skip to content</a>
@@ -320,7 +318,7 @@
     <span class="brand-type"><strong>TTN</strong><small>The Telescope Net</small></span>
   </a>
   <nav class="topnav" aria-label="Primary navigation">
-    <a href="#idea">The network</a><a href="#how">How it works</a><a href="#control">Control it</a><a href="#science">The science</a><a class="nav-cta" href="#join">Join TTN</a>
+    <a href="#idea">The network</a><a href="#how">How it works</a><a href="#control">Control it</a><a href="#science">The science</a><a class="nav-cta" href="#start" data-start>Get started</a>
   </nav>
   <div class="progress" id="progress"></div>
   <div class="utcclock" id="utcclock"></div>
@@ -333,10 +331,10 @@
         <div>
           <div class="hero-lockup"><span class="rule"></span><span>A planetary instrument, built at home</span></div>
           <span class="network-word" aria-hidden="true">TTN</span>
-          <h1>The sky is too big for one telescope. <span class="a">So we built a network.</span></h1>
-          <p class="sub">TTN turns home telescopes into one shared scientific instrument—coordinating what to watch, verifying every image, and sending useful measurements to astronomers. <em>You provide a view of the sky. We make it count.</em></p>
+          <h1>Your telescope is idle. <span class="a">The sky isn't.</span></h1>
+          <p class="sub">TTN turns home telescopes into one shared instrument that watches bright things as they change. <em>Talk to your telescope. It does real science while you sleep.</em></p>
           <div class="cta-row">
-            <a class="btn btn-p" href="#join">Put your telescope on the map</a>
+            <a class="btn btn-p" href="#start" data-start>Get started</a>
             <a class="btn btn-g" href="#why">Tour the network ↓</a>
           </div>
           <div class="hero-stats" aria-label="TTN network highlights">
@@ -367,9 +365,9 @@
         <div></div>
         <div class="panel glass">
           <span class="kicker">Why TTN exists</span>
-          <h2 style="margin-top:16px">The sky changes. Our coverage doesn't.</h2>
+          <h2 style="margin-top:16px">Light nobody records is gone.</h2>
           <p class="lead">Stars aren't fixed points. Some pulse, some suddenly brighten, some explode entirely. Astronomers can't predict exactly when, so to catch these moments you need telescopes pointed at the sky all night, everywhere at once.</p>
-          <p>The world's giant observatories are few, costly, and booked years ahead. So most of what happens up there is simply missed.</p>
+          <p>The world's giant observatories are few, costly, and booked far ahead, and big surveys mostly take snapshots. We're built to stay and watch.</p>
           <p>Meanwhile, millions of capable telescopes sit idle — in closets, on balconies, in gardens — dark on exactly the nights the sky does something remarkable. That's the gap TTN closes: <b style="color:var(--ink); font-weight:500">your telescope's downtime is the coverage astronomy is missing.</b></p>
         </div>
       </div></div>
@@ -425,7 +423,7 @@
           <span class="kicker">Plain language</span><h2 style="margin-top:16px">Talk to your telescope.</h2>
           <p class="lead">The node software runs a small server on your own computer. Point an AI assistant at it and you can run the whole rig by asking &mdash; no dashboards to learn, no config files to edit.</p>
           <ol class="steps">
-            <li><span class="nm">1</span><span class="tx"><b>Nothing to set up.</b> The installer introduces your telescope to Claude Desktop. Open it and the tools are already there &mdash; no config files, no keys to paste.</span></li>
+            <li><span class="nm">1</span><span class="tx"><b>Nothing to set up.</b> The installer introduces your telescope to Claude Desktop and ChatGPT desktop. Open either one and the tools are already there &mdash; no config files, no keys to paste. (ChatGPT desktop is Mac-only for now.)</span></li>
             <li><span class="nm">2</span><span class="tx"><b>&ldquo;Connect my telescope.&rdquo;</b> It searches your network, links the scope to your account, and reports back when it&rsquo;s online. Usually under a minute.</span></li>
             <li><span class="nm">3</span><span class="tx"><b>&ldquo;What&rsquo;s the plan tonight?&rdquo;</b> Every day it proposes a night&rsquo;s work, research first. Accept it, reshape it, or say nothing &mdash; the recommendation runs on its own at dusk.</span></li>
             <li><span class="nm">4</span><span class="tx"><b>&ldquo;Two hours of research, then image the Whirlpool.&rdquo;</b> The measurements go to the network. The rest of the night is yours.</span></li>
@@ -459,7 +457,7 @@
       <span class="section-index"><b>05</b> The network on watch</span>
       <div class="sticky"><div class="wrap split">
         <div class="panel glass">
-          <span class="kicker">Live target story</span><h2 style="margin-top:16px">This is what continuous watch catches.</h2>
+          <span class="kicker">Live target story</span><h2 style="margin-top:16px">Don't just glimpse it. Watch it happen.</h2>
           <p class="lead">That marked star is SS Cygni — a burned-out star 370 light-years away, quietly stealing gas from a neighbor. Every few weeks it erupts, brightening many times over in just a few hours.</p>
           <p>Astronomers want every eruption on record, but only a handful of telescopes catch each one. Tonight, yours could be one of them — recording the whole thing automatically while you sleep.</p>
           <div class="readout"><span class="live"></span> ← Your telescope · SS Cyg · <span id="mag-live" style="font-variant-numeric:tabular-nums; color:var(--warm); font-weight:500">11.4 mag</span> · catching it brighten</div>
@@ -503,23 +501,12 @@
       <div class="sticky"><div class="wrap">
         <span class="kicker">The sky is on. Are you?</span>
         <h1 style="font-size:clamp(42px,6vw,78px); margin-top:18px; letter-spacing:-.045em">Become a researcher.</h1>
-        <p class="sub" style="margin:24px auto 0; max-width:46ch; font-size:19px; color:var(--ink-2)">Four steps, in this order. No codes, no config files. If you need gear or funding help, tell us — the founding network is meant to include people who were left out of astronomy before.</p>
-
-        <ol class="steps setup-steps" style="margin:30px auto 4px; max-width:52ch; text-align:left">
-          <li><span class="nm">1</span><span class="tx"><b>Put your telescope on your home Wi-Fi.</b> In its own app this is called <b>Station Mode</b> or &ldquo;join network&rdquo;. Do this first &mdash; out of the box a smart telescope makes its <em>own</em> Wi-Fi network, and while it is doing that your computer cannot see it. The telescope&rsquo;s app will say &ldquo;connected&rdquo; either way, so it will not warn you.</span></li>
-          <li><span class="nm">2</span><span class="tx"><b>Install <a href="https://claude.ai/download">Claude Desktop</a>.</b> It is free, and it is what you will talk to. <b>ChatGPT will not work for this</b> &mdash; it can only reach tools out on the internet, and your telescope is on your own network where it cannot see it.</span></li>
-          <li><span class="nm">3</span><span class="tx"><b>Download and run the installer below</b> on a computer that stays on at night and is on the same Wi-Fi as the telescope. It sets everything up and introduces your telescope to Claude Desktop. Quit and reopen Claude afterwards, so it notices.</span></li>
-          <li><span class="nm">4</span><span class="tx"><b>Open Claude Desktop and say &ldquo;set up my telescope&rdquo;.</b> It takes you through the rest &mdash; finding the telescope, making your free member account, and telling you when it is online. You never have to work out what comes next; it tells you at each point.</span></li>
-        </ol>
+        <p class="sub" style="margin:24px auto 0; max-width:46ch; font-size:19px; color:var(--ink-2)">We walk you through it one step at a time. No codes to copy. If you need gear or funding help, we cover that too.</p>
         <div class="cta-row" style="justify-content:center; margin-top:34px">
-          <a class="btn btn-g" href="https://api.thetelescope.net/download/node-agent/macos"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2.01.77-3.28.79-1.35.02-2.37-1.24-3.2-2.48C4.1 16.69 3.4 11.44 4.7 8.4c.65-1.52 1.82-2.48 3.08-2.5 1.21-.02 2.36.8 3.1.8.75 0 2.15-1.03 3.63-.88.62.03 2.35.25 3.46 1.9-3.05 1.88-2.56 5.72.6 6.8.03.01.06.01.09.02zM13 3.5c.73-.83 1.94-1.46 2.94-1.5.13 1.17-.34 2.35-1.04 3.19-.69.85-1.83 1.51-2.95 1.42-.15-1.15.41-2.35 1.05-3.11z"/></svg> Download for macOS</a>
-          <a class="btn btn-g" href="https://api.thetelescope.net/download/node-agent/windows"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 3h8v8H3V3zm10 0h8v8h-8V3zM3 13h8v8H3v-8zm10 0h8v8h-8v-8z"/></svg> Download for Windows</a>
-          <a class="btn btn-g" href="https://api.thetelescope.net/download/node-agent/raspberry-pi-os"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="7.8" cy="10" r="2.2"/><circle cx="12" cy="7.5" r="2.4"/><circle cx="16.2" cy="10" r="2.2"/><circle cx="9.2" cy="15.2" r="1.5"/><circle cx="14.8" cy="15.2" r="1.5"/></svg> Download for Raspberry Pi OS</a>
+          <a class="btn btn-p" href="#start" data-start>Get started</a>
         </div>
-        <div class="cta-row" style="justify-content:center; margin-top:12px">
-          <a class="btn btn-g" href="mailto:info@boundlessskies.org?subject=I%20want%20to%20join%20the%20founding%20network">Talk to us before joining</a>
-        </div>
-        <p style="margin-top:18px; font-size:13px; color:var(--ink-3)">macOS, Windows and Raspberry Pi OS · works with Seestar, Vespera, Dwarf, Unistellar, Celestron Origin, and most ASCOM/ALPACA setups · stuck? just ask Claude &mdash; it can read the telescope&rsquo;s logs and tell you what is wrong</p>
+        <noscript><p style="margin-top:18px">Setup guide needs JavaScript. Email <a style="color:var(--accent)" href="mailto:support@thetelescope.net">support@thetelescope.net</a> and we will help.</p></noscript>
+        <p style="margin-top:22px; font-size:13px; color:var(--ink-3)">macOS only for now · works with Seestar, Vespera, Dwarf, Unistellar, Celestron Origin, and most ASCOM/ALPACA setups</p>
       </div></div>
     </section>
   </main>
@@ -989,6 +976,7 @@
     addEventListener('scroll', function(){ burstUntil=(performance.now()-T0)/1000+0.9; },{passive:true,once:true});
     document.addEventListener('keydown',function(e){
       if(e.key!=='ArrowDown'&&e.key!=='ArrowUp') return;
+      if(document.querySelector('dialog[open]')) return;
       e.preventDefault();
       var sc=scrollY||document.documentElement.scrollTop, ci=0;
       for(var j=0;j<els.length;j++){if(sc>=els[j].offsetTop-2)ci=j;}
@@ -1172,5 +1160,6 @@
   })();
 })();
 </script>
+<script src="/onboarding.js"></script>
 </body>
 </html>
