@@ -393,6 +393,16 @@ class CloudCommunicator:
         self._register_failures = 0
         self._register_next_attempt = 0.0
 
+    def _maybe_store_recovery_token(self, token, used_key: str) -> None:
+        """Keep a replacement recovery token the cloud sent with a heartbeat."""
+        if not token:
+            return
+        with self._creds_lock:
+            if self._api_key != used_key:
+                return  # credentials changed while the request was in flight
+            self._recovery_token = str(token)
+            self._save_state()
+
     def _load_state(self) -> None:
         """Credentials persisted from a previous auto-registration win over
         blank config values, never over explicit ones."""
@@ -670,9 +680,14 @@ class CloudCommunicator:
                     interval = self._heartbeat_interval(state)
                     try:
                         sent_at = time.time()
+                        used_key = self._api_key
+                        held = self._recovery_token
                         resp = self._post("/api/v1/nodes/heartbeat",
                                           {"conditions": conditions, "state": state,
                                            "heartbeat_s": interval,
+                                           "recovery_check": (hashlib.sha256(
+                                               held.encode()).hexdigest()[:16]
+                                               if held else ""),
                                            "clock_skew_s": self.status.get("clock_skew_s"),
                                            "clock_qualified": self._clock_qualified})
                         self._record_clock_sample(resp.get("server_time"), sent_at,
@@ -681,6 +696,8 @@ class CloudCommunicator:
                         self.status["error"] = None
                         self._maybe_report_location(resp.get("observer"))
                         self._maybe_report_dry_run(resp.get("dry_run"))
+                        self._maybe_store_recovery_token(
+                            resp.get("recovery_token"), used_key)
                     except Exception as exc:
                         self.status["last_heartbeat_ok"] = False
                         self.status["error"] = str(exc)

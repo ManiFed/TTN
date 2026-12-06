@@ -541,10 +541,15 @@ def api_heartbeat(node):
         observer = {"latitude": node["session_lat"], "longitude": node["session_lon"]}
     else:
         observer = {"latitude": node["latitude"], "longitude": node["longitude"]}
-    return jsonify({
+    reply = {
         "ok": True, "server_time": _now(), "observer": observer,
         "dry_run": registry.dry_run_active(node),
-    })
+    }
+    if "recovery_check" in body:
+        token = registry.sync_recovery_token(node, body["recovery_check"])
+        if token:
+            reply["recovery_token"] = token
+    return jsonify(reply)
 
 
 @app.route("/api/v1/incidents", methods=["POST"])
@@ -1183,9 +1188,14 @@ def api_object_details(object_name: str):
     return jsonify(details)
 
 
+def _coarse(degrees):
+    return None if degrees is None else round(float(degrees), 1)
+
+
 @app.route("/api/v1/network/status", methods=["GET"])
 def api_network_status():
-    nodes = [registry.public_view(n) for n in registry.list_nodes()]
+    # Counts only. This route is unauthenticated: never put node rows in it.
+    nodes = registry.list_nodes()
     meas = db.query_one("SELECT COUNT(*) AS n FROM measurements") or {"n": 0}
     meas_24h = db.query_one(
         "SELECT COUNT(*) AS n FROM measurements WHERE received_at > %s",
@@ -1196,12 +1206,11 @@ def api_network_status():
         "SELECT COUNT(*) AS n FROM measurements WHERE aavso_submitted = 1") or {"n": 0}
     return jsonify({
         "nodes_total":          len(nodes),
-        "nodes_online":         sum(1 for n in nodes if n["online"]),
+        "nodes_online":         sum(1 for n in nodes if registry.is_online(n)),
         "active_targets":       targets["n"],
         "measurements_total":   meas["n"],
         "measurements_24h":     meas_24h["n"],
         "aavso_submitted":      submitted["n"],
-        "nodes":                nodes,
         "server_time":          _now(),
     })
 
@@ -1219,8 +1228,9 @@ def api_network_fleet():
     # without a second call; live rows carry only volatile phase.
     locs = {
         n["node_id"]: {
-            "latitude": n.get("latitude"),
-            "longitude": n.get("longitude"),
+            # Public route, and these are people's homes: ~11 km precision.
+            "latitude": _coarse(n.get("latitude")),
+            "longitude": _coarse(n.get("longitude")),
             "city": n.get("city") or n.get("session_city") or "",
             "telescope_model": n.get("telescope_model") or "",
         }
