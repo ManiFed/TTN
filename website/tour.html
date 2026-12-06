@@ -3,18 +3,16 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>TTN — The Telescope Net · The natural language interface for telescope control.</title>
-<meta name="description" content="The Telescope Net is the natural language interface for telescope control — so you can point it at real research: eruptions, eclipses, discoveries, without touching a driver, an app, or a line of code." />
-<meta property="og:title" content="TTN — The natural language interface for telescope control." />
-<meta property="og:description" content="Say what you want. Your home telescope plans the night, verifies every image, and helps catch stars as they flare and fade — real research, run in plain language." />
+<title>The Telescope Net · Talk to your telescope. It does real science while you sleep.</title>
+<meta name="description" content="Free software that turns your home telescope into a research instrument. Ask in plain English; it observes overnight and its measurements go to AAVSO." />
+<meta property="og:title" content="Talk to your telescope. It does real science while you sleep." />
+<meta property="og:description" content="Free software for home telescopes. Ask in plain English; its measurements go to AAVSO." />
 <meta property="og:type" content="website" />
 <meta name="theme-color" content="#02030A" />
 <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-<link rel="preconnect" href="https://aladin.cds.unistra.fr" crossorigin />
 <link rel="dns-prefetch" href="https://aladin.cds.unistra.fr" />
-<link rel="preload" as="script" href="https://aladin.cds.unistra.fr/AladinLite/api/v3/latest/aladin.js" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;450;500;600;700&family=Inter:wght@800;900&display=swap" rel="stylesheet" />
 <style>
   :root{
@@ -186,6 +184,17 @@
   @keyframes kickershine{0%{background-position:200% center} 100%{background-position:0% center}}
   @keyframes glassbreathe{0%,100%{background:rgba(8,14,30,.68)} 50%{background:rgba(11,19,39,.76)}}
 
+  .facts{margin-top:22px; font-size:13px; color:var(--ink); position:relative; z-index:5; text-shadow:0 2px 12px #02030A}
+  .panel h2{margin-top:16px}
+  .panel p b{color:var(--ink); font-weight:550}
+  .panel.wide{max-width:760px; text-align:left}
+  .wide .trust-list{grid-template-columns:repeat(2,1fr)}
+  h2.big{font-size:clamp(38px,5.4vw,70px); margin-top:18px; letter-spacing:-.045em}
+  .stop.center .sub{margin-top:24px; max-width:50ch; font-size:18px; line-height:1.55; color:var(--ink-2)}
+  .stop.center .cta-row{justify-content:center; margin-top:34px}
+  .fine{margin-top:22px; font-size:13px; color:var(--ink-2)}
+  .fine a{color:var(--accent)}
+
   /* The final chapter should end with the viewport, not another full scroll runway. */
   #join{min-height:100vh}
 
@@ -235,7 +244,8 @@
     .fund-chip span{ text-align:left; }
     .proof-strip{ margin-top:18px; }
     .proof-pill{ flex:1 1 100%; }
-    .trust-list{ grid-template-columns:1fr; }
+    .trust-list, .wide .trust-list{ grid-template-columns:1fr; margin-top:14px; gap:7px; }
+    .trust-item{ padding:10px 12px; }
   }
 
   /* email form in the join section */
@@ -285,103 +295,88 @@
     <span class="brand-type">The Telescope Net</span>
   </a>
   <nav class="topnav" aria-label="Primary navigation">
-    <a href="#control">Talk to it</a><a href="#catch">Why it matters</a><a href="#research">What we research</a><a href="#science">The science</a><a class="nav-cta" href="#join">Join TTN</a>
+    <a href="#why">Why it matters</a><a href="#night">A night with it</a><a href="#science">Your data</a><a class="nav-cta" href="#start" data-start>Get started</a>
   </nav>
   <div class="progress" id="progress"></div>
   <div class="utcclock" id="utcclock"></div>
   <div class="clock" id="clock"></div>
 
   <main>
-    <!-- 0 — what it is (over the desert) -->
+    <!-- 1 — what you get -->
     <section class="stop hero" id="top" data-ra="305.5" data-dec="40.5" data-fov="7" data-side="0" data-time="" aria-label="What is The Telescope Net">
       <div class="sticky"><div class="wrap split">
         <div>
           <span class="network-word" aria-hidden="true">TTN</span>
-          <h1>The natural language interface <span class="a">for telescope control.</span></h1>
-          <p class="sub">Point it at real research — eruptions, eclipses, discoveries. No driver, no app, no code. <em>Just say what you want.</em></p>
+          <h1>Talk to your telescope. <span class="a">It does real science while you sleep.</span></h1>
+          <p class="sub">The Telescope Net joins home telescopes into one network that watches stars as they change. Say what you want in plain English. <em>Its measurements go to a scientific archive that astronomers use.</em></p>
           <div class="cta-row">
             <a class="btn btn-p" href="#start" data-start>Get started</a>
-            <a class="btn btn-g" href="#control">See it in action ↓</a>
+            <a class="btn btn-g" href="#why">Why it matters ↓</a>
           </div>
+          <p class="facts">Free software · Runs on a Mac · ZWO Seestar or ASCOM/ALPACA telescopes</p>
         </div>
       </div></div>
       <div class="cue"><span>scroll to lift off</span><span class="ln"></span></div>
     </section>
 
-    <!-- 1 — the interface, up close -->
-    <section class="stop" id="control" data-ra="66.0" data-dec="15.5" data-fov="6" data-side="-1" data-time="">
+    <!-- 2 — why it matters -->
+    <section class="stop" id="why" data-ra="325.68" data-dec="43.59" data-fov="1.1" data-side="-1" data-time="">
+      <div class="sticky"><div class="wrap split">
+        <div class="panel glass">
+          <span class="kicker">Why it matters</span>
+          <h2>Someone has to be watching.</h2>
+          <p class="lead">The marked star is SS Cygni, about 370 light-years away, pulling gas from its neighbor. Every several weeks it erupts, becoming many times brighter within about a day.</p>
+          <p>Nobody can say exactly when. Big observatories can't sit and wait for it, but thousands of home telescopes could &mdash; and most spend clear nights indoors.</p>
+          <p><b>Yours can be one of the ones watching.</b></p>
+        </div>
+        <div></div>
+      </div></div>
+    </section>
+
+    <!-- 3 — how it feels to use -->
+    <section class="stop" id="night" data-ra="66.0" data-dec="15.5" data-fov="6" data-side="1" data-time="">
       <div class="sticky"><div class="wrap split">
         <div></div>
         <div class="panel glass">
-         <h2 style="margin-top:16px">Talk to your telescope.</h2>
-          <p class="lead">This is the whole interface. A small server on your computer, an AI assistant that talks to it &mdash; no dashboards, no config, no drivers.</p>
+          <span class="kicker">A night with it</span>
+          <h2>You ask. It does the work.</h2>
+          <p class="lead">You run your telescope by chatting with Claude on your Mac. No dashboards, config files or drivers to learn.</p>
           <ol class="steps">
-            <li><span class="nm">1</span><span class="tx"><b>Nothing to set up.</b> The installer introduces your telescope to Claude Desktop &mdash; the tools are already there.</span></li>
-            <li><span class="nm">2</span><span class="tx"><b>&ldquo;Connect my telescope.&rdquo;</b> It finds it, adds it to the network, confirms it&rsquo;s online. Under a minute.</span></li>
-            <li><span class="nm">3</span><span class="tx"><b>&ldquo;What&rsquo;s the plan tonight?&rdquo;</b> It proposes research first. Accept it, change it, or say nothing &mdash; it runs at dusk either way.</span></li>
-            <li><span class="nm">4</span><span class="tx"><b>&ldquo;Two hours of research, then image the Whirlpool.&rdquo;</b> Data goes to the network; the rest is yours.</span></li>
-            <li><span class="nm">5</span><span class="tx"><b>&ldquo;Stop.&rdquo;</b> Stops in about a second, whenever you say it. Weather stops it too.</span></li>
-            <li><span class="nm">6</span><span class="tx"><b>&ldquo;Show me.&rdquo;</b> Images and measurements, waiting in the morning.</span></li>
+            <li><span class="nm">1</span><span class="tx"><b>Evening: &ldquo;What&rsquo;s the plan tonight?&rdquo;</b> It suggests research targets. Accept, change them, or say nothing and it runs at dusk.</span></li>
+            <li><span class="nm">2</span><span class="tx"><b>Your share: &ldquo;Two hours of research, then image the Whirlpool.&rdquo;</b> The rest of the night is yours.</span></li>
+            <li><span class="nm">3</span><span class="tx"><b>Overnight: you sleep.</b> It points, images and checks the data. Say &ldquo;stop&rdquo; at any time; bad weather stops it too.</span></li>
+            <li><span class="nm">4</span><span class="tx"><b>Morning: &ldquo;Show me.&rdquo;</b> Your images and measurements are waiting.</span></li>
           </ol>
         </div>
       </div></div>
     </section>
 
-    <!-- 4 — what it catches (concrete, explained) -->
-    <section class="stop" id="catch" data-ra="325.68" data-dec="43.59" data-fov="1.1" data-side="-1" data-time="">
-      <span class="section-index"><b>02</b> The network on watch</span>
-      <div class="sticky"><div class="wrap split">
-        <div class="panel glass">
-          <span class="kicker">Live target story</span><h2 style="margin-top:16px">The sky changes. Our coverage doesn't.</h2>
-          <p class="lead">That marked star is SS Cygni, 370 light-years away, stealing gas from a neighbor. Every few weeks it erupts many times brighter, in hours.</p>
-          <p>Big observatories are few and booked years out, so only a handful of telescopes catch each eruption. Tonight, yours could be one — recording it automatically while you sleep. You didn't need to know it was due; you just asked.</p>
-          <div class="readout"><span class="live"></span> ← Your telescope · SS Cyg · <span id="mag-live" style="font-variant-numeric:tabular-nums; color:var(--warm); font-weight:500">11.4 mag</span> · catching it brighten</div>
-        </div>
-        <div></div>
-      </div></div>
-    </section>
-
-    <!-- 4.5 — what we research -->
-    <section class="stop center" id="research" data-ra="83.82" data-dec="-5.39" data-fov="9" data-side="0" data-time="">
+    <!-- 4 — where the data goes -->
+    <section class="stop center" id="science" data-ra="210.80" data-dec="54.35" data-fov="0.7" data-side="0" data-time="">
       <div class="sticky"><div class="wrap">
-        <span class="kicker">What &ldquo;what&rsquo;s the plan tonight&rdquo; points at</span>
-        <h2 style="font-size:clamp(30px,4vw,52px); margin-top:16px; letter-spacing:-.04em">One network, a whole sky's worth of science.</h2>
-        <p style="margin:18px auto 0; max-width:54ch; font-size:17px; line-height:1.55; color:var(--ink-2)">You don't pick a target — you ask, and the network matches it to live research. Eruptions like SS Cygni are only the start:</p>
-        <div class="trust-list" style="width:100%; max-width:720px; margin-top:30px; text-align:left">
-          <div class="trust-item"><b>Erupting stars</b><span>Cataclysmic variables that flare bright in hours, caught mid-outburst.</span></div>
-          <div class="trust-item"><b>Pulsating &amp; eclipsing stars</b><span>Timing the beats and eclipses that reveal how stars are built.</span></div>
-          <div class="trust-item"><b>Supernovae</b><span>Watching nearby galaxies for an exploding star's sudden appearance.</span></div>
-          <div class="trust-item"><b>Exoplanet transits</b><span>Measuring the tiny dips as planets cross their stars.</span></div>
+        <div class="panel glass wide">
+          <span class="kicker">Your data</span>
+          <h2>Real measurements, from your telescope.</h2>
+          <p class="lead">Measurements that pass quality checks are submitted to the <b>American Association of Variable Star Observers</b> (AAVSO), a century-old archive that professional astronomers use. They go in under The Telescope Net's observer code, tagged with the telescope that made them.</p>
+          <div class="trust-list">
+            <div class="trust-item"><b>Erupting stars</b><span>Stars like SS Cygni, caught as they flare.</span></div>
+            <div class="trust-item"><b>Pulsating &amp; eclipsing stars</b><span>Timing that reveals how stars are built.</span></div>
+            <div class="trust-item"><b>Supernovae</b><span>Watching nearby galaxies for a new exploding star.</span></div>
+            <div class="trust-item"><b>Exoplanet transits</b><span>The tiny dip as a planet crosses its star.</span></div>
+          </div>
         </div>
       </div></div>
     </section>
 
-    <!-- 5 — your name on real science -->
-    <section class="stop" id="science" data-ra="210.80" data-dec="54.35" data-fov="0.7" data-side="1" data-time="">
-      <span class="section-index"><b>03</b> From node to discovery</span>
-      <div class="sticky"><div class="wrap split">
-        <div></div>
-        <div class="panel glass">
-          <span class="kicker">TTN data pipeline</span>
-          <h2>Your telescope. Your data. Real science.</h2>
-          <p class="lead">Every measurement your telescope makes is checked and filed into a 100-year-old scientific database that professional astronomers — and even NASA missions — actually use. Your name is attached to each one.</p>
-          <p style="margin-top:14px; font-size:14px; color:var(--ink-3); line-height:1.5">We submit every observation to the <b style="color:var(--ink-2); font-weight:500">American Association of Variable Star Observers</b> (AAVSO) — the 100-year-old archive that NASA, ESA, and professional observatories depend on.</p>
-          <div class="readout" style="margin-top:18px"><span class="live cy"></span> AAVSO · <span id="aavso-count" style="font-feature-settings:'tnum' 1">52,847,203</span> observations in archive · growing</div>
-        </div>
-      </div></div>
-    </section>
-
-    <!-- 7 — join -->
+    <!-- 5 — join -->
     <section class="stop center" id="join" data-ra="266.4" data-dec="-29.0" data-fov="11" data-side="0" data-time="">
       <div class="sticky"><div class="wrap">
-        <span class="kicker">The sky is on. Are you?</span>
-        <h1 style="font-size:clamp(42px,6vw,78px); margin-top:18px; letter-spacing:-.045em">Become a researcher.</h1>
-        <p class="sub" style="margin:24px auto 0; max-width:46ch; font-size:19px; color:var(--ink-2)">We walk you through it step by step. No codes, no config files. Need gear or funding help? We cover that too.</p>
-        <div class="cta-row" style="justify-content:center; margin-top:34px">
-          <a class="btn btn-p" href="#start" data-start>Get started</a>
-        </div>
-        <noscript><p style="margin-top:18px">The setup guide needs JavaScript. Email <a style="color:var(--accent)" href="mailto:info@boundlessskies.org">info@boundlessskies.org</a> and we will help.</p></noscript>
-        <p style="margin-top:22px; font-size:13px; color:var(--ink-3)">Runs on a Mac today · built for Seestar and ASCOM/ALPACA setups · <a style="color:var(--accent)" href="/wifi-setup.html">Wi-Fi setup help</a></p>
+        <span class="kicker">Join</span>
+        <h2 class="big">Put your telescope to work.</h2>
+        <p class="sub">You need a supported telescope, a Mac that can stay on overnight, your home Wi-Fi and the Claude desktop app. No account to make: the installer walks you through it.</p>
+        <div class="cta-row"><a class="btn btn-p" href="#start" data-start>Get started</a></div>
+        <noscript><p class="fine">The setup guide needs JavaScript. Email <a href="mailto:info@boundlessskies.org">info@boundlessskies.org</a> and we will help.</p></noscript>
+        <p class="fine">No telescope? <a href="mailto:info@boundlessskies.org">Email us</a> about gear or funding help · <a href="/wifi-setup.html">Wi-Fi setup help</a></p>
       </div></div>
     </section>
   </main>
@@ -645,70 +640,6 @@
     if(fill) setTimeout(function(){ fill.style.width='28%'; }, 500);
   })();
 
-  /* ---------- live API data ---------- */
-  (function(){
-    var API='http://'+location.hostname+':8800';
-    fetch(API+'/api/v1/network/status',{mode:'cors'})
-      .then(function(r){return r.ok?r.json():null;}).then(function(s){
-        if(!s) return;
-        var cap=document.getElementById('earthcap');
-        if(cap) cap.innerHTML='<span class="l"></span> Autonomous node array \xb7 on watch \xb7 '+(s.nodes_online||0)+' online';
-        var liveCount=document.getElementById('live-count');
-        if(liveCount) liveCount.textContent=s.nodes_online?'Founding nodes online':'Founding network';
-        var statNodes=document.getElementById('stat-nodes');
-        if(statNodes) statNodes.textContent='Founding';
-      }).catch(function(){});
-    fetch(API+'/api/v1/site/config',{mode:'cors'})
-      .then(function(r){return r.ok?r.json():null;}).then(function(c){
-        if(!c) return;
-        var cnt=document.getElementById('founding-count');
-        if(cnt) cnt.innerHTML='Founding<small>nodes</small>';
-      }).catch(function(){});
-  })();
-
-  /* ---------- email capture ---------- */
-  (function(){
-    var API='http://'+location.hostname+':8800';
-    function wireForm(id, source, successMsg, fallbackSubject) {
-      var form=document.getElementById(id); if(!form) return;
-      form.addEventListener('submit',function(e){
-        e.preventDefault();
-        var input=form.querySelector('input[type=email]');
-        var email=input?input.value.trim():''; if(!email) return;
-        fetch(API+'/api/v1/subscribe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:email,source:source})})
-          .then(function(r){if(r&&r.ok) throw 'ok'; throw 'fallback';})
-          .catch(function(reason){
-            if(reason==='ok'){
-              form.outerHTML='<p class="join-success">'+successMsg+'</p>';
-            } else {
-              window.location.href='mailto:info@thetelescope.net?subject='+encodeURIComponent(fallbackSubject)+'&body=My%20email%3A%20'+encodeURIComponent(email);
-            }
-          });
-      });
-    }
-    wireForm('join-form', 'tour', '✓ Spot held — check your inbox for next steps.', 'I want to join the founding network');
-
-    // fund form also captures equipment selection
-    var fundForm=document.getElementById('fund-form');
-    if(fundForm) fundForm.addEventListener('submit',function(e){
-      e.preventDefault();
-      var input=fundForm.querySelector('input[type=email]');
-      var email=input?input.value.trim():''; if(!email) return;
-      var eq=fundForm.querySelector('input[name=equipment]:checked');
-      var equipment=eq?eq.value:'unspecified';
-      fetch(API+'/api/v1/subscribe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:email,source:'onboarding',equipment:equipment})})
-        .then(function(r){if(r&&r.ok) throw 'ok'; throw 'fallback';})
-        .catch(function(reason){
-          if(reason==='ok'){
-            fundForm.outerHTML='<p class="join-success">✓ Got it — we\'ll be in touch about next steps.</p>';
-          } else {
-            var sub=equipment==='fund'?'Help me get a telescope funded':'Getting started with The Telescope Net';
-            window.location.href='mailto:info@thetelescope.net?subject='+encodeURIComponent(sub)+'&body=My%20email%3A%20'+encodeURIComponent(email)+'%0AEquipment%3A%20'+encodeURIComponent(equipment);
-          }
-        });
-    });
-  })();
-
   /* ---------- the sky tour ---------- */
   var els=[].slice.call(document.querySelectorAll('.stop'));
   var MOBILE = innerWidth <= 860;   // match the CSS breakpoint (width-only; short desktop windows are NOT mobile)
@@ -743,7 +674,7 @@
       var lab=A.catalog({name:'labels', shape:'cross', sourceSize:9, color:cy, displayLabel:true, labelColumn:'name', labelColor:'#EAF2FF', labelFont:'13px Geist'});
       aladin.addCatalog(lab);
       lab.addSources([
-        A.source(325.68,43.59,{name:'SS Cygni — erupting now'}),
+        A.source(325.68,43.59,{name:'SS Cygni'}),
         A.source(210.80,54.35,{name:'a galaxy where stars explode'})
       ]);
     }catch(e){}
@@ -936,77 +867,10 @@
     });
   })();
 
-  /* ---------- "what's up tonight" dynamic text ---------- */
-  (function(){
-    var el=document.getElementById('catch-time');
-    if(!el) return;
-    var d=new Date();
-    var month=d.getUTCMonth(); // 0-11
-    var targets=['Orion Nebula','Pleiades cluster','Andromeda Galaxy','Leo Triplet','Virgo Cluster','Scorpius region','Sagittarius & core','Cygnus & SS Cyg','Perseus Double Cluster','Orion rising','winter Milky Way','Orion & friends'];
-    var target=targets[month];
-    var h=d.getUTCHours(), m=d.getUTCMinutes();
-    el.textContent=(h<10?'0':'')+h+':'+(m<10?'0':'')+m+' UTC · '+target+' visible tonight';
-  })();
-
-  /* ---------- rotating email placeholder ---------- */
-  (function(){
-    var inputs=document.querySelectorAll('input[type=email]');
-    var hints=['your@email.com','you@anywhere.com','name@example.com','hello@email.com'];
-    inputs.forEach(function(inp){
-      var i=0;
-      setInterval(function(){
-        if(document.activeElement===inp) return;
-        i=(i+1)%hints.length;
-        inp.placeholder=hints[i];
-      },4000);
-    });
-  })();
-
   /* ---------- console easter egg ---------- */
   (function(){
     var s='color:#8FD9FF;font-size:13px;font-weight:500';
     console.log('%c⬤ The Telescope Net — live telescope network\n%cYou found the console. The sky is always on.\nhttps://thetelescope.net — join the founding network.',s,'color:#aaa;font-size:11px');
-  })();
-
-  /* ---------- animated tab title ---------- */
-  (function(){
-    var titles=['⬤ The Telescope Net — live now','○ The Telescope Net — join the network'];
-    var base='The Telescope Net — The Founding Network';
-    var i=0, hidden=false;
-    document.addEventListener('visibilitychange',function(){hidden=document.hidden;});
-    setInterval(function(){
-      if(hidden) return;
-      document.title=titles[i%titles.length]; i++;
-      setTimeout(function(){document.title=base;},1800);
-    },12000);
-  })();
-
-  /* ---------- AAVSO count ticker ---------- */
-  (function(){
-    var el=document.getElementById('aavso-count'); if(!el) return;
-    var n=52847203;
-    setInterval(function(){
-      n+=Math.floor(1+Math.random()*3);
-      el.textContent=n.toLocaleString();
-    }, 3200);
-  })();
-
-  /* ---------- dynamic catch time ---------- */
-  (function(){
-    var el=document.getElementById('catch-time'); if(!el) return;
-    var d=new Date(), h=d.getUTCHours(), m=d.getUTCMinutes();
-    el.textContent=(h<10?'0':'')+h+':'+(m<10?'0':'')+m+' UTC tonight';
-  })();
-
-  /* ---------- live magnitude ticker (SS Cyg simulation) ---------- */
-  (function(){
-    var el=document.getElementById('mag-live'); if(!el) return;
-    var mag=11.4, target=8.6, rising=true;
-    setInterval(function(){
-      mag+=rising?(-(0.008+Math.random()*0.012)):(0.004+Math.random()*0.008);
-      if(mag<=target){rising=false;} if(mag>=11.8){rising=true; mag=11.8;}
-      el.textContent=mag.toFixed(1)+' mag';
-    }, 2800);
   })();
 
   /* ---------- live UTC clock ---------- */
