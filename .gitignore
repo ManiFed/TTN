@@ -20,3 +20,7 @@ app/.metadata
 website/dashboard/
 .venv/
 cloud_data/validation/
+
+# Firebase config contains API keys
+GoogleService-Info.plist
+google-services.json

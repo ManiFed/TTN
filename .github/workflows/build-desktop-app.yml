@@ -21,17 +21,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # macOS only for the time being.
         include:
           - os: macos-latest
             target: macos
-          - os: windows-2022
-            target: windows
-          - os: ubuntu-latest
-            target: linux
     steps:
       - uses: actions/checkout@v4
-      - if: matrix.target == 'linux'
-        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.32.4'
@@ -82,8 +77,6 @@ jobs:
         run: flutter test
       - working-directory: app
         run: flutter build ${{ matrix.target }} --release --dart-define=API_BASE=https://api.thetelescope.net
-        env:
-          CMAKE_GENERATOR: ${{ matrix.target == 'windows' && 'Visual Studio 17 2022' || '' }}
       - if: matrix.target == 'macos'
         name: Stage macOS .app
         run: |
@@ -110,16 +103,4 @@ jobs:
         with:
           name: telescopenet-macos
           path: dist/TelescopeNet-macos.app.zip
-          if-no-files-found: error
-      - if: matrix.target == 'windows'
-        uses: actions/upload-artifact@v4
-        with:
-          name: telescopenet-windows
-          path: app/build/windows/x64/runner/Release/
-          if-no-files-found: error
-      - if: matrix.target == 'linux'
-        uses: actions/upload-artifact@v4
-        with:
-          name: telescopenet-linux
-          path: app/build/linux/**/release/bundle/
           if-no-files-found: error
