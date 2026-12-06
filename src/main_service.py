@@ -209,7 +209,15 @@ def main() -> None:
     parser.add_argument("--mcp", action="store_true",
                         help="Serve the MCP tool interface on stdio instead of "
                              "running the dashboard (used by AI assistants)")
+    parser.add_argument("--version", action="store_true",
+                        help="print this agent's version and exit (the "
+                             "self-updater runs it to check a new build starts)")
     args = parser.parse_args()
+
+    if args.version:
+        from src.app_version import current_version
+        print(current_version())
+        return
 
     if args.install_star_catalog:
         # Before any data-dir setup: this runs as root and must not leave

@@ -158,6 +158,12 @@ _LATEST_VERSION_TTL = 300.0
 _UPDATE_ASSET_NAME = "TelescopeNet-macos.app.zip"
 _UPDATE_CHECKSUM_NAME = f"{_UPDATE_ASSET_NAME}.sha256"
 
+# The node agent's own self-update asset (src/self_update.py): the signed
+# TelescopeNetNode.app zipped with ditto, plus its .sha256, published by
+# release.yml on every tag.
+_NODE_UPDATE_ASSET_NAME = "TelescopeNetNode-macOS.app.zip"
+_node_update_cache: dict = {"sha256": None, "checked_at": 0.0}
+
 
 def _fetch_latest_version() -> str | None:
     now = _time.time()
@@ -205,6 +211,27 @@ def _fetch_update_checksum() -> str | None:
     return _latest_version_cache["macos_sha256"]
 
 
+def _fetch_node_update_checksum() -> str | None:
+    """sha256 of the node agent's self-update zip, from the latest release."""
+    now = _time.time()
+    if (_node_update_cache["sha256"]
+            and now - _node_update_cache["checked_at"] < _LATEST_VERSION_TTL):
+        return _node_update_cache["sha256"]
+    try:
+        import requests
+        resp = requests.get(
+            f"{_GITHUB_LATEST_RELEASE}/{_NODE_UPDATE_ASSET_NAME}.sha256", timeout=5)
+        resp.raise_for_status()
+        sha256 = resp.text.strip().split()[0].lower()
+    except Exception as exc:
+        logger.info("No node self-update checksum published: %s", exc)
+        return _node_update_cache["sha256"]
+    if not re.fullmatch(r"[0-9a-f]{64}", sha256):
+        return _node_update_cache["sha256"]
+    _node_update_cache.update(sha256=sha256, checked_at=now)
+    return sha256
+
+
 @app.route("/api/v1/versions", methods=["GET"])
 def api_versions():
     """Newest published node/app version, for update-nag banners and the
@@ -219,6 +246,8 @@ def api_versions():
         "download_page": _GITHUB_RELEASE_PAGE,
         "macos_update_url": f"{_GITHUB_LATEST_RELEASE}/{_UPDATE_ASSET_NAME}",
         "macos_update_sha256": _fetch_update_checksum(),
+        "node_macos_update_url": f"{_GITHUB_LATEST_RELEASE}/{_NODE_UPDATE_ASSET_NAME}",
+        "node_macos_update_sha256": _fetch_node_update_checksum(),
     })
 
 
@@ -1675,13 +1704,15 @@ def api_admin_reliability():
     except ValueError:
         days = 30
     rows = db.query(
-        f"SELECT node_id, city FROM nodes WHERE {registry.CHECKED_IN_SQL}"
+        f"SELECT node_id, city, last_conditions FROM nodes WHERE {registry.CHECKED_IN_SQL}"
         " AND status <> 'disabled' AND last_heartbeat >= %s",
         ((datetime.now(timezone.utc) - timedelta(days=days)).isoformat(),))
     out = []
     for r in rows:
         rel = night_verdict.reliability(r["node_id"], days)
         rel["city"] = r.get("city") or ""
+        rel["agent_version"] = (db.loads(r.get("last_conditions"), {}) or {}).get(
+            "agent_version", "")
         out.append(rel)
     out.sort(key=lambda x: (x["clear_night_rate"] is None,
                             -(x["clear_night_rate"] or 0)))
