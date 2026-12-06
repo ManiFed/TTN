@@ -20,7 +20,8 @@ def _pin_ca_bundle():
     import shutil
     from pathlib import Path
 
-    if os.environ.get("REQUESTS_CA_BUNDLE") and Path(os.environ["REQUESTS_CA_BUNDLE"]).is_file():
+    # An operator-set bundle always wins, even if we cannot verify it here.
+    if os.environ.get("SSL_CERT_FILE") or os.environ.get("REQUESTS_CA_BUNDLE"):
         return
     stable = Path.home() / ".ttn" / "cacert.pem"
     src = Path(getattr(sys, "_MEIPASS", "")) / "certifi" / "cacert.pem"

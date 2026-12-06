@@ -28,7 +28,7 @@ lib/
 
 ## Platforms
 
-Desktop only — macOS, Windows, and Linux/Raspberry Pi OS. This is *the* member
+macOS only for the time being. This is *the* member
 app and the only place a member controls a telescope; it runs on the same
 computer as the node agent and reaches it on `http://127.0.0.1:5173`.
 
@@ -47,9 +47,9 @@ runnable project:
 # 1. Install Flutter: https://docs.flutter.dev/get-started/install
 flutter --version          # confirm >= 3.27
 
-# 2. Generate the committed desktop platform folders in place.
+# 2. Generate the committed macOS platform folder in place.
 cd app
-flutter create . --platforms=macos,windows,linux
+flutter create . --platforms=macos
 
 # 3. Fetch dependencies
 flutter pub get
@@ -63,9 +63,7 @@ flutter run -d macos --dart-define=BS_API_BASE=http://localhost:8800
 > For another computer on the LAN, use the cloud host's LAN IP instead of
 > `localhost` (for example `--dart-define=BS_API_BASE=http://192.168.1.20:8800`).
 
-Build release artifacts with `flutter build macos`, `flutter build windows`, or
-`flutter build linux`. Raspberry Pi OS with a desktop environment uses the Linux
-target; a separate embedder is not required.
+Build release artifacts with `flutter build macos`.
 
 ## Shipping the unified macOS application
 

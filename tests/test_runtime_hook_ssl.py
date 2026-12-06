@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import runpy
+import shutil
 import sys
 import tempfile
 import unittest
@@ -16,11 +17,19 @@ ROOT = Path(__file__).resolve().parents[1]
 class RuntimeHookSslCertTest(unittest.TestCase):
     def _run_hook_with_meipass(self, meipass: Path, run_name: str) -> None:
         had_meipass = hasattr(sys, "_MEIPASS")
+        home = tempfile.mkdtemp(prefix="ttn-home-")
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = home
+        self.addCleanup(shutil.rmtree, home, True)
         old_meipass = getattr(sys, "_MEIPASS", None)
         try:
             sys._MEIPASS = str(meipass)
             runpy.run_path(str(ROOT / "build" / "runtime_hook.py"), run_name=run_name)
         finally:
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
             if had_meipass:
                 sys._MEIPASS = old_meipass
             elif hasattr(sys, "_MEIPASS"):
@@ -45,8 +54,12 @@ class RuntimeHookSslCertTest(unittest.TestCase):
             }
             try:
                 self._run_hook_with_meipass(meipass, "__runtime_hook_test__")
-                self.assertEqual(os.environ.get("SSL_CERT_FILE"), str(cacert))
-                self.assertEqual(os.environ.get("REQUESTS_CA_BUNDLE"), str(cacert))
+                # Pinned to a stable per-user copy that outlives the _MEI dir.
+                pinned = Path(os.environ["SSL_CERT_FILE"])
+                self.assertEqual(pinned.name, "cacert.pem")
+                self.assertNotEqual(pinned.parent, cert_dir)
+                self.assertEqual(pinned.read_text(encoding="utf-8"), "dummy-ca\n")
+                self.assertEqual(os.environ.get("REQUESTS_CA_BUNDLE"), str(pinned))
                 self.assertTrue(os.environ["PATH"].startswith(str(meipass)))
             finally:
                 for key, val in saved.items():
