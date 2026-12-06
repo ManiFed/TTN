@@ -33,9 +33,11 @@ import shutil
 import sys
 from pathlib import Path
 
-#: The key we own inside "mcpServers". Everything else is left untouched.
+from . import codex_config
+
 logger = logging.getLogger("telescope_mcp.register_client")
 
+#: The key we own inside "mcpServers". Everything else is left untouched.
 SERVER_KEY = "telescope-net"
 
 
@@ -47,19 +49,14 @@ def _home(*parts: str) -> Path:
     return Path.home().joinpath(*parts)
 
 
-#: Claude Desktop, and only Claude Desktop.
+#: Claude Desktop, and ChatGPT desktop on macOS.
 #:
-#: Cursor, Windsurf and Claude Code all launch local MCP servers too, and
-#: registering them was a few lines. It was dropped anyway: every one of them
-#: is another setup path to describe, test and support, and every screen that
-#: says "or Cursor, or Windsurf" is a screen where somebody has to work out
-#: which sentence applies to them. One supported path that always works beats
-#: four that mostly do -- the members here are not developers.
-#:
-#: They still work if someone configures them by hand; nothing blocks that.
-#: ChatGPT never could: its MCP support is remote connectors over HTTPS, so it
-#: never launches anything locally and cannot see a telescope on a home
-#: network at all. See REMOTE_ONLY_NOTE.
+#: Cursor, Windsurf and Claude Code all launch local MCP servers too and work
+#: if configured by hand, but every extra path is another one to describe, test
+#: and support. ChatGPT desktop on a Mac is the exception; its config is TOML
+#: and shared with Codex, so it lives in codex_config.py rather than in the
+#: JSON map below. ChatGPT on the web or a phone cannot reach a telescope on a
+#: home network. See REMOTE_ONLY_NOTE.
 #: A client is registered whether or not it is installed -- someone who adds
 #: one later should find the telescope already there -- so this is a map of
 #: where to write, not a list of what is present.
@@ -89,10 +86,9 @@ _PRESENCE: dict[str, dict[str, Path]] = {
 
 #: What to tell someone whose assistant cannot do this.
 REMOTE_ONLY_NOTE = (
-    "ChatGPT connects to MCP servers only as remote connectors -- an HTTPS URL "
-    "it reaches over the internet -- so it cannot start the node software on "
-    "your computer, and cannot see a telescope on your home network. Install "
-    "Claude Desktop from https://claude.ai/download instead."
+    "ChatGPT on the web or a phone connects only to remote servers on the "
+    "internet, so it cannot see a telescope on your home network. Use Claude "
+    "Desktop (https://claude.ai/download) or the ChatGPT desktop app on a Mac."
 )
 
 
@@ -140,6 +136,16 @@ def register_all(command: str, data_dir: str,
         ok, message = register(command, data_dir, config_path(name), prefix_args)
         (done if ok else failed).append(f"{name}: {message}")
 
+    # Only where it is installed: unlike Claude's, we do not create this file
+    # for an app the member does not have. Its failure never fails Claude's.
+    extra = ""
+    if codex_config.present():
+        ok, message = codex_config.register(
+            command, entry(command, data_dir, prefix_args)["args"])
+        extra = f"ChatGPT desktop: {message}"
+        if ok:
+            done.append(extra)
+
     present = installed_clients()
     lines = [f"Registered with {len(done)} assistant config(s)."]
     if present:
@@ -149,13 +155,18 @@ def register_all(command: str, data_dir: str,
                      "already have the telescope.")
     if failed:
         lines.append("Could not write: " + "; ".join(failed))
+    if extra:
+        lines.append(extra)
     return bool(done), "\n".join(lines)
 
 
 def remove_all() -> tuple[bool, str]:
     """Deregister from every supported assistant."""
     results = [remove(config_path(name))[1] for name in CLIENTS]
-    return True, f"Removed from {len(results)} assistant config(s)."
+    message = f"Removed from {len(results)} assistant config(s)."
+    if platform.system() == "Darwin":
+        message += "\nChatGPT desktop: " + codex_config.remove()[1]
+    return True, message
 
 
 def load(path: Path) -> tuple[dict, str | None]:
