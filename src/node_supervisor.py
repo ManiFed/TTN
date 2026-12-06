@@ -82,6 +82,7 @@ class NodeSupervisor:
         # rather than accepted as "reconnected".
         self._fetch_identity = fetch_identity
 
+        self.found: list = []
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -140,6 +141,41 @@ class NodeSupervisor:
                         "hint": "host machine slept or clock jumped — "
                                 "check power settings / sleep prevention"})
 
+    def _adopt_only_telescope(self, now: float) -> None:
+        """First run: connect by ourselves when exactly one telescope answers.
+
+        With none there is nothing to do, and with several only a person knows
+        which is theirs. `found` is what the setup assistant offers to pick from.
+        """
+        if self._discover_servers is None or now < self._next_reconnect_at:
+            return
+        self._next_reconnect_at = now + _RECONNECT_BASE_S
+        try:
+            self.found = [e for e in (self._discover_servers() or [])
+                          if e.get("address") and e.get("port")]
+        except Exception as exc:
+            logger.warning("Supervisor: first-run discovery raised: %s", exc)
+            return
+        if len(self.found) != 1:
+            return
+        host, port = str(self.found[0]["address"]), int(self.found[0]["port"])
+        # Check identity before touching it: a simulator or another program
+        # answering on the network is for a person to choose, not us.
+        verified, name = self._verify_identity(
+            host, port, str(self.found[0].get("device_name") or ""))
+        if not verified:
+            logger.info("Supervisor: %s:%d identifies as '%s' — waiting to be chosen",
+                        host, port, name or "(unknown)")
+            return
+        logger.info("Supervisor: found one telescope at %s:%d — connecting", host, port)
+        try:
+            ok = self._connect_default(host, port)
+        except Exception as exc:
+            logger.warning("Supervisor: first-run connect raised: %s", exc)
+            return
+        if ok and self._persist_default_server is not None:
+            self._persist_default_server(host, port)
+
     # ── Device connection ──────────────────────────────────────────────────────
 
     def _check_device_connection(self, now: float) -> None:
@@ -154,7 +190,8 @@ class NodeSupervisor:
         host = str(default.get("address") or "")
         port = int(default.get("port") or 0)
         if not host or not port:
-            return  # nothing saved to reconnect to — first-run, UI will handle it
+            self._adopt_only_telescope(now)
+            return
 
         self._next_reconnect_at = now + self._reconnect_backoff_s
         self._reconnect_backoff_s = min(

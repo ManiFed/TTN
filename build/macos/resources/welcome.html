@@ -1,24 +1,24 @@
 <!DOCTYPE html>
 <html>
-<head><meta charset="UTF-8"/></head>
-<body style="font-family: -apple-system, Helvetica; font-size: 13px; color: #1a1a1a; padding: 20px;">
-<h2 style="color:#1a1a1a;">Welcome to The Telescope Net</h2>
-<p>This installer sets up the <strong>Telescope Net node software</strong> &mdash; the always-on service that runs your telescope.</p>
-<p>It observes on its own every clear night, connecting your telescope to the TTN network and contributing science-quality photometry to the global variable star record. You do not have to be awake for any of it.</p>
-<p><strong>You run it by asking.</strong> When this finishes, open <strong>Claude Desktop</strong> and say <em>&ldquo;connect my telescope&rdquo;</em>. It takes you through the rest and tells you what is happening at each point &mdash; and afterwards you can ask it things like <em>&ldquo;what&rsquo;s the plan tonight?&rdquo;</em> or <em>&ldquo;show me what it imaged&rdquo;</em>. There is nothing to configure: this installer sets your telescope up inside Claude for you.</p>
-<p><strong>Works with your telescope</strong></p>
-<p>TTN supports a wide range of equipment, including:</p>
-<ul>
-<li><strong>Smart telescopes</strong> — ZWO Seestar S50 &amp; S30, Vaonis Vespera / Vespera II / Vespera Pro / Stellina / Hyperia, DwarfLab Dwarf II / Dwarf 3 / Dwarf S, Unistellar eVscope / eVscope 2 / eQuinox / eQuinox 2 / Odyssey, Celestron Origin</li>
-<li><strong>Traditional &amp; GOTO setups</strong> — Celestron, Meade, Sky-Watcher, William Optics, Takahashi, and many more via ALPACA/ASCOM</li>
-</ul>
-<p>After you connect your telescope, your assistant will offer to install a star catalog for accurate plate solving — sizes range from ~140 MB (very wide fields) up to ~1.3 GB (narrow-field imaging), with a ~435 MB option recommended for most setups. Just tell it which one; it downloads and installs it for you, and you can switch later.</p>
-<p><strong>Requirements</strong></p>
-<ul>
-<li>macOS 11 or later</li>
-<li>Your telescope joined to your home Wi-Fi in <strong>Station Mode</strong> &mdash; not making its own network. Its app will say &ldquo;connected&rdquo; either way, so check before you start.</li>
-<li><a href="https://claude.ai/download">Claude Desktop</a>, free to install &mdash; this is how you talk to your telescope</li>
-</ul>
-<p>Everything else — Python, the plate solver, all science libraries — is bundled. No separate downloads required.</p>
+<head><meta charset="UTF-8"/>
+<style>
+body{font:13px/1.55 -apple-system,Helvetica;color:#1a1a1a;padding:16px 20px}
+h2{margin:0 0 4px;font-size:19px}
+ol{list-style:none;padding:0;margin:16px 0;counter-reset:n}
+li{counter-increment:n;position:relative;padding:9px 0 9px 36px;border-top:1px solid #e5e8f0}
+li::before{content:counter(n);position:absolute;left:0;top:9px;width:22px;height:22px;border-radius:50%;background:#0b1730;color:#8fd9ff;text-align:center;line-height:22px;font-weight:600;font-size:12px}
+.box{background:#f4f7ff;border:1px solid #d8e2f5;border-radius:8px;padding:10px 13px}
+.quiet{color:#555}
+</style></head>
+<body>
+<h2>Welcome to The Telescope Net</h2>
+<p>Your telescope does real science on clear nights, and <strong>you run it by asking</strong> in Claude Desktop.</p>
+<ol>
+<li><strong>This installer</strong> adds the telescope software, plate solver and star catalog.</li>
+<li><strong>A setup window opens</strong> and takes you through the rest, with pictures. No email or password. It removes itself when you finish.</li>
+<li><strong>Then just ask</strong> <a href="https://claude.ai/download">Claude Desktop</a>.</li>
+</ol>
+<p class="box">Before you start: your telescope should be on your home Wi-Fi in <strong>Station Mode</strong>, not making its own network. The setup window shows how.</p>
+<p class="quiet">Needs macOS 11 or later. Works with ZWO Seestar, Vaonis, DwarfLab, Unistellar and Celestron Origin smart telescopes, and mounts that speak ALPACA/ASCOM. Some models cannot join a home network.</p>
 </body>
 </html>

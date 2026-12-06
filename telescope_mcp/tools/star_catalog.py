@@ -29,6 +29,7 @@ silent-install path.
 
 from __future__ import annotations
 
+import os
 import platform
 import shlex
 import shutil
@@ -169,6 +170,16 @@ def _copy_payload_as_admin(payload_dir: Path, dest: str) -> dict | None:
     be one of the known catalog directories -- checked by the caller, since
     this runs with elevated privileges.
     """
+    if getattr(os, "geteuid", lambda: -1)() == 0:
+        # The installer already has the rights; asking again would be a second
+        # password prompt for nothing.
+        try:
+            shutil.copytree(payload_dir, dest, dirs_exist_ok=True)
+        except OSError as exc:
+            return {"installed": False,
+                    "detail": f"Could not copy the catalog into place: {exc}"}
+        return None
+
     script = (
         'do shell script "mkdir -p ' + shlex.quote(dest) +
         ' && cp -R ' + shlex.quote(str(payload_dir)) + '/. ' +

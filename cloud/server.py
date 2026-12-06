@@ -53,7 +53,7 @@ from werkzeug.routing import IntegerConverter as _IntegerConverter
 from werkzeug.routing import ValidationError as _ValidationError
 from werkzeug.utils import safe_join, secure_filename
 
-from cloud import alerts, auth, browser_auth, calibration, data_pipeline, db, help_chat, incidents, integrity, live, nightly, nights, registry, scheduler, scoring, survey
+from cloud import alerts, auth, browser_auth, calibration, data_pipeline, db, guest, help_chat, incidents, integrity, live, nightly, nights, registry, scheduler, scoring, survey
 from src.shared_models import science_program_for_type
 from cloud.conditions import fetch_astronomy_weather, fetch_light_pollution_detail
 
@@ -495,6 +495,73 @@ def api_rekey():
         _pair_claim_record_miss(ip, recovery_token)
         return jsonify({"error": "invalid node_id or recovery_token"}), 401
     return jsonify(result)
+
+
+# Guest creation is cheap to spam: anonymous node registration is open, so
+# bound how many accounts one source can create.
+_GUEST_WINDOW_S = 3600
+_GUEST_MAX_PER_SOURCE = 5
+_guest_creations: dict = {}   # source → [monotonic times]
+
+
+def _guest_limited(source: str) -> bool:
+    now = _time.monotonic()
+    with _pair_lock:
+        recent = [t for t in _guest_creations.get(source, []) if now - t < _GUEST_WINDOW_S]
+        if len(_guest_creations) > 10000:
+            _guest_creations.clear()
+        _guest_creations[source] = recent
+        return len(recent) >= _GUEST_MAX_PER_SOURCE
+
+
+@app.route("/api/v1/nodes/guest", methods=["POST"])
+@require_node
+def api_node_guest(node):
+    """Sign in this telescope computer as a guest. See cloud/guest.py.
+
+    Authenticated by the node's own key. Body: {display_name, latitude, longitude}.
+    """
+    source = _claim_source_ip()
+    if _guest_limited(source):
+        return jsonify({"error": "too many attempts — try again later"}), 429
+    try:
+        body = _json_body()
+        result = guest.claim(node["node_id"], body.get("display_name", ""))
+    except guest.AlreadyOwned:
+        return jsonify({"error": "this telescope already belongs to an account — "
+                                 "sign in instead"}), 409
+    guest.set_location(node["node_id"], body.get("latitude"), body.get("longitude"))
+    if result["created"]:
+        with _pair_lock:
+            _guest_creations.setdefault(source, []).append(_time.monotonic())
+    return _no_store(jsonify(result))
+
+
+@app.route("/api/v1/me/upgrade/start", methods=["POST"])
+@auth.require_member
+def api_me_upgrade_start(user):
+    """Link where a guest adds an email, so no password reaches an assistant."""
+    if user.get("role") != guest.ROLE:
+        return jsonify({"error": "this account already has an email"}), 409
+    return _no_store(jsonify(
+        browser_auth.start_upgrade(request.url_root, user["user_id"])))
+
+
+@app.route("/api/v1/auth/browser/upgrade", methods=["POST"])
+def api_auth_browser_upgrade():
+    """Called by the /auth/link page. The single-use code names the guest."""
+    body = _json_body()
+    code = str(body.get("code") or "")
+    user_id = browser_auth.pending_upgrade(code)
+    if not user_id:
+        return jsonify({"error": "That link is no longer valid. "
+                                 "Ask your assistant for a new one."}), 400
+    try:
+        guest.upgrade(user_id, body.get("email", ""), body.get("password", ""))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    browser_auth.finish_upgrade(code)
+    return _no_store(jsonify({"ok": True}))
 
 
 @app.route("/api/v1/nodes/characterization", methods=["POST"])
@@ -1733,6 +1800,7 @@ _AUTH_LINK_PAGE = """<!DOCTYPE html>
 </div>
 <script>
  const code = new URLSearchParams(location.search).get('code') || '';
+ const upgrade = new URLSearchParams(location.search).get('mode') === 'upgrade';
  let signup = false;
  const $ = id => document.getElementById(id);
  $('swap').onclick = () => {
@@ -1753,6 +1821,18 @@ _AUTH_LINK_PAGE = """<!DOCTYPE html>
    $('msg').className = 'msg';
    $('msg').textContent = 'Working...';
    try {
+     if (upgrade) {
+       const u = await fetch('/api/v1/auth/browser/upgrade',
+                             {method:'POST', headers:{'Content-Type':'application/json'},
+                              body: JSON.stringify({code, email: $('email').value.trim(),
+                                                    password: $('pw').value})});
+       const uj = await u.json();
+       if (!u.ok) throw new Error(uj.error || 'That did not work.');
+       $('msg').className = 'msg ok';
+       $('msg').textContent = 'Email added. You can close this page.';
+       $('f').style.display = 'none';
+       return;
+     }
      const body = {email: $('email').value.trim(), password: $('pw').value};
      if (signup) body.display_name = $('name').value.trim();
      const r = await fetch(signup ? '/api/v1/auth/register' : '/api/v1/auth/login',
@@ -1775,6 +1855,12 @@ _AUTH_LINK_PAGE = """<!DOCTYPE html>
      $('go').disabled = false;
    }
  };
+ if (upgrade) {
+   $('title').textContent = 'Add your email';
+   $('go').textContent = 'Save';
+   $('pw').autocomplete = 'new-password';
+   $('toggle').style.display = 'none';
+ }
 </script></body></html>"""
 
 

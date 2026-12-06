@@ -15,7 +15,7 @@
 #   4. Migrates an old root-daemon install's state, if one exists
 #   5. Installs the LaunchAgent (in the user's gui/<uid> domain) and starts it
 #   6. Configures system power settings to prevent sleep
-#   7. Opens the Flutter desktop app for the console user
+#   7. Installs the star catalog and opens the one-time setup assistant
 
 set -e
 
@@ -130,6 +130,14 @@ else
     echo "NOTE: node agent binary missing; skipping MCP registration."
 fi
 
+# ── Star catalog ─────────────────────────────────────────────────────────────
+# Copied here, while we already have admin rights, so nobody is asked for their
+# password a second time. Never fatal: connect_my_telescope retries it.
+if [ -x "${AGENT_BIN}" ]; then
+    "${AGENT_BIN}" --install-star-catalog || \
+        echo "NOTE: the star catalog was not installed; it will be offered later."
+fi
+
 # ── Prevent idle sleep ─────────────────────────────────────────────────────────
 # Disable idle sleep on AC power (does not affect battery sleep)
 pmset -c sleep 0 2>/dev/null || true
@@ -186,6 +194,26 @@ done
 if [ "${AGENT_READY}" -eq 0 ]; then
     echo "NOTE: the node software has not answered yet. It may still be"
     echo "      starting; give it a minute before asking Claude Desktop."
+fi
+
+# ── Setup assistant ──────────────────────────────────────────────────────────
+# Opened only on a computer that is not set up yet; an update has nothing to
+# ask. Owned by the member so it can move itself to the Trash when finished.
+SETUP_APP="/Applications/Telescope Net Setup.app"
+SETUP_OPENED=0
+if [ -d "${SETUP_APP}" ]; then
+    if [ -f "${USER_HOME}/.telescopenet/mcp_session" ]; then
+        rm -rf "${SETUP_APP}"
+    else
+        chown -R "${CONSOLE_USER}:staff" "${SETUP_APP}"
+        if launchctl asuser "${CONSOLE_UID}" sudo -u "${CONSOLE_USER}" \
+                /usr/bin/open "${SETUP_APP}"; then
+            SETUP_OPENED=1
+        fi
+    fi
+fi
+if [ "${SETUP_OPENED}" -eq 1 ]; then
+    echo "Telescope Net Setup is open and will take you through the rest."
 fi
 
 # ── Unwrap a Gatekeeper ".localized" quarantine rename ─────────────────────────

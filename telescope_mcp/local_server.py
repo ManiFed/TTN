@@ -85,9 +85,10 @@ handoffs and people reliably do not know what comes after each one.
 Setting one up, in order:
   1. `whats_next` -- always.
   2. `connect_my_telescope` finds it on the network and links it, whatever
-     phrase they used to ask for it. If they have no account it will tell you
-     to call `sign_in`, which returns a link they open in a browser. Give them
-     the link, wait, then `sign_in_status`.
+     phrase they used to ask for it. No sign-up is needed: it creates a guest
+     account by itself. Only if it says the telescope already has an account,
+     call `sign_in`, give them the link, wait, then `sign_in_status`.
+     A guest who wants to keep their history can use `add_email`.
   3. `whats_next` again. Repeat until it says ready.
 
 If the telescope is not found, the reason is almost always that it is in

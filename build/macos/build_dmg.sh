@@ -132,6 +132,26 @@ rm -rf "${PKG_STAGING}"
 mkdir -p "${PKG_STAGING}/Applications"
 cp -r "${BUNDLE_DIR}" "${PKG_STAGING}/Applications/"
 
+# The one-time setup window. It moves itself to the Trash when setup is done.
+SETUP_APP="${PKG_STAGING}/Applications/Telescope Net Setup.app"
+bash "${BUILD_DIR}/setup_assistant/build.sh" "${SETUP_APP}" "${VERSION}"
+if [ -n "${SIGN_ID}" ]; then
+    codesign --force --options runtime --timestamp --sign "${SIGN_ID}" "${SETUP_APP}"
+    codesign --verify --strict --verbose=2 "${SETUP_APP}"
+fi
+
+# Not relocatable: the installer must not "upgrade" a copy it finds in the
+# Trash instead of putting a fresh one in Applications.
+COMPONENT_PLIST="${DIST_DIR}/components.plist"
+pkgbuild --analyze --root "${PKG_STAGING}" "${COMPONENT_PLIST}"
+i=0
+while /usr/libexec/PlistBuddy -c "Print :$i" "${COMPONENT_PLIST}" >/dev/null 2>&1; do
+    # The key is absent for some bundles, where Set alone would abort the build.
+    /usr/libexec/PlistBuddy -c "Set :$i:BundleIsRelocatable false" "${COMPONENT_PLIST}" 2>/dev/null \
+        || /usr/libexec/PlistBuddy -c "Add :$i:BundleIsRelocatable bool false" "${COMPONENT_PLIST}"
+    i=$((i + 1))
+done
+
 # pkgbuild only runs scripts named exactly "preinstall" / "postinstall"
 # (no .sh extension). Stage copies so the repo can keep the .sh names.
 SCRIPTS_STAGING="${DIST_DIR}/pkg_scripts"
@@ -144,6 +164,7 @@ chmod 755 "${SCRIPTS_STAGING}/postinstall"
 
 pkgbuild \
     --root "${PKG_STAGING}" \
+    --component-plist "${COMPONENT_PLIST}" \
     --identifier "org.telescopenet.nodeagent" \
     --version "${VERSION}" \
     --scripts "${SCRIPTS_STAGING}" \
@@ -303,7 +324,7 @@ fi
 
 # Clean up staging artifacts
 rm -rf "${PKG_STAGING}" "${SCRIPTS_STAGING}" "${RESOURCES_STAGING}" \
-    "${COMPONENT_PKG}" "${DIST_DIR}/distribution.xml"
+    "${COMPONENT_PKG}" "${DIST_DIR}/distribution.xml" "${COMPONENT_PLIST}"
 
 echo ""
 echo "=== Build complete ==="

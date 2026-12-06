@@ -31,6 +31,7 @@ if [ -n "${CONSOLE_USER}" ] && [ "${CONSOLE_USER}" != "root" ] && [ "${CONSOLE_U
     sudo -u "${CONSOLE_USER}" killall TelescopeNet 2>/dev/null || true
 fi
 
+rm -rf "/Applications/Telescope Net Setup.app"
 if [ -d "${APP_DIR}" ]; then
     echo "Removing existing ${APP_DIR} for a clean overwrite"
     rm -rf "${APP_DIR}"
