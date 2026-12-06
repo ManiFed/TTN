@@ -127,12 +127,12 @@ def register_node(info: dict, lp_api_key: str = "", trusted_relink: bool = False
         node_id = existing["node_id"]
         api_key = secrets.token_urlsafe(32)
         api_key_hash = _hash_api_key(api_key)
-        recovery_token = existing.get("recovery_token") or secrets.token_urlsafe(32)
+        recovery_token = existing.get("recovery_secret") or secrets.token_urlsafe(32)
     elif existing:
         node_id = existing["node_id"]
         api_key = info.get("api_key", "")
         api_key_hash = existing["api_key"]
-        recovery_token = existing.get("recovery_token") or secrets.token_urlsafe(32)
+        recovery_token = existing.get("recovery_secret") or secrets.token_urlsafe(32)
     else:
         node_id = node.node_id or f"node_{secrets.token_hex(4)}"
         api_key = secrets.token_urlsafe(32)
@@ -166,7 +166,7 @@ def register_node(info: dict, lp_api_key: str = "", trusted_relink: bool = False
 
     db.execute(
         """INSERT INTO nodes (
-               node_id, api_key, recovery_token, owner_name, owner_email,
+               node_id, api_key, recovery_secret, owner_name, owner_email,
                latitude, longitude, elevation, city, country, utc_offset_hours,
                light_pollution_mpsas, bortle,
                tier, telescope_model, telescope_serial, telescope_name,
@@ -180,6 +180,7 @@ def register_node(info: dict, lp_api_key: str = "", trusted_relink: bool = False
            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
            ON CONFLICT(node_id) DO UPDATE SET
                api_key=excluded.api_key,
+               recovery_secret=excluded.recovery_secret,
                owner_name=excluded.owner_name, owner_email=excluded.owner_email,
                latitude=excluded.latitude, longitude=excluded.longitude,
                elevation=excluded.elevation, city=excluded.city,
@@ -287,17 +288,37 @@ def rekey_node(node_id: str, recovery_token: str) -> Optional[dict]:
     if not node_id or not recovery_token:
         return None
     row = db.query_one("SELECT * FROM nodes WHERE node_id = %s", (node_id,))
-    if (row is None or not row.get("recovery_token")
-            or not secrets.compare_digest(row["recovery_token"], recovery_token)):
+    if (row is None or not row.get("recovery_secret")
+            or not secrets.compare_digest(row["recovery_secret"], recovery_token)):
         return None
     new_api_key = secrets.token_urlsafe(32)
     new_recovery_token = secrets.token_urlsafe(32)
     db.execute(
-        "UPDATE nodes SET api_key = %s, recovery_token = %s WHERE node_id = %s",
+        "UPDATE nodes SET api_key = %s, recovery_secret = %s WHERE node_id = %s",
         (_hash_api_key(new_api_key), new_recovery_token, node_id),
     )
     logger.info("Node %s recovered via recovery_token — issued fresh api_key", node_id)
     return {"api_key": new_api_key, "recovery_token": new_recovery_token}
+
+
+def sync_recovery_token(node_row: dict, client_check: str) -> Optional[str]:
+    """Return the node's recovery token if its copy is missing or out of date.
+
+    client_check is recovery_check() of the token the node holds ("" if none).
+    Call only for an authenticated node.
+    """
+    token = node_row.get("recovery_secret")
+    if token and secrets.compare_digest(recovery_check(token), str(client_check)):
+        return None
+    if not token:
+        token = secrets.token_urlsafe(32)
+        db.execute("UPDATE nodes SET recovery_secret = %s WHERE node_id = %s",
+                   (token, node_row["node_id"]))
+    return token
+
+
+def recovery_check(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()[:16]
 
 
 # ── Heartbeats ─────────────────────────────────────────────────────────────────
@@ -444,8 +465,13 @@ def is_online(node_row: dict) -> bool:
 
 
 def public_view(node_row: dict) -> dict:
-    """Node row without the API key (and without raw owner email), for status APIs."""
-    out = {k: v for k, v in node_row.items() if k not in ("api_key", "owner_email")}
+    """A node's own row, without credentials or raw owner email.
+
+    Only for the node that owns the row. It still carries owner name, exact
+    location and serial number, so never serve it on an unauthenticated route.
+    """
+    hidden = ("api_key", "owner_email", "recovery_token", "recovery_secret")
+    out = {k: v for k, v in node_row.items() if k not in hidden}
     out["online"] = is_online(node_row)
     out["portable"] = bool(node_row.get("portable"))
     out["last_conditions"] = db.loads(node_row.get("last_conditions"), {})
