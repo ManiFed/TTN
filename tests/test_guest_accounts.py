@@ -28,7 +28,8 @@ class _SqliteDb:
         """)
 
     def execute(self, sql, params=(), returning_id=False):
-        return self.c.execute(sql.replace("%s", "?"), params).rowcount
+        self.c.execute(sql.replace("%s", "?"), params)
+        return 0  # as cloud.db.execute does without returning_id
 
     def query(self, sql, params=()):
         return [dict(r) for r in self.c.execute(sql.replace("%s", "?"), params)]

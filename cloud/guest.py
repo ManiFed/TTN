@@ -66,14 +66,18 @@ def claim(node_id: str, display_name: str = "") -> dict:
     user_id = "u_g" + hashlib.sha256(node_id.encode()).hexdigest()[:20]
     salt = secrets.token_hex(16)
     unusable = auth._hash_password(secrets.token_urlsafe(32), salt)
-    created = db.execute(
+    # Looked up first: db.execute() does not report how many rows it wrote, and
+    # the creation rate limit depends on this answer.
+    created = db.query_one(
+        "SELECT role FROM users WHERE user_id = %s", (user_id,)) is None
+    db.execute(
         """INSERT INTO users
                (user_id, email, password_hash, salt, role, created_at, last_login)
            VALUES (%s,%s,%s,%s,%s,%s,%s)
            ON CONFLICT DO NOTHING""",
         (user_id, f"{user_id}@guest.invalid", unusable, salt, ROLE,
          auth._now(), auth._now()),
-    ) == 1
+    )
     # That id may since have gained an email and then let go of this node. A
     # node key must not open it.
     row = db.query_one("SELECT role FROM users WHERE user_id = %s", (user_id,))
