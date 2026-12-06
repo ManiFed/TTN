@@ -123,11 +123,6 @@ node_v1-main/
 │   ├── tour.html         Interactive founding network experience (main site)
 │   └── README.md         Website documentation and API integration guide
 │
-├── app/                 Flutter desktop member app — the only member app (macOS only for now)
-│   ├── lib/              Screens (dashboard, observations, help/AI chat, nodes, notifications, more), API client, state, Aladin widgets
-│   ├── pubspec.yaml
-│   └── README.md         App build and accessibility notes
-│
 ├── scripts/
 │   ├── manage.py         Admin CLI (status, ingest, batch, submit, check-aavso, generate-code)
 │   ├── seed_demo.py      Demo data generator for testing
@@ -147,8 +142,6 @@ node_v1-main/
 │   ├── macos/            macOS .pkg + launchd plist
 │   └── linux/            systemd unit + install.sh
 │
-└── archive/              Deactivated code — never built, shipped, or tested
-    └── ios/              Retired iOS member apps (see archive/README.md)
 ```
 
 ---
@@ -448,53 +441,6 @@ python3 scripts/seed_demo.py --wipe
 Then refresh your browser and watch the stats, map, and light curve populate.
 
 ---
-
-## Member App (`app/`) — Flutter Desktop Member Experience
-
-The Flutter **desktop** app is *the* place members control a telescope — the only
-member application, currently on macOS only. It provides
-telescope status, observation history, night summaries, an AI help assistant,
-science program suggestions, and push notifications. Designed with strong
-accessibility principles (large text, haptics, audio descriptions, screen reader
-support).
-
-It runs on the same computer as the node agent and talks to it directly on
-`http://127.0.0.1:5173` to install credentials and connect the telescope, which
-is why linking is a desktop operation. The node's own setup page at that address
-shows the pairing code and link state.
-
-> iOS is deactivated — see `archive/ios/`. There is no mobile member app.
-
-### Current Screens / Tabs
-
-| Tab/Screen | Purpose |
-|------------|---------|
-| Dashboard | Live node status, tonight's plan, network activity, Aladin sky view |
-| Nodes | List registered telescopes, claim nodes, name/rename |
-| Observations | Photometric history + night-by-night summaries; drill into targets |
-| Notifications | Alerts, night summaries, system messages (mark read) |
-| Help | Contact links + AI chat assistant (Claude Haiku via OpenRouter, weekly limit) + diagnostics + config patch requests |
-| More | Science program suggestions, settings, about |
-
-The app uses the member-authenticated cloud endpoints (`/api/v1/me/*`, `/api/v1/plan`, `/api/v1/observations`, `/api/v1/help/*`, etc.). It supports push via Firebase.
-
-### Quick Start — App (against local cloud)
-
-```bash
-# 1. Ensure cloud is running (see Quick Start — Cloud Server)
-cd cloud/
-PYTHONPATH="$PWD:$PWD/src" python3 -m cloud.main
-
-# 2. In another terminal, run the Flutter app
-cd app
-# (first time: flutter create . ; flutter pub get)
-flutter run --dart-define=BS_API_BASE=http://localhost:8800
-# For a real device on same LAN: use your host IP instead of localhost
-```
-
-**Desktop build:** `flutter build macos`.
-
-See `app/README.md` for full setup, accessibility notes, and API contract details.
 
 ### Key Features (Phase 1)
 
@@ -922,5 +868,4 @@ Non-fatal — no cover calibrator device is configured at ALPACA index 0. Suppre
 | Sleep prevention | OS-native APIs | `caffeinate` (Mac) |
 | Packaging | PyInstaller one-file | pkgbuild/productbuild (Mac) |
 | Marketing site | HTML/CSS/JavaScript (static) | `tour.html` — interactive scrollytelling, Aladin Lite sky vis, live API data |
-| Member app | Flutter / Dart (macOS) | Real backend integration, AI Help assistant, TTS, and strong accessibility focus |
 | AI member support | OpenRouter (Claude Haiku) | Rate-limited chat in-app; queues safe config patches for node agents |

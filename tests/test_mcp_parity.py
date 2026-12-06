@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Every capability the Flutter app has must be reachable from the MCP servers.
+"""The MCP parity maps must only name tools the servers actually register.
 
 The MCP servers were added so the product could be driven through chat rather
 than only through the desktop app. That promise decays silently: someone adds
@@ -25,8 +25,6 @@ from telescope_mcp.cloud_server import build_server as build_cloud_server
 from telescope_mcp.local_server import build_server as build_local_server
 
 REPO = Path(__file__).resolve().parents[1]
-API_CLIENT = REPO / "app" / "lib" / "api" / "api_client.dart"
-AGENT_CLIENT = REPO / "app" / "lib" / "api" / "node_agent_client.dart"
 
 #: Dart method on ApiClient -> MCP tool(s) that carry it.
 #: A tuple carries a capability that needed more than one tool; an empty tuple
@@ -111,14 +109,6 @@ _METHOD_RE = re.compile(
 )
 
 
-def dart_methods(path: Path) -> set[str]:
-    """Public method names declared on the client class in `path`."""
-    source = path.read_text()
-    found = {m.group(1) for m in _METHOD_RE.finditer(source)}
-    return {n for n in found
-            if not _PRIVATE_OR_PLUMBING.match(n) and n not in _DART_OVERRIDES}
-
-
 def tool_names(server) -> set[str]:
     return {t.name for t in asyncio.run(server.list_tools())}
 
@@ -128,23 +118,6 @@ class McpParityTest(unittest.TestCase):
     def setUpClass(cls):
         cls.cloud_tools = tool_names(build_cloud_server())
         cls.local_tools = tool_names(build_local_server())
-
-    # ── the app has not outgrown the MCP surface ──────────────────────────
-
-    def test_every_api_client_method_is_mapped(self):
-        missing = dart_methods(API_CLIENT) - set(CLOUD_PARITY)
-        self.assertFalse(missing, (
-            f"ApiClient gained {sorted(missing)} with no MCP tool. Add the tool "
-            f"in telescope_mcp/tools/, then map it in CLOUD_PARITY — or map it "
-            f"to () and say why in NOT_EXPOSED."
-        ))
-
-    def test_every_agent_client_method_is_mapped(self):
-        missing = dart_methods(AGENT_CLIENT) - set(LOCAL_PARITY)
-        self.assertFalse(missing, (
-            f"NodeAgentClient gained {sorted(missing)} with no MCP tool. Add it "
-            f"to telescope_mcp/tools/hardware.py and map it in LOCAL_PARITY."
-        ))
 
     # ── the map is not lying ──────────────────────────────────────────────
 
@@ -169,13 +142,6 @@ class McpParityTest(unittest.TestCase):
                     self.assertIn(method, NOT_EXPOSED,
                                   f"{method} is mapped to no tool but NOT_EXPOSED "
                                   f"does not say why.")
-
-    # ── the parser is actually finding methods ────────────────────────────
-
-    def test_parser_finds_the_expected_clients(self):
-        """A regex that silently matched nothing would make parity vacuous."""
-        self.assertGreater(len(dart_methods(API_CLIENT)), 25)
-        self.assertGreaterEqual(len(dart_methods(AGENT_CLIENT)), 5)
 
     # ── tool hygiene ──────────────────────────────────────────────────────
 
