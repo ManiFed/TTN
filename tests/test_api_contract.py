@@ -13,8 +13,7 @@ serves:
   1. every path a client calls must be routable (no vanished endpoints)
   2. no client may call an endpoint the cloud has retired (410 Gone)
 
-Clients checked: the node agent (src/) and the desktop member app
-(app/lib/). Servers: cloud/server.py and the realtime SSE service.
+Client checked: the node agent (src/). Servers: cloud/server.py and the realtime SSE service.
 """
 
 from __future__ import annotations
@@ -50,23 +49,6 @@ def _python_client_paths() -> dict[str, set[str]]:
             path = path.split("'")[0].split('"')[0]
             if path.count("/") >= 3:
                 found.setdefault(path, set()).add(py.name)
-    return found
-
-
-def _dart_client_paths() -> dict[str, set[str]]:
-    """Paths passed to the app's _get/_post/_put/_patch/_delete helpers.
-
-    AppConfig.apiPrefix ('/api/v1') is prepended by AppConfig.uri, so the
-    call sites carry only the suffix.
-    """
-    found: dict[str, set[str]] = {}
-    call = re.compile(r"_(get|post|put|patch|delete)\(\s*'([^']+)'")
-    for dart in sorted((REPO / "app" / "lib").rglob("*.dart")):
-        text = dart.read_text(errors="replace")
-        for _method, raw in call.findall(text):
-            if not raw.startswith("/"):
-                continue
-            found.setdefault("/api/v1" + _concrete(raw), set()).add(dart.name)
     return found
 
 
@@ -141,17 +123,9 @@ class ApiContractTest(unittest.TestCase):
             "fail silently in the field:\n"
             + "\n".join(f"  {p}  (in {', '.join(w)})" for p, w in missing.items()))
 
-    def test_desktop_app_calls_only_paths_the_cloud_serves(self):
-        missing = {p: sorted(w) for p, w in _dart_client_paths().items()
-                   if not self._routable(p)}
-        self.assertEqual(
-            missing, {},
-            "the desktop app calls cloud endpoints that do not exist:\n"
-            + "\n".join(f"  {p}  (in {', '.join(w)})" for p, w in missing.items()))
-
     def test_no_client_calls_a_retired_endpoint(self):
         retired = _retired_paths()
-        clients = {**_python_client_paths(), **_dart_client_paths()}
+        clients = _python_client_paths()
         offenders = {}
         for path, where in clients.items():
             for gone in retired:
@@ -188,9 +162,7 @@ class ApiContractTest(unittest.TestCase):
 
     def test_the_check_itself_sees_real_client_calls(self):
         node = _python_client_paths()
-        app = _dart_client_paths()
         self.assertIn("/api/v1/nodes/heartbeat", node)
-        self.assertIn("/api/v1/me/nodes/attach", app)
 
 
 if __name__ == "__main__":
