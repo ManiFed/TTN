@@ -135,7 +135,15 @@ def start_background_loops(config: dict) -> None:
     # Hourly so each node is judged the morning after its own local night,
     # not whenever the daily maintenance happens to run after a deploy.
     _loop("night-review", 3600, lambda: nights.generate_pending_summaries(config))
-    _loop("night-watch", 600, lambda: nights.watch_live(config))
+    def night_watch():
+        # Independent checks: one failing must not silence the other.
+        try:
+            nights.watch_live(config)
+        except Exception as exc:
+            logger.error("night watch failed: %s", exc)
+        from cloud import readiness
+        readiness.check(config)
+    _loop("night-watch", 600, night_watch)
     _loop("maintenance", 86400, maintenance)
 
 
