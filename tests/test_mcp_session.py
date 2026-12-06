@@ -367,20 +367,41 @@ class BrowserAuthLinkBindsSessionTest(unittest.TestCase):
             return Resp(404, {"error": "nope"})
 
         tools = self._tools(client)
-        with patch.object(client._session, "request", side_effect=fake_request):
-            pending = tools["sign_in_status"]("link-code-abc")
-            self.assertFalse(pending.get("signed_in"))
-            self.assertEqual(pending.get("status"), "pending")
-
+        # The first poll is still pending; sign_in_status keeps waiting and
+        # returns as soon as the second poll is approved, in one call.
+        with patch.object(client._session, "request", side_effect=fake_request), \
+                patch("telescope_mcp.tools.member.time.sleep"):
             done = tools["sign_in_status"]("link-code-abc")
             self.assertTrue(done.get("signed_in"))
             self.assertEqual(done.get("user_id"), "u_1")
+        self.assertEqual(poll_state["n"], 2)
 
         self.assertTrue(client.authenticated)
         self.assertEqual(
             session_store.load(self.path, expected_base="https://example.invalid"),
             "tok_from_link",
         )
+
+    def test_sign_in_status_gives_up_waiting_and_says_still_pending(self):
+        client = CloudClient(
+            base="https://example.invalid", session_path=self.path, persist=True)
+
+        def fake_request(method, url, **kwargs):
+            class Resp:
+                status_code = 200
+                text = json.dumps({"status": "pending", "detail": "waiting"})
+            return Resp()
+
+        tools = self._tools(client)
+        ticks = iter(range(0, 1000, 20))
+        with patch.object(client._session, "request", side_effect=fake_request), \
+                patch("telescope_mcp.tools.member.time.sleep"), \
+                patch("telescope_mcp.tools.member.time.monotonic",
+                      side_effect=lambda: next(ticks)):
+            result = tools["sign_in_status"]("link-code-abc")
+        self.assertFalse(result.get("signed_in"))
+        self.assertEqual(result.get("status"), "pending")
+        self.assertIn("sign_in_status again", result.get("next_step", ""))
 
     def test_sign_in_status_accepts_full_auth_link_url(self):
         client = CloudClient(
