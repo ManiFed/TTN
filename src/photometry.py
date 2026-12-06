@@ -1537,7 +1537,7 @@ def _run_astap_unlocked(fits_path: str, ra_deg: float, dec_deg: float,
         "-f",   fits_path,
         "-ra",  f"{ra_hours:.6f}",
         "-spd", f"{spd:.4f}",
-        "-r",   str(int(search_radius)),
+        "-r",   f"{float(search_radius):g}",  # int() turned 0.5 into 0
         "-update",              # write WCS into FITS header in-place
     ]
     try:
