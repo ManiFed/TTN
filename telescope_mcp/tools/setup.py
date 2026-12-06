@@ -18,6 +18,7 @@ from __future__ import annotations
 import time
 
 from ..client import AgentClient, ApiError, CloudClient, encode_path
+from ..guest_link import LINKED, link_guest
 from .star_catalog import CATALOG_CHOICES, catalog_installed, install_catalog
 
 
@@ -126,9 +127,21 @@ def register(server, agent: AgentClient, client: CloudClient) -> None:
         along with every observation it has ever made.
 
         Give `host` and `port` to skip discovery when the telescope is known.
-        Requires a signed-in member account (`auth_login`).
+        No sign-in is needed: an unlinked telescope gets a guest account.
+        `sign_in` is only for somebody who already has an email account.
         """
         steps: list[dict] = []
+
+        if not client.authenticated:
+            try:
+                identity = agent.get("/api/cloud/identity", timeout=8.0)
+            except ApiError:
+                identity = {}
+            if isinstance(identity, dict) and identity.get("registered"):
+                status, detail = link_guest(
+                    client, str(identity.get("node_id") or ""),
+                    str(identity.get("api_key") or ""))
+                steps.append(_step("guest_account", status == LINKED, detail))
 
         if not client.authenticated:
             return {

@@ -51,10 +51,11 @@ class WelcomeTest(unittest.TestCase):
 
 class PostinstallTest(unittest.TestCase):
 
-    def test_it_launches_no_application(self):
-        """It opened the retired desktop app once. Now it opens nothing at
-        all -- Claude Desktop is the interface and the member starts it."""
-        self.assertNotIn("/usr/bin/open", POSTINSTALL)
+    def test_it_opens_only_the_setup_assistant(self):
+        """It opened the retired desktop app once. The only thing it may open
+        is the one-time assistant, which deletes itself."""
+        opened = re.findall(r"/usr/bin/open\s+(\S+)", POSTINSTALL)
+        self.assertEqual(opened, ['"${SETUP_APP}";'])
         self.assertNotIn('echo "Desktop app:', POSTINSTALL)
 
     def test_the_closing_summary_says_what_to_say(self):
@@ -115,17 +116,18 @@ class NoDesktopAppTest(unittest.TestCase):
 
 
 class OpeningTest(unittest.TestCase):
-    """The installer opens nothing now.
+    """The installer opens the setup assistant, and only on a new install.
 
-    It used to launch a browser at a local chat page -- which failed twice over
-    in one real install: it opened for somebody who already had Claude Desktop,
-    and it opened before the agent had bound its port, so they got a refused
-    connection. There is no page any more; Claude Desktop is the interface, and
-    the conclusion pane says so.
+    It once opened a browser before the agent had bound its port, and got a
+    refused connection. The assistant waits and retries by itself.
     """
 
-    def test_it_opens_nothing(self):
-        self.assertNotIn("/usr/bin/open", POSTINSTALL)
+    def test_an_already_set_up_computer_gets_no_window(self):
+        self.assertIn(".telescopenet/mcp_session", POSTINSTALL)
+
+    def test_the_assistant_waits_for_the_agent(self):
+        swift = (REPO / "build/macos/setup_assistant/main.swift").read_text()
+        self.assertIn("didFailProvisionalNavigation", swift)
 
     def test_it_still_waits_for_the_agent(self):
         """So the closing message can say whether it actually came up."""

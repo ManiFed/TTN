@@ -49,6 +49,9 @@ hidden_imports = [
     "telescope_mcp.tools.tonight",
     "telescope_mcp.tools.admin",
     "telescope_mcp.tools.setup",
+    "telescope_mcp.guest_link",
+    "telescope_mcp.session_store",
+    "src.setup_assistant",
     "mcp",
     "mcp.server",
     "mcp.server.mcpserver",
@@ -318,6 +321,7 @@ datas = (
     + _astroquery_datas
     + _photutils_metadata
     + _astap_db_datas
+    + [(str(ROOT / "src" / "setup_ui" / "index.html"), "src/setup_ui")]
 )
 
 # ── ASTAP binary ──────────────────────────────────────────────────────────────

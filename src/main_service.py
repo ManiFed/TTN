@@ -203,10 +203,25 @@ def main() -> None:
                              "registered with Claude, the command actually "
                              "starts, Claude restarted since -- and say which "
                              "link is broken")
+    parser.add_argument("--install-star-catalog", action="store_true",
+                        help="install the bundled star catalog and exit "
+                             "(called by the installer, which runs as root)")
     parser.add_argument("--mcp", action="store_true",
                         help="Serve the MCP tool interface on stdio instead of "
                              "running the dashboard (used by AI assistants)")
     args = parser.parse_args()
+
+    if args.install_star_catalog:
+        # Before any data-dir setup: this runs as root and must not leave
+        # root-owned files in a member's folder.
+        from telescope_mcp.tools.star_catalog import (catalog_installed,
+                                                      install_catalog)
+        if catalog_installed():
+            print("Star catalog already installed.")
+            sys.exit(0)
+        result = install_catalog("d05")
+        print(result.get("detail", ""))
+        sys.exit(0 if result.get("installed") else 1)
 
     if args.data_dir:
         data_dir = pathlib.Path(args.data_dir).expanduser()

@@ -40,6 +40,19 @@ def register(server, client: CloudClient) -> None:
         }
 
     @server.tool()
+    def add_email() -> dict:
+        """Let a guest add an email and password, so they cannot lose access.
+
+        Setup creates a guest account with no sign-up. It lives only on this
+        computer until an email is added. Returns a browser link; the password
+        is typed there, never here.
+        """
+        result = client.post("/me/upgrade/start", {})
+        return {"open_this": result.get("url"),
+                "expires_at": result.get("expires_at"),
+                "next_step": "Give them the link. It is single-use and lasts ten minutes."}
+
+    @server.tool()
     def sign_in_status(code: str) -> dict:
         """Finish a browser sign-in started by `sign_in`.
 

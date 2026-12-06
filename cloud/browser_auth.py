@@ -81,6 +81,38 @@ def start(origin: str) -> dict:
     }
 
 
+#: A link for a guest to add an email. A different status from PENDING, so it
+#: can never be approved as a sign-in or polled for a session.
+UPGRADE = "upgrade"
+
+
+def start_upgrade(origin: str, user_id: str) -> dict:
+    code = secrets.token_urlsafe(_CODE_BYTES)
+    now = _now()
+    expires = now + timedelta(minutes=LINK_TTL_MINUTES)
+    db.execute(
+        """INSERT INTO auth_browser_sessions
+               (code, status, user_id, created_at, expires_at)
+           VALUES (%s,%s,%s,%s,%s)""",
+        (code, UPGRADE, user_id, _iso(now), _iso(expires)),
+    )
+    return {"url": f"{_public_origin(origin)}/auth/link?code={code}&mode=upgrade",
+            "expires_at": _iso(expires)}
+
+
+def pending_upgrade(code: str) -> str:
+    """The guest this link belongs to, or "" if it is spent or expired."""
+    row = _row(code) if code else None
+    if row is None or row.get("status") != UPGRADE or _expired(row):
+        return ""
+    return str(row.get("user_id") or "")
+
+
+def finish_upgrade(code: str) -> None:
+    db.execute("UPDATE auth_browser_sessions SET status = %s WHERE code = %s",
+               (CONSUMED, code))
+
+
 def _row(code: str) -> Optional[dict]:
     return db.query_one(
         "SELECT * FROM auth_browser_sessions WHERE code = %s", (code,))
@@ -127,6 +159,8 @@ def poll(code: str) -> dict:
         return {"status": EXPIRED,
                 "detail": f"That link expired after {LINK_TTL_MINUTES} minutes. "
                           f"Start a new one."}
+    if status == UPGRADE:
+        return {"status": EXPIRED, "detail": "That link does not sign anyone in."}
     if status != APPROVED:
         return {"status": PENDING,
                 "detail": "Waiting for you to finish signing in."}

@@ -79,6 +79,11 @@ class CloudClient:
     # ── auth state ────────────────────────────────────────────
     @property
     def authenticated(self) -> bool:
+        if not self._token and self._persist:
+            # The setup assistant may have signed this computer in after this
+            # process started.
+            self._token = session_store.load(self._session_path,
+                                             expected_base=self.base)
         return bool(self._token)
 
     def set_token(self, token: str | None) -> None:
@@ -93,7 +98,7 @@ class CloudClient:
 
     def _headers(self, admin: bool = False) -> dict:
         headers = {"Content-Type": "application/json"}
-        if self._token:
+        if self.authenticated:
             headers["Authorization"] = f"Bearer {self._token}"
         if admin and self._admin_key:
             headers["X-Admin-Key"] = self._admin_key
@@ -129,7 +134,8 @@ class CloudClient:
                           if exc.message else "")
                 raise ApiError(401, (
                     f"{detail}This chat lost its session. "
-                    "Sign in again with sign_in."
+                    "Sign in again: connect_my_telescope does it for a "
+                    "guest, sign_in for an email account."
                 )) from exc
             raise
 
