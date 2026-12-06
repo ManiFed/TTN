@@ -20,7 +20,7 @@ server sends neither, so it is unaffected — same as curl.
 Configuration is by environment:
     TELESCOPE_MCP_AGENT_BASE   default http://127.0.0.1:5173
     TELESCOPE_MCP_CLOUD_BASE   default https://api.thetelescope.net
-    TELESCOPE_MCP_TOKEN        member session token (or use auth_login)
+    TELESCOPE_MCP_TOKEN        member session token (or use sign_in)
     TELESCOPE_MCP_ADMIN_KEY    X-Admin-Key, for admin and integrity tools
     TELESCOPE_MCP_ENV          sim | staging | production   (default sim)
 """

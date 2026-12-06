@@ -53,7 +53,7 @@ class CloudClient:
     """Member/admin client for cloud/server.py.
 
     The token is never returned by a tool: a bearer token in a chat
-    transcript is a credential leak, so `auth_login` reports success and
+    transcript is a credential leak, so `sign_in_status` reports success and
     nothing else. After sign-in it is also written to a user-only file
     bound to this client's cloud origin (see session_store) so an MCP
     process restart does not silently log the member out.

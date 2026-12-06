@@ -286,17 +286,19 @@ class AuthStatusTest(unittest.TestCase):
         self.assertNotIn("SECRET-SESSION-TOKEN", text)
         self.assertFalse(client.authenticated)
 
-    def test_auth_login_persists_without_echoing_the_token(self):
+    def test_sign_in_status_persists_without_echoing_the_token(self):
         client = CloudClient(
             base="https://example.invalid", session_path=self.path,
         )
         with patch.object(client._session, "request",
-                          return_value=_ok_response({
-                              "token": "SECRET-SESSION-TOKEN",
-                              "user_id": "user_1",
-                          })):
-            ok, text = call(self._server(client), "auth_login",
-                            {"email": "a@b.c", "password": "hunter2"})
+                          side_effect=[
+                              _ok_response({"status": "approved",
+                                            "token": "SECRET-SESSION-TOKEN",
+                                            "user_id": "user_1"}),
+                              _ok_response({"user_id": "user_1"}),
+                          ]):
+            ok, text = call(self._server(client), "sign_in_status",
+                            {"code": "abc123"})
         self.assertTrue(ok, text)
         self.assertNotIn("SECRET-SESSION-TOKEN", text)
         self.assertEqual(

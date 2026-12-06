@@ -88,7 +88,7 @@ sends neither, so it is unaffected — same as `curl`.
 |---|---|---|
 | `TELESCOPE_MCP_CLOUD_BASE` | `https://api.thetelescope.net` | cloud API root |
 | `TELESCOPE_MCP_AGENT_BASE` | `http://127.0.0.1:5173` | node agent root |
-| `TELESCOPE_MCP_TOKEN` | — | member session token; or call `sign_in` / `auth_login` |
+| `TELESCOPE_MCP_TOKEN` | — | member session token; or call `sign_in` |
 | `TELESCOPE_MCP_SESSION_PATH` | `~/.telescopenet/mcp_session` | user-only file holding the member session for **stdio** (Claude Desktop). Bound to `TELESCOPE_MCP_CLOUD_BASE`; a different origin is ignored. Shared HTTP mode (`--http`) does not read or write it. Never returned by a tool |
 | `TELESCOPE_MCP_ADMIN_KEY` | — | `X-Admin-Key`. Use `CLOUD_ADMIN_READONLY_KEY` for monitoring; the full key only when admin tools are actually needed |
 | `TELESCOPE_MCP_ENV` | `sim` | `sim` \| `staging` \| `production` |

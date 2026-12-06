@@ -75,7 +75,7 @@ class ToolSurfaceTest(unittest.TestCase):
                          f"these standalone tools hold a cloud client: {offenders}")
 
     def test_account_tools_are_absent(self):
-        for name in ("auth_login", "member_list_nodes", "member_attach_node",
+        for name in ("sign_in", "member_list_nodes", "member_attach_node",
                      "tonight", "tonight_accept", "stand_down",
                      "fleet_integrity_check", "admin_start_dry_run",
                      "connect_my_telescope"):
@@ -92,7 +92,7 @@ class InstructionsTest(unittest.TestCase):
     def test_standalone_never_tells_you_to_sign_in(self):
         server = build_server(MagicMock(spec=AgentClient), with_cloud=False)
         text = server.instructions or ""
-        self.assertNotIn("auth_login", text)
+        self.assertNotIn("sign_in", text)
         self.assertIn("standalone", text.lower())
         self.assertIn("nothing is uploaded", text.lower())
 

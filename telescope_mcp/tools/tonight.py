@@ -125,13 +125,23 @@ def _aavso_accept_refusal(agent: AgentClient | None,
 def register(server, client: CloudClient, agent: AgentClient | None = None) -> None:
 
     @server.tool()
-    def tonight(node_id: str = "") -> dict:
+    def tonight(node_id: str = "", date: str = "") -> dict:
         """What each telescope is doing tonight, and whether anyone decided it.
 
         Without node_id, covers every telescope on the account. Shows the
         recommendation, the deadline after which it runs on its own, and the
         current weather verdict.
+
+        `date` (YYYY-MM-DD, needs node_id) looks at a future night instead.
+        A night is proposed if none exists yet. Weather isn't checked that far
+        out, so the verdict rests only on any decision made for that night.
         """
+        if date:
+            if not node_id:
+                return {"detail": "Say which node to look up a future date for."}
+            return _with_nudge(
+                client.get(f"/me/nodes/{encode_path(node_id)}/nights/{encode_path(date)}"),
+                when=f"on {date}")
         if node_id:
             return _with_nudge(client.get(f"/me/nodes/{encode_path(node_id)}/tonight"))
 
@@ -148,8 +158,12 @@ def register(server, client: CloudClient, agent: AgentClient | None = None) -> N
 
     @server.tool()
     def tonight_accept(node_id: str = "", research_hours: float | None = None,
-                       imaging_after: bool | None = None, note: str = "") -> dict:
+                       imaging_after: bool | None = None, note: str = "",
+                       date: str = "") -> dict:
         """Confirm tonight's run, optionally reshaping it.
+
+        `date` (YYYY-MM-DD) accepts a future night instead of tonight; it
+        needs an explicit node_id.
 
         On the telescope computer, omit `node_id` to use this machine's node.
         Do not pick another node on the same account (a stale registration
@@ -179,6 +193,10 @@ def register(server, client: CloudClient, agent: AgentClient | None = None) -> N
             body["imaging_after"] = bool(imaging_after)
         if note:
             body["note"] = note
+        if date:
+            return _with_nudge(client.post(
+                f"/me/nodes/{encode_path(node_id)}/nights/{encode_path(date)}", body),
+                when=f"on {date}")
         result = _with_nudge(
             client.post(f"/me/nodes/{encode_path(node_id)}/tonight", body))
         # After accept (or idempotent re-accept), refill the local runner from
@@ -196,10 +214,11 @@ def register(server, client: CloudClient, agent: AgentClient | None = None) -> N
         return result
 
     @server.tool()
-    def tonight_decline(node_id: str = "", note: str = "") -> dict:
+    def tonight_decline(node_id: str = "", note: str = "", date: str = "") -> dict:
         """Sit tonight out. Affects tonight only; tomorrow is asked again.
 
         Same default as `tonight_accept`: this computer's node when omitted.
+        `date` (YYYY-MM-DD) declines a future night in advance, e.g. for a trip.
         """
         node_id = _resolve_node_id(node_id, agent)
         if not node_id:
@@ -213,54 +232,12 @@ def register(server, client: CloudClient, agent: AgentClient | None = None) -> N
         body: dict = {"decision": "decline"}
         if note:
             body["note"] = note
+        if date:
+            return _with_nudge(client.post(
+                f"/me/nodes/{encode_path(node_id)}/nights/{encode_path(date)}", body),
+                when=f"on {date}")
         return _with_nudge(
             client.post(f"/me/nodes/{encode_path(node_id)}/tonight", body))
-
-    @server.tool()
-    def scheduled_night(node_id: str, date: str) -> dict:
-        """What a telescope is scheduled to do on a future date (YYYY-MM-DD).
-
-        Same shape as `tonight`, but for planning ahead instead of just
-        today. Proposes a night if none exists yet for that date. Weather
-        isn't checked this far out, so the verdict is based only on any
-        decision made for that night.
-        """
-        return _with_nudge(
-            client.get(f"/me/nodes/{encode_path(node_id)}/nights/{encode_path(date)}"),
-            when=f"on {date}")
-
-    @server.tool()
-    def scheduled_night_accept(node_id: str, date: str,
-                               research_hours: float | None = None,
-                               imaging_after: bool | None = None,
-                               note: str = "") -> dict:
-        """Accept a future night's proposal (date is YYYY-MM-DD), optionally reshaping it."""
-        refusal = _aavso_accept_refusal(agent, node_id)
-        if refusal is not None:
-            return refusal
-        body: dict = {"decision": "accept"}
-        if research_hours is not None:
-            body["research_hours"] = float(research_hours)
-        if imaging_after is not None:
-            body["imaging_after"] = bool(imaging_after)
-        if note:
-            body["note"] = note
-        return _with_nudge(client.post(
-            f"/me/nodes/{encode_path(node_id)}/nights/{encode_path(date)}", body),
-            when=f"on {date}")
-
-    @server.tool()
-    def scheduled_night_decline(node_id: str, date: str, note: str = "") -> dict:
-        """Decline a future night (date is YYYY-MM-DD) in advance, e.g. for a trip.
-
-        Affects only that night; every other night is asked about separately.
-        """
-        body: dict = {"decision": "decline"}
-        if note:
-            body["note"] = note
-        return _with_nudge(client.post(
-            f"/me/nodes/{encode_path(node_id)}/nights/{encode_path(date)}", body),
-            when=f"on {date}")
 
     @server.tool()
     def stand_down(node_id: str, reason: str = "", nights: int = 0) -> dict:
