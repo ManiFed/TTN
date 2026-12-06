@@ -448,6 +448,34 @@ def list_nodes(active_only: bool = False) -> list:
     return rows
 
 
+def count_nodes() -> int:
+    return db.query_one("SELECT COUNT(*) AS n FROM nodes")["n"]
+
+
+def count_online_nodes() -> int:
+    """How many nodes is_online() accepts, without loading the whole table.
+
+    The query only narrows to rows that have ever heartbeated recently
+    (with a day of slack for timestamp formatting); is_online() decides.
+    """
+    since = datetime.now(timezone.utc) - timedelta(days=1)
+    rows = db.query(
+        "SELECT status, last_heartbeat FROM nodes WHERE last_heartbeat >= %s",
+        (since.date().isoformat(),))
+    return sum(1 for r in rows if is_online(r))
+
+
+def node_locations(node_ids: list) -> list:
+    """Location and model columns for just these nodes."""
+    if not node_ids:
+        return []
+    return db.query(
+        """SELECT node_id, latitude, longitude, city, session_city,
+                  telescope_model
+           FROM nodes WHERE node_id = ANY(%s)""",
+        (list(node_ids),))
+
+
 def is_online(node_row: dict) -> bool:
     """True when the node has heartbeated recently and is not in a non-observing state."""
     status = node_row.get("status", "active")

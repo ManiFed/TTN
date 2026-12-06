@@ -446,6 +446,38 @@ def api_pair_claim(token):
     return jsonify({"node_id": entry["node_id"], "api_key": entry["api_key"]})
 
 
+# Registration is unauthenticated and every call can add a row to `nodes`, so
+# cap successful ones per source. A real computer registers once; the cap
+# leaves room for a club setting up many telescopes behind one router.
+# In memory, which is enough while production runs a single worker.
+_REGISTER_WINDOW_S = 3600.0
+_REGISTER_MAX_PER_SOURCE = 30
+_REGISTER_MAX_SOURCES = 10000
+_register_times: dict = {}   # source → [monotonic time of each registration]
+
+
+def _register_reserve(source: str) -> float | None:
+    """Take one registration slot; None when the source has used them all."""
+    now = _time.monotonic()
+    with _pair_lock:
+        recent = [t for t in _register_times.get(source, [])
+                  if now - t < _REGISTER_WINDOW_S]
+        if len(_register_times) >= _REGISTER_MAX_SOURCES:
+            _register_times.clear()
+        _register_times[source] = recent
+        if len(recent) >= _REGISTER_MAX_PER_SOURCE:
+            return None
+        recent.append(now)
+        return now
+
+
+def _register_release(source: str, slot: float) -> None:
+    """Give a slot back: a rejected registration added nothing."""
+    with _pair_lock:
+        if slot in _register_times.get(source, []):
+            _register_times[source].remove(slot)
+
+
 @app.route("/api/v1/nodes/register", methods=["POST"])
 def api_register():
     """Anonymous/self registration for a node agent.
@@ -461,10 +493,16 @@ def api_register():
                      "use Connect telescope to link this computer",
         }), 410
 
+    source = _claim_source_ip()
+    slot = _register_reserve(source)
+    if slot is None:
+        return jsonify({"error": "too many registrations — try again later"}), 429
+
     try:
         creds = registry.register_node(
             info, _config.get("light_pollution", {}).get("api_key", ""))
     except (ValueError, TypeError) as exc:
+        _register_release(source, slot)
         logger.warning("Node registration failed: %s", exc)
         return jsonify({"error": "could not register node — check the submitted details"}), 400
 
@@ -484,7 +522,7 @@ def api_rekey():
     Same abuse shape as pairing-token claims (small-ish secret space,
     a hit hands out live credentials), so it gets the same IP throttle.
     """
-    ip = request.headers.get("X-Forwarded-For", request.remote_addr or "?").split(",")[0].strip()
+    ip = _claim_source_ip()
     if _pair_claim_limited(ip):
         return jsonify({"error": "too many attempts — try again later"}), 429
     body = _json_body()
@@ -1015,7 +1053,6 @@ def _coarse(degrees):
 @app.route("/api/v1/network/status", methods=["GET"])
 def api_network_status():
     # Counts only. This route is unauthenticated: never put node rows in it.
-    nodes = registry.list_nodes()
     meas = db.query_one("SELECT COUNT(*) AS n FROM measurements") or {"n": 0}
     meas_24h = db.query_one(
         "SELECT COUNT(*) AS n FROM measurements WHERE received_at > %s",
@@ -1025,8 +1062,8 @@ def api_network_status():
     submitted = db.query_one(
         "SELECT COUNT(*) AS n FROM measurements WHERE aavso_submitted = 1") or {"n": 0}
     return jsonify({
-        "nodes_total":          len(nodes),
-        "nodes_online":         sum(1 for n in nodes if registry.is_online(n)),
+        "nodes_total":          registry.count_nodes(),
+        "nodes_online":         registry.count_online_nodes(),
         "active_targets":       targets["n"],
         "measurements_total":   meas["n"],
         "measurements_24h":     meas_24h["n"],
@@ -1054,7 +1091,7 @@ def api_network_fleet():
             "city": n.get("city") or n.get("session_city") or "",
             "telescope_model": n.get("telescope_model") or "",
         }
-        for n in registry.list_nodes()
+        for n in registry.node_locations([r["node_id"] for r in fleet])
     }
     for row in fleet:
         row.update(locs.get(row["node_id"], {}))
