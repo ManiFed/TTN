@@ -261,7 +261,7 @@ def _candidate_placements(dropped: dict, config: dict,
     """
     from cloud.chorus import assign as assign_mod
     from cloud.chorus import cells as cellmod
-    from cloud.chorus import horizon, ledger, ring2
+    from cloud.chorus import horizon, ledger
     from cloud.chorus import params as chorus_params
     from cloud.network_planner import build_node_context
     from cloud import tuning
@@ -311,7 +311,6 @@ def _candidate_placements(dropped: dict, config: dict,
     # Compile cells for the remaining targets only.
     targets = [t for t in db.query("SELECT * FROM targets WHERE active = 1")
                if t["target_id"] in remaining_ids]
-    class_templates = ring2.active_templates()
     cells_by_target: dict = {}
     ephemeris_by_target: dict = {}
     for t in targets:
@@ -321,7 +320,7 @@ def _candidate_placements(dropped: dict, config: dict,
             sc = horizon.scarcity(t, fleet_rows, p_exec_by_node, clim, ch,
                                   today=span_t0)
             cl = cellmod.compile_cells(t, state, span_t0, span_t1, ch, sc,
-                                       band_union, templates=class_templates)
+                                       band_union)
         except Exception as exc:
             logger.debug("reflow cell compile failed for %s: %s", t.get("name"), exc)
             continue

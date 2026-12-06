@@ -26,8 +26,6 @@ Admin endpoints (X-Admin-Key header):
     POST /api/v1/interrupts              → broadcast a high-priority target
     POST /api/v1/admin/ingest            → run alert ingestion now
     POST /api/v1/admin/replan            → rescore + regenerate all plans
-    GET  /api/v1/admin/tuning            → active scoring weights + tuning history
-    POST /api/v1/admin/tuning/rollback   → restore the previous scoring weights
     GET  /api/v1/admin/aavso-batches                    → list recent AAVSO batches
     GET  /api/v1/admin/aavso-batches/<id>/download       → download batch .txt
     POST /api/v1/admin/aavso-batches/<id>/mark-submitted → mark as emailed to AAVSO
@@ -55,7 +53,7 @@ from werkzeug.routing import IntegerConverter as _IntegerConverter
 from werkzeug.routing import ValidationError as _ValidationError
 from werkzeug.utils import safe_join, secure_filename
 
-from cloud import alerts, auth, autonomy, browser_auth, calibration, data_pipeline, db, gcn_events, help_chat, incidents, integrity, live, nightly, nights, registry, scheduler, scoring, survey, tuning
+from cloud import alerts, auth, browser_auth, calibration, data_pipeline, db, help_chat, incidents, integrity, live, nightly, nights, registry, scheduler, scoring, survey
 from src.shared_models import science_program_for_type
 from cloud.conditions import fetch_astronomy_weather, fetch_light_pollution_detail
 
@@ -602,148 +600,6 @@ def api_plan(node):
     return jsonify({"plan": plan})
 
 
-@app.route("/api/v1/autonomy/bundle", methods=["GET"])
-@require_node
-def api_autonomy_bundle(node):
-    try:
-        if scheduler.current_plan(node["node_id"]) is None:
-            scheduler.generate_plan(node, _config)
-        bundle = autonomy.build_for_node(node["node_id"], _config)
-    except (RuntimeError, ValueError) as exc:
-        logger.warning("Autonomy bundle build failed for node %s: %s", node["node_id"], exc)
-        return jsonify({"error": "could not build autonomy bundle", "bundle": None}), 503
-    return jsonify({"bundle": bundle,
-                    "public_key": autonomy.public_key_b64(_config) if bundle else ""})
-
-
-@app.route("/api/v1/nodes/execution-outcomes", methods=["POST"])
-@require_node
-def api_execution_outcomes(node):
-    body = _json_body()
-    outcomes = body.get("outcomes") or []
-    if not isinstance(outcomes, list):
-        return jsonify({"error": "outcomes must be a list"}), 400
-    return jsonify(autonomy.store_outcomes(node["node_id"], outcomes))
-
-
-@app.route("/api/v1/tasks", methods=["GET"])
-@require_node
-def api_observation_tasks(node):
-    """Live-connectivity-only event tasks; signed bundles never contain these."""
-    rows = db.query(
-        "SELECT * FROM observation_tasks WHERE node_id=%s AND state IN ('pending','received') "
-        "AND latest_utc>%s ORDER BY priority DESC,earliest_utc,task_id",
-        (node["node_id"], _now()))
-    out = []
-    for row in rows:
-        exposure = db.loads(row.get("exposure"), {})
-        out.append({
-            "task_id": row["task_id"], "item_id": row["task_id"],
-            "target": f"{row['event_id']} / {row['tile_id']}",
-            "ra": round(float(row["ra_deg"]) / 15.0, 7), "dec": row["dec_deg"],
-            "ra_deg": row["ra_deg"], "dec_deg": row["dec_deg"],
-            "starts_at_utc": row["earliest_utc"], "latest_start_utc": row["latest_utc"],
-            "task_type": "event_tile", "campaign_id": row["event_id"],
-            "priority": row["priority"],
-            "cancellation_generation": row["cancellation_generation"],
-            "observation_mode": "single_epoch", "processing_mode": "event_tile",
-            **exposure,
-        })
-        db.execute("UPDATE observation_tasks SET state='received',updated_at=%s "
-                   "WHERE task_id=%s AND state='pending'", (_now(), row["task_id"]))
-    cancelled = [r["task_id"] for r in db.query(
-        "SELECT task_id FROM observation_tasks WHERE node_id=%s AND state='cancelled'",
-        (node["node_id"],))]
-    return jsonify({"tasks": out, "cancelled_task_ids": cancelled})
-
-
-# ── Network events and coverage ──────────────────────────────────────────────
-
-@app.route("/api/v1/events/<event_id>", methods=["GET"])
-def api_network_event(event_id):
-    event = db.query_one("SELECT * FROM network_events WHERE event_id=%s", (event_id,))
-    if not event:
-        return jsonify({"error": "unknown event"}), 404
-    event = dict(event)
-    event["policy"] = db.loads(event.get("policy"), {})
-    revisions = db.query(
-        "SELECT * FROM event_revisions WHERE event_id=%s ORDER BY revision", (event_id,))
-    for rev in revisions:
-        for field in ("significance", "localization", "distance"):
-            rev[field] = db.loads(rev.get(field), {})
-        rev.pop("raw_notice", None)
-    return jsonify({"event": event, "revisions": revisions})
-
-
-@app.route("/api/v1/events/<event_id>/coverage", methods=["GET"])
-def api_network_event_coverage(event_id):
-    event = db.query_one("SELECT * FROM network_events WHERE event_id=%s", (event_id,))
-    if not event:
-        return jsonify({"error": "unknown event"}), 404
-    try:
-        revision = int(request.args.get("revision", event["active_revision"]))
-    except (TypeError, ValueError):
-        return jsonify({"error": "revision must be an integer"}), 400
-    if not db.query_one("SELECT 1 FROM event_revisions WHERE event_id=%s AND revision=%s",
-                        (event_id, revision)):
-        return jsonify({"error": "unknown event revision"}), 404
-    tiles = db.query("SELECT * FROM event_tiles WHERE event_id=%s AND event_revision=%s",
-                     (event_id, revision))
-    tasks = db.query("SELECT * FROM observation_tasks WHERE event_id=%s AND event_revision=%s",
-                     (event_id, revision))
-    for task in tasks:
-        task["result"] = db.loads(task.get("result"), {})
-    # Revisit tasks confirm candidates but do not cover new probability mass.
-    # Counting only first-pass tiles prevents second epochs from inflating
-    # scheduled/observed sky coverage above the localization's total mass.
-    by_tile = {r["tile_id"]: (float(r.get("probability_mass") or 0)
-                              if int(r.get("pass_number") or 1) == 1 else 0.0)
-               for r in tiles}
-    scheduled_ids = {r["tile_id"] for r in tasks if r["state"] != "shadow"}
-    observed_ids = {r["tile_id"] for r in tasks if r["state"] == "completed"}
-    footprints = {(round(float(r["ra_deg"]), 5), round(float(r["dec_deg"]), 5))
-                  for r in tasks}
-    duplicates = max(0, len(tasks) - len(footprints))
-    depth_weight = sum(by_tile.get(r["tile_id"], 0)
-                       * float((r.get("result") or {}).get("limiting_magnitude") or 0)
-                       for r in tasks if (r.get("result") or {}).get("limiting_magnitude"))
-    depth_mass = sum(by_tile.get(r["tile_id"], 0) for r in tasks
-                     if (r.get("result") or {}).get("limiting_magnitude"))
-    candidate_count = (db.query_one(
-        "SELECT COUNT(DISTINCT d.id) AS n FROM discovery_candidates d "
-        "JOIN survey_measurements s ON s.source_key=d.source_key WHERE s.event_id=%s",
-        (event_id,)) or {}).get("n", 0)
-    return jsonify({
-        "event_id": event_id, "revision": revision,
-        "status": event["status"],
-        "probability_scheduled": sum(by_tile.get(v, 0) for v in scheduled_ids),
-        "probability_observed": sum(by_tile.get(v, 0) for v in observed_ids),
-        "probability_weighted_limiting_magnitude": depth_weight / depth_mass if depth_mass else None,
-        "galaxy_weighted_coverage": sum(by_tile.get(v, 0) for v in observed_ids),
-        "tiles": len(tiles), "tasks": len(tasks),
-        "duplicate_coverage_fraction": duplicates / max(1, len(tasks)),
-        "node_failures": sum(1 for r in tasks if r["state"] == "failed"),
-        "candidate_count": int(candidate_count or 0),
-    })
-
-
-@app.route("/api/v1/admin/events", methods=["GET"])
-@require_admin
-def api_admin_events():
-    rows = db.query("SELECT * FROM network_events ORDER BY received_time DESC LIMIT 500")
-    for row in rows:
-        row["policy"] = db.loads(row.get("policy"), {})
-    return jsonify({"events": rows})
-
-
-@app.route("/api/v1/admin/events/<event_id>/cancel", methods=["POST"])
-@require_admin
-def api_admin_event_cancel(event_id):
-    if not gcn_events.cancel(event_id):
-        return jsonify({"error": "unknown event"}), 404
-    return jsonify({"ok": True, "event_id": event_id})
-
-
 # ── Measurements & images ──────────────────────────────────────────────────────
 
 @app.route("/api/v1/measurements", methods=["POST"])
@@ -863,42 +719,6 @@ def api_aavso_files_download(rel):
     from pathlib import Path
     # Guard against path traversal
     root = _aavso_file_dir()
-    abs_path = safe_join(str(root.resolve()), rel)
-    if abs_path is None:
-        return jsonify({"error": "invalid path"}), 400
-    if not Path(abs_path).is_file():
-        return jsonify({"error": "not found"}), 404
-    return send_from_directory(str(root.resolve()), rel, as_attachment=True,
-                               download_name=Path(rel).name)
-
-
-def _mpc_report_dir() -> Path:
-    d = Path((_config.get("mpc", {}) or {}).get("report_dir", "cloud_data/mpc_reports"))
-    d.mkdir(parents=True, exist_ok=True)
-    return d
-
-
-@app.route("/api/v1/mpc-files", methods=["GET"])
-def api_mpc_files_list():
-    """Generated MPC ADES astrometry reports, for an operator to download
-    and manually submit via MPC's web upload."""
-    root = _mpc_report_dir()
-    files = []
-    for psv in sorted(root.rglob("*.psv"), reverse=True):
-        rel = str(psv.relative_to(root))
-        files.append({
-            "path":     rel,
-            "size":     psv.stat().st_size,
-            "modified": datetime.fromtimestamp(psv.stat().st_mtime, tz=timezone.utc).isoformat(),
-            "download": f"/api/v1/mpc-files/download/{rel}",
-        })
-    return jsonify({"files": files, "count": len(files)})
-
-
-@app.route("/api/v1/mpc-files/download/<path:rel>", methods=["GET"])
-def api_mpc_files_download(rel):
-    from pathlib import Path
-    root = _mpc_report_dir()
     abs_path = safe_join(str(root.resolve()), rel)
     if abs_path is None:
         return jsonify({"error": "invalid path"}), 400
@@ -1408,38 +1228,6 @@ def api_admin_replan():
     return jsonify({"scored_pairs": scored, "plans_generated": plans})
 
 
-@app.route("/api/v1/admin/tuning", methods=["GET"])
-@require_admin
-def api_admin_tuning():
-    """Active observability weights plus recent auto-tuning history."""
-    history = db.query(
-        """SELECT id, changed_at, old_weights, new_weights, rationale,
-                  model, applied
-           FROM weight_history ORDER BY changed_at DESC LIMIT 20""")
-    for row in history:
-        row["old_weights"] = db.loads(row["old_weights"], {})
-        row["new_weights"] = db.loads(row["new_weights"], {})
-    return jsonify({
-        "active_weights": tuning.active_obs_weights(_config),
-        "history": history,
-    })
-
-
-@app.route("/api/v1/admin/tuning/rollback", methods=["POST"])
-@require_admin
-def api_admin_tuning_rollback():
-    """Restore the previous weights from the audit log (manual safety valve)."""
-    last = db.query_one(
-        "SELECT old_weights, rationale FROM weight_history "
-        "ORDER BY changed_at DESC LIMIT 1")
-    if not last:
-        return jsonify({"error": "no tuning history to roll back"}), 404
-    restored = db.loads(last["old_weights"], {})
-    tuning.restore_weights(
-        restored, f"manual rollback (was: {last.get('rationale','')})", _config)
-    return jsonify({"restored_weights": tuning.active_obs_weights(_config)})
-
-
 _ADMIN_AAVSO_HTML = """<!doctype html>
 <html><head><meta charset="utf-8"><title>AAVSO batches</title>
 <style>
@@ -1687,49 +1475,6 @@ def api_admin_candidate_update(cand_id: int):
         return jsonify({"ok": True, **result})
     if action == "reject":
         if not _cm.reject_candidate(cand_id, note=str(body.get("note") or "")):
-            return jsonify({"error": "candidate not found"}), 404
-        return jsonify({"ok": True, "candidate_id": cand_id})
-    return jsonify({"error": "action must be confirm or reject"}), 400
-
-
-@app.route("/api/v1/admin/asteroid-candidates", methods=["GET"])
-@require_admin
-def api_admin_asteroid_candidates():
-    """Moving-object tracklets. ?state=linked|candidate|known_skybot|
-    confirmed|rejected|all (default: candidate — human review queue)."""
-    from cloud import moving_objects
-    state = request.args.get("state", "candidate")
-    if state == "all":
-        rows = db.query(
-            "SELECT * FROM asteroid_candidates ORDER BY updated_at DESC LIMIT 200")
-    else:
-        rows = db.query(
-            "SELECT * FROM asteroid_candidates WHERE state = %s "
-            "ORDER BY updated_at DESC LIMIT 200", (state,))
-    return jsonify({"count": len(rows), "state": state, "candidates": rows,
-                    "moving_objects": moving_objects.stats()})
-
-
-@app.route("/api/v1/admin/asteroid-candidates/<int:cand_id>", methods=["PATCH"])
-@require_admin
-def api_admin_asteroid_candidate_update(cand_id: int):
-    """Human verdict on a moving-object tracklet.
-
-    Body: {"action": "confirm"|"reject", "note": "..."} — confirm writes an
-    MPC ADES astrometry report to cloud_data/mpc_reports for manual
-    submission (see GET /api/v1/mpc-files).
-    """
-    from cloud import moving_objects
-    body = _json_body()
-    action = str(body.get("action") or "").lower()
-    if action == "confirm":
-        result = moving_objects.confirm_candidate(
-            cand_id, _config, note=str(body.get("note") or ""))
-        if result is None:
-            return jsonify({"error": "candidate not found or not open"}), 404
-        return jsonify({"ok": True, **result})
-    if action == "reject":
-        if not moving_objects.reject_candidate(cand_id, note=str(body.get("note") or "")):
             return jsonify({"error": "candidate not found"}), 404
         return jsonify({"ok": True, "candidate_id": cand_id})
     return jsonify({"error": "action must be confirm or reject"}), 400
@@ -2904,139 +2649,6 @@ def api_me_generate_activation_code(user):
         "error": "activation codes are retired — use Connect telescope in the app "
                  "(POST /api/v1/me/nodes/attach)",
     }), 410
-
-
-# ── Open contribution: browser FITS uploads ───────────────────────────────────
-
-def _ensure_contributor_node(user) -> str:
-    """The member's tier-0 virtual node (created on first contribution).
-
-    Direct insert rather than registry.register_node: virtual nodes have no
-    real location (they're never scheduled), so the lat/lon validation and
-    light-pollution lookup would only add noise and API calls."""
-    row = db.query_one(
-        "SELECT n.node_id FROM nodes n JOIN node_members nm USING (node_id) "
-        "WHERE nm.user_id = %s AND n.status = 'contributor' LIMIT 1",
-        (user["user_id"],))
-    if row:
-        return row["node_id"]
-    node_id = f"node_c{secrets.token_hex(4)}"
-    now = _now()
-    db.execute(
-        "INSERT INTO nodes (node_id, api_key, owner_name, latitude, longitude, "
-        " tier, mount_type, telescope_model, status, registered_at, last_heartbeat) "
-        "VALUES (%s,%s,%s,0,0,0,'none','Contributed frames','contributor',%s,%s)",
-        (node_id, registry._hash_api_key(secrets.token_urlsafe(32)),
-         str(user.get("display_name") or ""), now, now))
-    db.execute(
-        "INSERT INTO node_members (node_id, user_id, claimed_at) VALUES (%s,%s,%s)",
-        (node_id, user["user_id"], now))
-    logger.info("Contributor node %s created for member %s",
-                node_id, user["user_id"])
-    return node_id
-
-
-def _fits_header_probe(raw: bytes) -> dict:
-    """Header sanity checks without loading pixels: WCS present, LIGHT frame,
-    plausible DATE-OBS."""
-    import io
-    from astropy.io import fits as _fits
-    with _fits.open(io.BytesIO(raw), memmap=False,
-                    ignore_missing_simple=True) as hdul:
-        hdr = hdul[0].header
-        has_wcs = ("CRVAL1" in hdr and "CRVAL2" in hdr
-                   and ("CD1_1" in hdr or "CDELT1" in hdr))
-        image_type = str(hdr.get("IMAGETYP", "LIGHT")).strip().upper()
-        date_obs = str(hdr.get("DATE-OBS", ""))
-    return {"wcs": has_wcs,
-            "light": image_type in ("LIGHT", "LIGHT FRAME", ""),
-            "date_obs": date_obs}
-
-
-@app.route("/api/v1/me/contributions", methods=["POST"])
-@auth.require_member
-def api_me_contribute(user):
-    """Drag-and-drop FITS contribution: anyone's existing images become
-    survey science. The cloud solver adds a WCS when the frame lacks one, so a
-    plain LIGHT frame from any camera is accepted — universal frame ingestion."""
-    import hashlib
-    f = request.files.get("file")
-    if f is None:
-        return jsonify({"error": "no file in upload"}), 400
-    raw = f.read()
-    if len(raw) > 32 * 1024 * 1024:
-        return jsonify({"error": "file exceeds 32 MB"}), 400
-    if len(raw) < 2880:
-        return jsonify({"error": "not a FITS file"}), 400
-
-    daily_cap = int((_config.get("survey") or {}).get("contrib_daily_cap", 200))
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    n_today = (db.query_one(
-        "SELECT COUNT(*) AS n FROM contributions "
-        "WHERE user_id = %s AND created_at >= %s",
-        (user["user_id"], today)) or {}).get("n", 0)
-    if n_today >= daily_cap:
-        return jsonify({"error": f"daily contribution cap ({daily_cap}) reached"}), 429
-
-    try:
-        probe = _fits_header_probe(raw)
-    except Exception:
-        return jsonify({"error": "could not parse FITS header"}), 400
-    if not probe["light"]:
-        return jsonify({"error": "only LIGHT frames carry survey science"}), 400
-    # No WCS is fine now: the ingest worker plate-solves frames on the solver
-    # service before extraction. wcs_present just records what arrived.
-
-    sha256 = hashlib.sha256(raw).hexdigest()
-    if db.query_one("SELECT id FROM contributions WHERE sha256 = %s", (sha256,)):
-        return jsonify({"error": "this frame was already contributed"}), 409
-
-    from pathlib import Path
-    import os as _os
-    safe_name = secure_filename(f.filename or "frame.fits") or "frame.fits"
-    if not safe_name.lower().endswith((".fits", ".fit")):
-        safe_name += ".fits"
-    contrib_root = Path((_config.get("survey") or {})
-                        .get("contrib_dir", "cloud_data/contrib")).resolve()
-    dest_dir = (contrib_root / _os.path.basename(str(user["user_id"])) / today).resolve()
-    dest = (dest_dir / f"{sha256[:12]}_{safe_name}").resolve()
-    if contrib_root != dest.parent and contrib_root not in dest.parents:
-        return jsonify({"error": "invalid contribution path"}), 400
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(raw)
-
-    node_id = _ensure_contributor_node(user)
-    cid = db.execute(
-        "INSERT INTO contributions (user_id, node_id, filename, sha256, "
-        " size_bytes, status, wcs_present, stored_path, date_obs, created_at) "
-        "VALUES (%s,%s,%s,%s,%s,'pending',%s,%s,%s,%s)",
-        (user["user_id"], node_id, safe_name, sha256, len(raw),
-         1 if probe["wcs"] else 0, str(dest), probe.get("date_obs", ""),
-         _now()), returning_id=True)
-    logger.info("Contribution #%s queued: %s (%d KB) from member %s",
-                cid, safe_name, len(raw) // 1024, user["user_id"])
-    return jsonify({"ok": True, "contribution_id": cid, "status": "pending",
-                    "node_id": node_id})
-
-
-@app.route("/api/v1/me/contributions/batch-manifest", methods=["POST"])
-@auth.require_member
-def api_me_contribute_manifest(user):
-    """Archive dedup: a bulk uploader sends the sha256 list of an image folder
-    and learns which frames are new, so years of history upload without
-    re-sending anything the network already has (contributions.sha256 UNIQUE)."""
-    body = _json_body()
-    shas = body.get("sha256") or []
-    if not isinstance(shas, list) or not shas:
-        return jsonify({"error": "sha256 list required"}), 400
-    shas = [str(s).strip().lower() for s in shas[:5000] if str(s).strip()]
-    if not shas:
-        return jsonify({"error": "no valid sha256 values"}), 400
-    known = {r["sha256"] for r in db.query(
-        "SELECT sha256 FROM contributions WHERE sha256 = ANY(%s)", (shas,))}
-    new = [s for s in shas if s not in known]
-    return jsonify({"new": new, "known": sorted(known),
-                    "n_new": len(new), "n_known": len(known)})
 
 
 @app.route("/api/v1/me/discoveries", methods=["GET"])

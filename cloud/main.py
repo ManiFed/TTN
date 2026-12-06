@@ -22,8 +22,7 @@ from pathlib import Path
 
 import yaml
 
-from cloud import alerts, crossmatch, data_pipeline, db, gcn_events, ingest_worker, live, nights, registry, scheduler, scoring, survey, tuning
-from cloud.gcn_consumer import GCNConsumerService
+from cloud import alerts, crossmatch, data_pipeline, db, live, nights, registry, scheduler, scoring, survey
 from cloud.server import create_app
 
 logger = logging.getLogger("cloud.main")
@@ -72,11 +71,6 @@ def start_background_loops(config: dict) -> None:
     sched_cfg = config.get("scheduler", {})
     aavso_cfg = config.get("aavso", {})
 
-    # GCN is intentionally a dedicated long-lived Kafka consumer, not part of
-    # the hourly feed poller. Kafka commits provide reconnect recovery.
-    if (config.get("gcn") or {}).get("run_embedded", False):
-        GCNConsumerService(config).start()
-
     def ingest_and_rescore():
         result = alerts.ingest_all(config)
         if result["new"] > 0:
@@ -95,9 +89,6 @@ def start_background_loops(config: dict) -> None:
             (datetime.now(timezone.utc) - timedelta(days=7)).isoformat())
         data_pipeline.prune_raw_images(config)
         survey.prune_survey_measurements(config)
-        from cloud import moving_objects
-        moving_objects.prune_detections(config)
-        ingest_worker.prune_contrib_files(config)
         live.prune_dispatch_events()
         nights.generate_pending_summaries(config)
         registry.refresh_all_performance()
@@ -114,8 +105,8 @@ def start_background_loops(config: dict) -> None:
                 logger.error("reflow reconcile failed: %s", exc)
         if sched_cfg.get("chorus") or sched_cfg.get("chorus_shadow"):
             # CHORUS T0 + Ring 0: reliability ledger, target state, weather
-            # calibration, realization joins (best-effort, before tuning so
-            # the backtest gate sees fresh realizations).
+            # calibration, realization joins (best-effort, for the
+            # next plan).
             try:
                 from cloud.chorus import ledger as chorus_ledger
                 chorus_ledger.run_nightly(config)
@@ -126,16 +117,6 @@ def start_background_loops(config: dict) -> None:
             calibration.run_nightly(config)
         except Exception as exc:
             logger.error("calibration mesh maintenance failed: %s", exc)
-        tuning.run_nightly(config)
-        if sched_cfg.get("chorus") or sched_cfg.get("chorus_shadow"):
-            # Ring 2: backtest and apply/reject any pending structural class
-            # template proposals — fully autonomous, gated the same way
-            # Ring 1's scalar tuning already is.
-            try:
-                from cloud.chorus import ring2
-                ring2.run_pending(config)
-            except Exception as exc:
-                logger.error("CHORUS Ring 2 maintenance failed: %s", exc)
 
     _loop("alert-ingest",
           float(alerts_cfg.get("interval_minutes", 60)) * 60, ingest_and_rescore)
@@ -148,19 +129,6 @@ def start_background_loops(config: dict) -> None:
         crossmatch.run_pending(config)
         crossmatch.run_pending_retro(config)
     _loop("crossmatch", 300, crossmatch_pass)
-    _loop("event-maintenance", 60, gcn_events.expire_events)
-    def moving_objects_pass():
-        from cloud import moving_objects
-        moving_objects.link_tracklets(config)
-        moving_objects.link_arcs(config)
-        moving_objects.crossmatch_pending(config)
-        moving_objects.dispatch_due_followups(config)
-    _loop("moving-objects", 300, moving_objects_pass)
-    # Solving/extraction (ingest_worker.process_pending) does NOT run here —
-    # it needs the astrometry.net index volume, which only exists on the
-    # dedicated solver-worker service (run via `python -m cloud.ingest_worker`).
-    # Running it here would permanently fail any no-WCS contribution on first
-    # attempt, since solve-field isn't installed on the API host.
     if sched_cfg.get("reflow", False):
         from cloud.chorus import reflow
         _loop("reflow", float(sched_cfg.get("reflow_interval_s", 60)),

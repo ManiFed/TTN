@@ -1,5 +1,8 @@
 # CHORUS
 
+> **Note (2026-12-05):** parts of this document describe features that have since
+> been archived. See [docs/ARCHIVED_FEATURES.md](docs/ARCHIVED_FEATURES.md).
+
 **C**overage-kernel **H**ierarchical **O**ptimization for **R**eliability-weighted
 **U**tility of **S**amples — the successor to the composite-score →
 marginal-value-greedy → annealing pipeline in `cloud/scoring.py`,

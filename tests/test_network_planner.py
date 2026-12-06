@@ -204,7 +204,7 @@ class SequenceNodeTest(unittest.TestCase):
                          ["22:00", "23:00", "00:00", "01:00"])
 
 
-# ── Generalized AI tuning: param clamping safety ─────────────────────────────
+# ── Tunable parameter groups ─────────────────────────────
 
 class TuningParamsTest(unittest.TestCase):
     def test_canonical_fills_defaults(self):
@@ -213,31 +213,6 @@ class TuningParamsTest(unittest.TestCase):
                                        "slot_quality", "coordination", "chorus"})
         self.assertEqual(set(params["observability"]), set(tuning.OBS_KEYS))
         self.assertEqual(set(params["chorus"]), set(tuning.CHORUS_KEYS))
-
-    def test_weight_group_clamp_normalizes_and_bounds_step(self):
-        cur = dict(tuning.DEFAULT_OBS_WEIGHTS)
-        proposed = {k: (1.0 if k == "weather" else 0.0) for k in tuning.OBS_KEYS}
-        new = tuning._clamp_and_normalize(
-            cur, proposed, tuning.OBS_KEYS, tuning.DEFAULT_OBS_WEIGHTS, max_delta=0.05)
-        self.assertAlmostEqual(sum(new.values()), 1.0, places=3)
-        for k in tuning.OBS_KEYS:
-            self.assertLessEqual(abs(new[k] - cur[k]), 0.05 + 1e-6)
-
-    def test_coordination_clamp_respects_bounds_and_delta(self):
-        cur = dict(tuning.DEFAULT_COORD_PARAMS)
-        proposed = {k: 9999.0 for k in tuning.COORD_KEYS}   # absurd ask
-        new = tuning._clamp_scalars(cur, proposed, max_delta_coord=0.15)
-        for k in tuning.COORD_KEYS:
-            lo, hi = tuning.COORD_BOUNDS[k]
-            self.assertGreaterEqual(new[k], lo)
-            self.assertLessEqual(new[k], hi)
-            # never a giant jump in one run
-            cap = max(0.15 * abs(cur[k]), 0.15 * (hi - lo) * 0.1)
-            self.assertLessEqual(new[k] - cur[k], cap + 1e-6)
-
-    def test_no_churn_guard(self):
-        cur = tuning._canonical({})
-        self.assertFalse(tuning._params_material(cur, cur, 0.005))
 
 
 if __name__ == "__main__":

@@ -119,16 +119,6 @@ class ExposeFailFastTest(unittest.TestCase):
         self.assertIn('"frames_completed": 0', src)
         # Success path increments frames_completed
         self.assertIn('_sched_state["frames_completed"]', src)
-        # Cloud outcome must report the success counter, not current_frame
-        runner = inspect.getsource(dashboard._run_schedule_bg)
-        self.assertIn(
-            'frames_completed=int(_sched_state.get("frames_completed") or 0)',
-            runner,
-        )
-        self.assertNotIn(
-            'frames_completed=int(_sched_state.get("current_frame") or 0)',
-            runner,
-        )
 
     def test_camera_expose_failfast_on_idle_without_ready(self):
         import inspect

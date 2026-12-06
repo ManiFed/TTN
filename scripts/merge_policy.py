@@ -69,18 +69,12 @@ PROTECTED: tuple[tuple[str, str], ...] = (
                                   "legacy planner -- decides what the fleet observes"),
     ("cloud/chorus/*.py",         "CHORUS -- the live default scheduler (scheduler."
                                   "chorus: true) that decides what the fleet observes"),
-    ("cloud/tuning.py",           "applies Claude-proposed scoring weight changes "
-                                  "network-wide, gated by the counterfactual "
-                                  "backtest -- a bug here bypasses that gate"),
     ("cloud/transit_windows.py",  "timing windows for time-series targets"),
 
     # -- anything published outside this project ----------------------------
     ("src/aavso_submission.py",   "formats what is submitted to AAVSO under the "
                                   "network's obscode"),
     ("cloud/data_pipeline.py",    "assembles and submits AAVSO batches"),
-    ("cloud/mpc_report.py",       "formats what is submitted to the Minor "
-                                  "Planet Center"),
-
     # -- writes to a member's physical node without their direct action ------
     ("cloud/help_chat.py",        "queues config.yaml patches for a member's "
                                   "node from an LLM conversation -- the "

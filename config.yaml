@@ -41,11 +41,6 @@ cloud:
   realtime_url: https://api.thetelescope.net
   upload_images: false
   url: https://api.thetelescope.net
-autonomy:
-  enabled: false
-  public_keys: {}
-  outbox_max_bytes: 2147483648
-  max_bundle_storage_bytes: 21474836480
 commissioning:
   enabled: true
   interval_s: 10
