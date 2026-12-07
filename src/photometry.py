@@ -189,6 +189,20 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
     # callers can force a VSX name or AUID via photometry.target.name/auid
     # so VSP gets a real star id — issues #89 / #79).
     tgt_cfg = phot_cfg.get("target", {}) or {}
+    # A *standing* config target (left over from an earlier session, e.g. T CrB)
+    # must never hijack a frame whose header names a real, different object
+    # (issue #193). Only per-frame overrides (``_explicit``) or frames with an
+    # empty / placeholder OBJECT may use it.
+    _cfg_names = {str(tgt_cfg.get(k) or "").strip().casefold()
+                  for k in ("name", "auid")} - {""}
+    _hdr_obj = target_name.strip()
+    if (_cfg_names and not tgt_cfg.get("_explicit") and _hdr_obj
+            and not _hdr_obj.casefold().startswith("manual")
+            and _hdr_obj.casefold() not in _cfg_names):
+        logger.warning(
+            "Ignoring stale config photometry.target %r: FITS OBJECT=%r (issue #193)",
+            tgt_cfg.get("name") or tgt_cfg.get("auid"), _hdr_obj)
+        tgt_cfg = {}
     override_name = str(tgt_cfg.get("name") or "").strip()
     override_auid = str(tgt_cfg.get("auid") or "").strip()
     has_target_override = bool(override_name or override_auid)
