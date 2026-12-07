@@ -327,6 +327,19 @@ class HandoffConditionTest(unittest.TestCase):
         self.assertFalse(dash._tonight_allows_observing())
 
 
+class ImageHistoryEndpointTest(unittest.TestCase):
+    def test_limits_newest_first_and_omits_thumbnails_by_default(self):
+        history = [{"id": "old", "thumb": "old-png"}, {"id": "new", "thumb": "new-png"}]
+        with patch.object(dash, "_img_history", history):
+            client = dash.app.test_client()
+            response = client.get("/api/history?limit=1")
+            self.assertEqual(response.get_json(), {"images": [{"id": "new"}]})
+            response = client.get("/api/history?limit=1&include_thumbs=true")
+            self.assertEqual(response.get_json(), {"images": [history[-1]]})
+            self.assertEqual(client.get("/api/history?limit=0").get_json(), {"images": []})
+            self.assertEqual(client.get("/api/history?limit=-1").status_code, 400)
+
+
 if __name__ == "__main__":
     unittest.main()
 
