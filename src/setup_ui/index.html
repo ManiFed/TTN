@@ -109,7 +109,7 @@ h1:focus-visible{outline:none}
   <p>Close this any time.<br>Your place is kept.</p>
 </nav>
 <main>
-  <section data-step="0">
+  <section data-step="0" hidden>
     <span class="kicker">Your telescope</span>
     <h1 tabindex="-1">Bring your telescope home.</h1>
     <div class="guide">
@@ -214,7 +214,7 @@ h1:focus-visible{outline:none}
   function win(inner){return '<div class="mock win"><div class="tb"><i></i><i></i><i></i></div><div class="bd">'+inner+'</div></div>'}
   function claudeFrames(){
     var a=AS[current()||'claude'];
-    return [
+    var all=[
     {t:'Get Claude or ChatGPT.',d:'Either one works, and both are free to download. Open it and sign in. This page notices when it’s there.',
      m:win('<b>Pick one</b>Claude · ChatGPT<br><span class="fake go">Download'+R+'</span>'),
      act:'<a class="button" href="'+AS.claude.url+'" target="_blank" rel="noopener">Download Claude</a> <a class="button quietlink" href="'+AS.chatgpt.url+'" target="_blank" rel="noopener">Download ChatGPT</a>'},
@@ -223,7 +223,11 @@ h1:focus-visible{outline:none}
      act:'<button id="restart">Restart '+a.name+' for me</button><span id="byHand" hidden>Press ⌘Q in '+a.name+', then open it again.</span>'},
     {t:'Allow telescope-net.',d:a.name+' will ask before it uses your telescope. Read the request, then press Allow.',
      m:win('<b>Allow telescope-net?</b>'+a.name+' wants to use your telescope.<br><span class="fake">Deny</span> <span class="fake go">Allow'+R+'</span>')}
-  ]}
+    ];
+    // Already installed: don't make them step past a download screen.
+    return current()?all.slice(1):all;
+  }
+  function restartIndex(){return current()?0:1}
   var guides={0:{frames:SCOPE_FRAMES,i:0,pre:'g0'},2:{frames:null,i:0,pre:'g2'}};
 
   function render(n){
@@ -260,7 +264,7 @@ h1:focus-visible{outline:none}
     var r=$('restart'); if(!r) return;
     r.textContent=ok?who()+' restarted':'Restart '+who()+' for me';
     $('byHand').hidden=ok;
-    if(ok) setTimeout(function(){if(step===2&&guides[2].i===1) go(2,1)},900);
+    if(ok) setTimeout(function(){if(step===2&&guides[2].i===restartIndex()) go(2,1)},900);
   };
 
   function show(n){
@@ -316,32 +320,33 @@ h1:focus-visible{outline:none}
     var changed=as.claude!==have.claude||as.chatgpt!==have.chatgpt;
     have=as;
     var cur=current();
-    status($('claude'), cur?'ok':'', cur?AS[cur].name+' is installed on this Mac.':'Waiting for Claude or ChatGPT to be installed…');
+    status($('claude'), cur?'ok':'', cur?'Found '+AS[cur].name+' on this Mac.':'Looking for Claude or ChatGPT on this Mac…');
     var sw=$('switch'), both=as.claude&&as.chatgpt;
     sw.hidden=!both;
     if(both&&sw.dataset.cur!==cur){
       sw.dataset.cur=cur; sw.textContent='';
       ['claude','chatgpt'].forEach(function(k){
         var b=document.createElement('button'); b.type='button'; b.className='quiet'; b.style.margin='0';
-        b.textContent=(k===cur?'✓ ':'')+AS[k].name;
+        b.textContent=(k===cur?'✓ Use ':'Use ')+AS[k].name;
         b.onclick=function(){chosen=k; paint(last); render(2)};
         sw.appendChild(b);
       });
     }
     var r=$('restart'); if(r) r.disabled=!cur;
-    if(changed&&step===2) render(2);
+    if(changed&&step===2){guides[2].i=0; render(2)}
     $('g2next').disabled=!current();
   }
   function apply(s){
     var first=!last; last=s;
     if(first){
       if(s.location.latitude!=null){$('lat').value=s.location.latitude;$('lon').value=s.location.longitude}
+      paint(s);
+      guides[2].i=0;
       show(s.linked?2:0);
     }
     paint(s);
     // The page moves on by itself as soon as the thing it asked for happens.
     if(step===0&&s.telescope.connected&&!advanced){advanced=true;setTimeout(function(){if(step===0)show(1)},1200)}
-    if(step===2&&current()&&guides[2].i===0) go(2,1);
   }
   function tick(){
     return fetch('/api/setup/status').then(function(r){if(!r.ok) throw new Error(); return r.json()}).then(apply)
