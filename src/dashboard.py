@@ -6298,35 +6298,76 @@ def api_photometry_enqueue():
     return jsonify(out)
 
 
+_fits_header_cache: dict = {}  # path -> (mtime, size, object, date_obs)
+
+
+def _fits_header_info(path: str, stat) -> tuple:
+    """OBJECT / DATE-OBS for a FITS file, cached by (mtime, size)."""
+    cached = _fits_header_cache.get(path)
+    if cached and cached[0] == stat.st_mtime and cached[1] == stat.st_size:
+        return cached[2], cached[3]
+    obj = date_obs = ""
+    try:
+        from astropy.io import fits as _fits
+        with _fits.open(path, memmap=False, ignore_missing_simple=True) as hdul:
+            obj      = str(hdul[0].header.get("OBJECT", ""))
+            date_obs = str(hdul[0].header.get("DATE-OBS", ""))
+    except Exception:
+        pass
+    _fits_header_cache[path] = (stat.st_mtime, stat.st_size, obj, date_obs)
+    return obj, date_obs
+
+
 @app.route("/api/fits/list")
 def api_fits_list():
+    """FITS frames on disk, newest first.
+
+    Query params: ``limit`` (default 100, max 1000), ``date`` (exact date
+    folder name), ``object`` (case-insensitive substring of OBJECT). Headers
+    are only opened for files that survive the cheap filters, are cached, and
+    scanning stops once ``limit`` matches are found.
+    """
+    raw_limit = request.args.get("limit")
+    limit = request.args.get("limit", default=100, type=int)
+    if raw_limit is not None and (limit is None or limit < 0):
+        return jsonify({"error": "limit must be a non-negative integer"}), 400
+    limit = min(limit, 1000)
+    date_filter = (request.args.get("date") or "").strip()
+    obj_filter  = (request.args.get("object") or "").strip().lower()
+
     cfg        = _load_config()
     export_dir = cfg.get("photometry", {}).get("fits_export", {}).get("export_dir", "fits_export")
     files = []
-    if os.path.isdir(export_dir):
-        for date_dir in sorted(os.scandir(export_dir), key=lambda e: e.name, reverse=True):
-            if not date_dir.is_dir():
+    truncated = False
+    if os.path.isdir(export_dir) and limit > 0:
+        date_dirs = sorted(
+            (e for e in os.scandir(export_dir) if e.is_dir()),
+            key=lambda e: e.name, reverse=True,
+        )
+        for date_dir in date_dirs:
+            if date_filter and date_dir.name != date_filter:
                 continue
             for entry in sorted(os.scandir(date_dir.path), key=lambda e: e.name, reverse=True):
                 if not entry.name.lower().endswith((".fits", ".fit")):
                     continue
-                obj = date_obs = ""
-                try:
-                    from astropy.io import fits as _fits
-                    with _fits.open(entry.path, memmap=False, ignore_missing_simple=True) as hdul:
-                        obj      = str(hdul[0].header.get("OBJECT", ""))
-                        date_obs = str(hdul[0].header.get("DATE-OBS", ""))
-                except Exception:
-                    pass
+                stat = entry.stat()
+                obj, date_obs = _fits_header_info(entry.path, stat)
+                if obj_filter and obj_filter not in obj.lower():
+                    continue
+                if len(files) >= limit:
+                    truncated = True
+                    break
                 files.append({
                     "filename": entry.name,
                     "date":     date_dir.name,
-                    "size_kb":  round(entry.stat().st_size / 1024, 1),
+                    "size_kb":  round(stat.st_size / 1024, 1),
                     "object":   obj,
                     "date_obs": date_obs,
                     "path":     os.path.relpath(entry.path),
                 })
-    return jsonify({"files": files})
+            if truncated:
+                break
+    return jsonify({"files": files, "count": len(files), "truncated": truncated})
 
 
 @app.route("/api/fits/download/<path:filename>")

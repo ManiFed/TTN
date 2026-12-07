@@ -1011,6 +1011,12 @@ def _eligible_interrupt_nodes(target: dict, min_score: float = 0.35) -> list[str
 
 @app.route("/api/v1/targets", methods=["GET"])
 def api_targets():
+    raw_limit = request.args.get("limit")
+    limit = request.args.get("limit", default=200, type=int)
+    if raw_limit is not None and (limit is None or limit < 0):
+        return jsonify({"error": "limit must be a non-negative integer"}), 400
+    limit = min(limit, 200)
+    fields = [f.strip() for f in (request.args.get("fields") or "").split(",") if f.strip()]
     rows = db.query(
         """SELECT t.*, MAX(s.total) AS best_score,
                   COUNT(DISTINCT m.id) AS n_measurements
@@ -1018,7 +1024,7 @@ def api_targets():
            LEFT JOIN scores s ON s.target_id = t.target_id
            LEFT JOIN measurements m ON m.target_name = t.name
            WHERE t.active = 1
-           GROUP BY t.target_id ORDER BY best_score DESC LIMIT 200""")
+           GROUP BY t.target_id ORDER BY best_score DESC LIMIT %s""", (limit,))
     target_ids = [r["target_id"] for r in rows]
     # One query for every row's top-scoring node instead of one query per row —
     # the per-row version turned this endpoint into up to 200 sequential DB
@@ -1039,6 +1045,9 @@ def api_targets():
         comp = db.loads(best.get("components"), {})
         r["best_node_id"] = best.get("node_id", "")
         r["score_explanation"] = comp.get("explanation", {})
+    if fields:
+        keep = set(fields) | {"target_id"}
+        rows = [{k: v for k, v in r.items() if k in keep} for r in rows]
     return jsonify({"targets": rows})
 
 
