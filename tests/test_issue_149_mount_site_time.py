@@ -234,10 +234,12 @@ class DashboardWiringTest(unittest.TestCase):
                "devices": {"telescope": {"enabled": True, "device_number": 0}}}
         with patch.object(dash, "_load_config", return_value=cfg), \
              patch.object(dash, "Telescope", return_value=self.tel), \
+             patch.object(dash, "Focuser", return_value=MagicMock()), \
+             patch.object(dash, "FilterWheel", return_value=MagicMock()), \
              patch.object(dash, "_safety_mgr", None), \
              patch("alpaca.discovery._fetch_device_info", return_value={}), \
              patch.object(dash, "_tel", None), patch.object(dash, "_cam", None), \
-             patch.object(dash, "_foc", None), patch.object(dash, "_cover", None):
+             patch.object(dash, "_foc", None), patch.object(dash, "_wheel", None), patch.object(dash, "_cover", None):
             try:
                 dash._do_connect("172.22.6.32", 32323)
             except Exception:
@@ -307,7 +309,7 @@ class DashboardWiringTest(unittest.TestCase):
              patch.object(dash, "_safety_mgr", None):
             response = self.client.post("/api/slew", json={"mode": "altaz", "alt": 60, "az": 90})
         self.assertEqual(response.status_code, 409)
-        self.assertTrue(response.get_json()["retryable"])
+        self.assertIn("already slewing", response.get_json()["error"])
         self.tel.begin_slew.assert_not_called()
 
     def test_sync_after_tracking_on_only(self):

@@ -139,6 +139,23 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
         logger.error("Cannot open FITS %s: %s", fits_path, exc)
         return None, _rejection("load", "fits_unreadable", str(exc), fits_path)
 
+    # The frame's own FILTER header (schedule item or selected wheel slot)
+    # outranks the node-wide default, so a filter change is never reported
+    # under the configured band.
+    hdr_filter = str(header.get("FILTER") or "").strip()
+    if hdr_filter:
+        from src.calibration_identity import resolve_band
+        _resolved = resolve_band(phot_cfg, hdr_filter)
+        if _resolved is None:
+            msg = (f"frame FILTER '{hdr_filter}' has no comparison-star "
+                   f"calibration (configured band '{filter_name}'); add it to "
+                   "photometry.filter_bands to measure it")
+            logger.error("%s: %s", os.path.basename(fits_path), msg)
+            return None, _rejection("frame", "unsupported_filter", msg, fits_path,
+                                str(header.get("OBJECT", "")).strip(),
+                                filter=hdr_filter)
+        filter_name = _resolved[0][:8]
+
     if data is None or data.size == 0:
         logger.error("FITS file has no image data: %s", fits_path)
         return None, _rejection("load", "no_image_data",
@@ -809,6 +826,7 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
         "instrumental_magnitude": round(target_instr, 5),
         "uncertainty":      round(uncertainty, 4),
         "filter":           filter_name,
+        "physical_filter": hdr_filter or None,
         "airmass":          round(airmass, 3) if airmass is not None else None,
         "fwhm":             round(fwhm_px, 2),
         "snr":              round(snr, 1),
@@ -3117,7 +3135,15 @@ def run_survey_pipeline(fits_path: str, config: dict) -> Optional[dict]:
     # header outranks the node-level default.
     hdr_filter = str(header.get("FILTER") or "").strip()
     if hdr_filter:
-        filter_name = hdr_filter[:8]
+        from src.calibration_identity import resolve_band
+        _resolved = resolve_band(phot_cfg, hdr_filter)
+        if _resolved is None:
+            msg = (f"frame FILTER '{hdr_filter}' has no comparison-star "
+                   f"calibration (configured band '{filter_name}'); add it to "
+                   "photometry.filter_bands to measure it")
+            logger.error("%s: %s", os.path.basename(fits_path), msg)
+            return None
+        filter_name = _resolved[0][:8]
 
     fwhm_px = _estimate_fwhm(data, fallback_px=float(phot_cfg.get("fwhm_fallback_px", 4.0)))
     from astropy.stats import sigma_clipped_stats as _scs
@@ -3171,6 +3197,7 @@ def run_survey_pipeline(fits_path: str, config: dict) -> Optional[dict]:
         "node_id":         node_id,
         "bjd":             round(bjd, 6),
         "filter":          filter_name,
+        "physical_filter": hdr_filter or None,
         "center_ra":       round(center_ra, 5),
         "center_dec":      round(center_dec, 5),
         "zero_point":      round(zero_point, 3),

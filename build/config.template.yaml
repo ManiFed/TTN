@@ -17,6 +17,7 @@ devices:
   camera:
     enabled: true
     device_number: 0
+  # focuser and filterwheel are detected at connect time; enabled is ignored
   focuser:
     enabled: false
     device_number: 0

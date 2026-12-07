@@ -54,6 +54,7 @@ devices:
   filterwheel:
     device_number: 0
     enabled: false
+  # focuser and filterwheel are detected at connect time; enabled is ignored
   focuser:
     device_number: 0
     enabled: false

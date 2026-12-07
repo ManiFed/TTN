@@ -41,6 +41,7 @@ from alpaca.safety_manager import SafetyManager
 from alpaca.telescope import Telescope
 from alpaca.camera import Camera, ExposureCancelled
 from alpaca.focuser import Focuser
+from alpaca.filterwheel import FilterWheel
 from alpaca.autofocus import autofocus_device, AutofocusCancelled, AutofocusError
 from alpaca.covercalibrator import CoverCalibrator
 from src.blank_frame import inspect_frame
@@ -135,11 +136,21 @@ _state: dict[str, Any] = {
     },
     "focuser": {
         "enabled":   False,
+        "supported": None,       # False: no such device; None: not probed/unknown
         "connected": False,
         "error":     None,
         "position":  None,
         "moving":    False,
         "autofocus_running": False,
+    },
+    "filterwheel": {
+        "enabled":   False,
+        "supported": None,
+        "connected": False,
+        "error":     None,
+        "position":  None,       # 0-based slot, -1 while rotating
+        "name":      None,
+        "names":     [],
     },
     "cover": {
         "enabled":   False,
@@ -1349,6 +1360,7 @@ _tel:   Optional[Telescope]        = None
 _cam:   Optional[Camera]           = None
 _cover: Optional[CoverCalibrator]  = None
 _foc:   Optional[Focuser]          = None
+_wheel: Optional[FilterWheel]      = None
 _last_image_b64: Optional[str] = None
 _last_image_lock = threading.Lock()
 
@@ -1418,6 +1430,17 @@ def _record_blank_frame(report: Optional[dict], fits_path: str = "",
         logger.error("%s (median %s, p99.9 %s, %d stars)", report["message"],
                      report["median"], report["p999"], report["star_count"])
         _telemetry.event("blank_frame", severity="warning", detail=report)
+
+
+def _selected_filter_name() -> str:
+    """Physical filter in the beam: the running schedule item's, else the wheel's."""
+    with _sched_lock:
+        if _sched_state.get("running"):
+            name = str(_sched_state.get("current_filter") or "")
+            if name:
+                return name
+    with _state_lock:
+        return str(_state["filterwheel"].get("name") or "")
 
 
 def _capture_image(fits_path: Optional[str] = None,
@@ -1517,8 +1540,9 @@ def _capture_image(fits_path: Optional[str] = None,
                 object_name = (target or sched_target or "").strip()
                 if object_name:
                     hdr["OBJECT"] = object_name[:68]
+                filt = filt or _selected_filter_name()
                 if filt:
-                    hdr["FILTER"] = filt[:8]
+                    hdr["FILTER"] = filt[:68]
                 if item_id:
                     hdr["BSITEM"] = item_id[:68]
                 hdu = _fits.PrimaryHDU(data=sci.astype(np.float32), header=hdr)
@@ -1530,9 +1554,7 @@ def _capture_image(fits_path: Optional[str] = None,
                 logger.error(message)
                 raise FitsWriteError(message) from exc
 
-        with _sched_lock:
-            filter_name = (str(_sched_state.get("current_filter") or "")
-                           if _sched_state.get("running") else "")
+        filter_name = _selected_filter_name()
         from src.telescope_specs import camera_number
         _record_blank_frame(
             inspect_frame(arr_raw, exposure_s=exp_dur,
@@ -2187,12 +2209,13 @@ def _run_survey_only(fits_path: str, cfg: dict) -> None:
                 len(sources), result.get("fits_file"))
     if _cloud is not None and sources:
         from src.calibration_identity import (response_descriptor, response_family,
-                                              response_fingerprint)
+                                              response_fingerprint, with_filter)
+        fcfg = with_filter(cfg, result.get("physical_filter") or result.get("filter"))
         result["response_fingerprint"] = response_fingerprint(
-            cfg, str(getattr(_cloud, "_node_id", "") or ""))
-        result["response_family"] = response_family(cfg)
+            fcfg, str(getattr(_cloud, "_node_id", "") or ""))
+        result["response_family"] = response_family(fcfg)
         result["response_descriptor"] = response_descriptor(
-            cfg, str(getattr(_cloud, "_node_id", "") or ""))
+            fcfg, str(getattr(_cloud, "_node_id", "") or ""))
         result["gain"] = (cfg.get("photometry") or {}).get("gain")
         result["binning"] = (cfg.get("camera") or {}).get("binning", 1)
         result["_raw_fits_path"] = str(fits_path)
@@ -2363,9 +2386,10 @@ def _run_photometry_bg(fits_path: str, target_name: str | None = None,
                 if _cloud is not None and sub.get("file_path"):
                     _cloud.upload_aavso_txt(sub["file_path"])
             if _cloud is not None:
-                from src.calibration_identity import response_fingerprint
+                from src.calibration_identity import response_fingerprint, with_filter
+                fcfg = with_filter(cfg, result.get("physical_filter") or result.get("filter"))
                 result["response_fingerprint"] = response_fingerprint(
-                    cfg, str(getattr(_cloud, "_node_id", "") or ""))
+                    fcfg, str(getattr(_cloud, "_node_id", "") or ""))
                 _cloud.submit_measurement(
                     result, conditions=_cloud_conditions(), fits_path=fits_path)
                 if survey_sources:
@@ -2385,10 +2409,10 @@ def _run_photometry_bg(fits_path: str, target_name: str | None = None,
                             "processing_mode": "survey",
                             "_raw_fits_path": str(fits_path),
                             "response_fingerprint": response_fingerprint(
-                                cfg, str(getattr(_cloud, "_node_id", "") or "")),
-                            "response_family": response_family(cfg),
+                                fcfg, str(getattr(_cloud, "_node_id", "") or "")),
+                            "response_family": response_family(fcfg),
                             "response_descriptor": response_descriptor(
-                                cfg, str(getattr(_cloud, "_node_id", "") or "")),
+                                fcfg, str(getattr(_cloud, "_node_id", "") or "")),
                             "gain": (cfg.get("photometry") or {}).get("gain"),
                             "binning": (cfg.get("camera") or {}).get("binning", 1),
                         },
@@ -3210,6 +3234,7 @@ def _run_stacking_bg(
     global _stacker, _stack_preview_b64
 
     stacker = LiveStacker()
+    stacker.filter_name = None  # read under _device_lock at the first frame
     with _stack_lock:
         _stacker = stacker
         _stack_preview_b64 = None
@@ -3242,6 +3267,9 @@ def _run_stacking_bg(
                 break
             try:
                 with _device_lock:
+                    # Under the lock, any filter move has finished.
+                    if stacker.filter_name is None:
+                        stacker.filter_name = _selected_filter_name()
                     _cam.expose(exposure_s, readout_timeout=60.0, cancel_check=_cancelled)
                     img = _cam.image_array()
             except ExposureCancelled:
@@ -4874,6 +4902,102 @@ def _read_arm_state():
     return state
 
 
+def _connect_optional(key, cls, host, port, devices, api_ver):
+    """Probe an optional device, recording supported/connected/error in status."""
+    num = (devices.get(key) or {}).get("device_number", 0)
+    label = "filter wheel" if key == "filterwheel" else key
+    device, supported, error = None, True, None
+    try:
+        device = cls(host, port, num, api_ver)
+        device.connect()
+    except Exception as exc:
+        logger.warning("No %s available: %s", label, exc)
+        device = None
+        supported = False if _cover_is_unsupported(exc) else None
+        reason = _cover_failure_reason(exc)
+        error = (f"This telescope does not offer a {label}: {reason}"
+                 if supported is False
+                 else f"Could not connect to the {label}: {reason}")
+    with _state_lock:
+        _state[key].update(enabled=device is not None, supported=supported,
+                           connected=device is not None, error=error,
+                           position=None)
+        if key == "filterwheel":
+            _state[key].update(name=None, names=[])
+    return device
+
+
+def _read_filter_wheel() -> None:
+    """Refresh the filter wheel position and slot names in status."""
+    wheel = _wheel
+    if wheel is None:
+        return
+    try:
+        names = wheel.filter_names()
+        position = wheel.position()
+    except Exception as exc:
+        logger.warning("Could not read the filter wheel: %s", exc)
+        with _state_lock:
+            _state["filterwheel"].update(
+                position=None, name=None,
+                error=f"Could not read the filter wheel: {_cover_failure_reason(exc)}")
+        return
+    with _state_lock:
+        _state["filterwheel"].update(
+            error=None, names=names, position=position,
+            name=names[position] if 0 <= position < len(names) else None)
+
+
+@app.route("/api/filter", methods=["GET"])
+def api_filter_get():
+    _read_filter_wheel()
+    with _state_lock:
+        return jsonify(dict(_state["filterwheel"]))
+
+
+@app.route("/api/filter", methods=["POST"])
+def api_filter_set():
+    wheel = _wheel
+    if wheel is None:
+        with _state_lock:
+            reason = _state["filterwheel"]["error"]
+        return jsonify({"error": reason or "Filter wheel not connected — "
+                                           "connect to the telescope first"}), 400
+    name = str((request.get_json(silent=True) or {}).get("name") or "").strip()
+    _read_filter_wheel()
+    with _state_lock:
+        names = list(_state["filterwheel"]["names"])
+    if name.lower() not in [n.lower() for n in names]:
+        return jsonify({"error": "Unknown filter name", "names": names}), 400
+
+    # A filter change mid-exposure or mid-run would silently change the band.
+    with _sched_lock:
+        busy = bool(_sched_state.get("running"))
+    with _scan_lock:
+        busy = busy or _scan_state["running"]
+    with _focus_lock:
+        busy = busy or _focus_state["running"]
+    # Live stacking drops _device_lock between frames; one coadd, one filter.
+    with _stack_lock:
+        busy = busy or bool(_stack_state.get("running"))
+    busy = busy or _manual_expose_owns_camera() or _science_capture_active()
+    if busy or not _device_lock.acquire(blocking=False):
+        return jsonify({"error": "Telescope is busy — wait for the current "
+                                 "exposure or run to finish"}), 409
+    try:
+        wheel.set_position_by_name(name)
+    except Exception as exc:
+        logger.error("Filter change failed: %s", exc)
+        return jsonify({"error": "Filter change failed: "
+                                 f"{_cover_failure_reason(exc)}"}), 502
+    finally:
+        # Publish the settled name before a waiting capture can read it.
+        _read_filter_wheel()
+        _device_lock.release()
+    with _state_lock:
+        return jsonify({"ok": True, **_state["filterwheel"]})
+
+
 @app.route("/api/connect", methods=["POST"])
 def api_connect():
     data    = request.get_json(force=True) or {}
@@ -4895,13 +5019,13 @@ def api_connect():
 
 
 def _do_connect(host: str, port: int, set_as_default: bool = False) -> tuple[dict, int]:
-    """Connect telescope/camera/focuser/cover at *host:port*.
+    """Connect telescope/camera/focuser/filter wheel/cover at *host:port*.
 
     Shared by the /api/connect route and the headless NodeSupervisor
     reconnect path, so a service restart at 2 a.m. re-establishes devices
     without anyone opening the browser dashboard.
     """
-    global _tel, _cam, _cover, _foc, _manual_disconnect
+    global _tel, _cam, _cover, _foc, _wheel, _manual_disconnect
     _manual_disconnect = False
     cfg     = _load_config()
     api_ver = cfg.get("alpaca", {}).get("api_version", 1)
@@ -4973,19 +5097,19 @@ def _do_connect(host: str, port: int, set_as_default: bool = False) -> tuple[dic
                 _state["camera"].update(connected=False, error=friendly)
             _cam = None
 
-    if devices.get("focuser", {}).get("enabled", False):
-        num = devices["focuser"].get("device_number", 0)
+    # Focuser and filter wheel are probed whatever config.yaml says: shipped
+    # configs had them disabled, which left autofocus unusable (issue #201).
+    _foc = _connect_optional("focuser", Focuser, host, port, devices, api_ver)
+    _wheel = _connect_optional("filterwheel", FilterWheel, host, port, devices, api_ver)
+    if _foc is not None:
         try:
-            _foc = Focuser(host, port, num, api_ver)
-            _foc.connect()
+            position = _foc.position()
             with _state_lock:
-                _state["focuser"].update(enabled=True, connected=True, error=None,
-                                         position=_foc.position())
+                _state["focuser"]["position"] = position
         except Exception as exc:
-            logger.warning("Focuser connect failed (autofocus unavailable): %s", exc)
-            with _state_lock:
-                _state["focuser"]["error"] = _friendly_conn_error("focuser", host, port, exc)
-            _foc = None
+            logger.warning("Could not read the focuser position: %s", exc)
+    if _wheel is not None:
+        _read_filter_wheel()
 
     cover_enabled = bool(devices.get("covercalibrator", {}).get("enabled", False))
     _cover = None
@@ -5169,11 +5293,9 @@ def _revive_image_watcher() -> bool:
 
 @app.route("/api/disconnect", methods=["POST"])
 def api_disconnect():
-    global _tel, _cam, _cover, _foc, _manual_disconnect
+    global _tel, _cam, _cover, _foc, _wheel, _manual_disconnect
     _manual_disconnect = True
     # Wait for any in-flight camera reconnect/capture before releasing devices.
-    # The reconnect path checks _manual_disconnect again before publishing its
-    # candidate, and this lock ensures a late candidate cannot outlive disconnect.
     with _device_lock:
         with _state_lock:
             _server = _state.get("server") or {}
@@ -5185,6 +5307,8 @@ def api_disconnect():
             _state["telescope"]["connected"] = False
             _state["camera"]["connected"] = False
             _state["focuser"]["connected"] = False
+            _state["filterwheel"].update(connected=False, supported=None, error=None,
+                                         position=None, name=None, names=[])
             _state["server"] = None
         try:
             if _tel is not None:
@@ -5202,6 +5326,11 @@ def api_disconnect():
         except Exception:
             pass
         try:
+            if _wheel is not None:
+                _wheel.disconnect()
+        except Exception:
+            pass
+        try:
             if _cover is not None:
                 _cover.disconnect()
         except Exception:
@@ -5210,17 +5339,18 @@ def api_disconnect():
         _cam   = None
         _cover = None
         _foc   = None
+        _wheel = None
         with _state_lock:
             _state["telescope"]["arm_state"] = None
             _state["telescope"]["arm_busy"]  = False
             _state["cover"].update(connected=False, error=None)
-        if _disc_host:
-            logger.info("Disconnected from %s:%s", _disc_host, _disc_port)
-        else:
-            logger.info("Disconnected from ALPACA server")
-        if _cloud is not None:
-            _cloud.request_heartbeat()
-        return jsonify({"ok": True})
+    if _disc_host:
+        logger.info("Disconnected from %s:%s", _disc_host, _disc_port)
+    else:
+        logger.info("Disconnected from ALPACA server")
+    if _cloud is not None:
+        _cloud.request_heartbeat()
+    return jsonify({"ok": True})
 
 
 @app.route("/api/telescope/unpark", methods=["POST"])
@@ -6686,8 +6816,10 @@ def api_horizon_scan_status():
 @app.route("/api/focus/auto", methods=["POST"])
 def api_autofocus_start():
     if _foc is None:
-        return jsonify({"error": "Focuser not connected — enable devices.focuser "
-                                 "in config.yaml and reconnect"}), 400
+        with _state_lock:
+            reason = _state["focuser"]["error"]
+        return jsonify({"error": reason or "Focuser not connected — connect to "
+                                           "the telescope first"}), 400
     if _cam is None:
         return jsonify({"error": "Camera not connected — autofocus needs it to "
                                  "measure star sharpness"}), 400
@@ -6875,6 +7007,10 @@ def _export_live_stack_science(
         logger.error("Coadd export path escaped fits_export dir: %s", out_path)
         return None
     cards = dict(header_cards or {})
+    # The filter the subs were shot through, not whatever is selected now.
+    _flt = getattr(stacker, "filter_name", None)
+    if _flt:
+        cards.setdefault("FILTER", _flt[:68])
     from src.telescope_specs import camera_number
     full_scale = camera_number(_cam, "maxadu")
     if full_scale:
