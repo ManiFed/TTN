@@ -244,7 +244,10 @@ def fetch_astronomy_weather(lat: float, lon: float) -> Optional[dict]:
         for entry in dataseries:
             offset_h = int(entry.get("timepoint", 0))
             times.append(init_dt + timedelta(hours=offset_h))
-            cloud.append(int(entry.get("cloudcover", 9)))   # 1..9 in ASTRO, scale differs
+            try:
+                cloud.append(int(entry.get("cloudcover")))
+            except (TypeError, ValueError, OverflowError):
+                cloud.append(None)
             seeing.append(int(entry.get("seeing", 5)))
             transp.append(int(entry.get("transparency", 5)))
             li.append(float(entry.get("lifted_index", 0)))
@@ -256,7 +259,7 @@ def fetch_astronomy_weather(lat: float, lon: float) -> Optional[dict]:
         # 7timer cloudcover: 1=0-6%, 2=6-19%, … 9=94-100%
         # Map to midpoint percentages
         _cloud_mid = {1: 3, 2: 13, 3: 25, 4: 44, 5: 56, 6: 69, 7: 75, 8: 88, 9: 97}
-        cloud_pct = [_cloud_mid.get(c, 50) for c in cloud]
+        cloud_pct = [_cloud_mid.get(c) for c in cloud]
 
         forecast = {
             "times":        times,
@@ -312,15 +315,26 @@ def transparency_score_at(forecast: Optional[dict], when_utc: datetime) -> Optio
 
 def astro_cloud_cover_at(forecast: Optional[dict], when_utc: datetime) -> Optional[float]:
     """Cloud cover fraction 0..1 from 7timer ASTRO at the nearest slot."""
+    sample = astro_cloud_sample(forecast, when_utc)
+    return sample[1] if sample else None
+
+
+def astro_cloud_sample(forecast: Optional[dict], when_utc: datetime) -> Optional[tuple[datetime, float]]:
+    """Nearest usable 7timer cloud reading with its forecast timestamp."""
     if not forecast or not forecast.get("cloud_cover"):
         return None
     i = _nearest_astro_index(forecast, when_utc)
     if i is None:
         return None
+    return _cloud_sample(forecast, i, forecast["times"][i])
+
+
+def _cloud_sample(forecast: dict, index: int, slot: datetime) -> Optional[tuple[datetime, float]]:
     try:
-        return float(forecast["cloud_cover"][i]) / 100.0
-    except (IndexError, TypeError, ValueError):
+        cover = float(forecast["cloud_cover"][index]) / 100.0
+    except (KeyError, IndexError, TypeError, ValueError):
         return None
+    return (slot, cover) if 0 <= cover <= 1 else None
 
 
 def astro_precip_at(forecast: Optional[dict], when_utc: datetime) -> Optional[str]:
@@ -384,24 +398,29 @@ def fetch_weather(lat: float, lon: float) -> Optional[dict]:
 
 def cloud_cover_at(forecast: Optional[dict], when_utc: datetime) -> Optional[float]:
     """Cloud cover fraction 0..1 at the forecast hour nearest `when_utc`."""
+    sample = hourly_cloud_sample(forecast, when_utc)
+    return sample[1] if sample else None
+
+
+def hourly_cloud_sample(forecast: Optional[dict], when_utc: datetime) -> Optional[tuple[datetime, float]]:
+    """Nearest usable Open-Meteo cloud reading with its forecast timestamp."""
     if not forecast or not forecast.get("times"):
         return None
-    target = when_utc.replace(tzinfo=None)
-    best_i, best_dt = None, None
+    target = when_utc.replace(tzinfo=timezone.utc) if when_utc.tzinfo is None else when_utc
+    best_i, best_slot, best_dt = None, None, None
     for i, t in enumerate(forecast["times"]):
         try:
             ft = datetime.fromisoformat(t)
-        except ValueError:
+        except (TypeError, ValueError):
             continue
+        if ft.tzinfo is None:
+            ft = ft.replace(tzinfo=timezone.utc)
         d = abs((ft - target).total_seconds())
         if best_dt is None or d < best_dt:
-            best_i, best_dt = i, d
+            best_i, best_slot, best_dt = i, ft, d
     if best_i is None or best_dt is None or best_dt > 7200:
         return None
-    try:
-        return float(forecast["cloud_cover"][best_i]) / 100.0
-    except (IndexError, TypeError, ValueError):
-        return None
+    return _cloud_sample(forecast, best_i, best_slot)
 
 
 # ── Astronomy helpers (astropy) ────────────────────────────────────────────────
