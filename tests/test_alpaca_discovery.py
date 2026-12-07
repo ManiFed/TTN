@@ -7,8 +7,9 @@ keeps a reconnect from ever treating one of those as the telescope.
 """
 
 import unittest
+from unittest.mock import call, patch
 
-from alpaca.discovery import is_verified_seestar
+from alpaca.discovery import discover_servers, is_verified_seestar
 
 
 class IsVerifiedSeestarTest(unittest.TestCase):
@@ -47,6 +48,47 @@ class IsVerifiedSeestarTest(unittest.TestCase):
         # its string but is clearly NINA must still be rejected -- reject
         # patterns take priority over accept patterns.
         self.assertFalse(is_verified_seestar("N.I.N.A. (Seestar profile)"))
+
+
+class DiscoverKnownServersTest(unittest.TestCase):
+    @patch("alpaca.discovery._fetch_device_info")
+    @patch("alpaca.discovery.socket.socket")
+    def test_connected_server_is_returned_without_udp_reply(self, socket, fetch_info):
+        socket.return_value.__enter__.return_value.recvfrom.side_effect = TimeoutError
+        fetch_info.return_value = {"device_name": "Seestar S50", "serial": "S50-1"}
+        server = {"address": "192.168.1.10", "port": 32323}
+
+        self.assertEqual(discover_servers(configured_server=server, connected_server=server), [
+            {**server, "source": "connected", **fetch_info.return_value},
+        ])
+        fetch_info.assert_called_once_with("192.168.1.10", 32323)
+
+    @patch("alpaca.discovery._fetch_device_info")
+    @patch("alpaca.discovery.socket.socket")
+    def test_udp_is_deduplicated_and_configured_probe_is_added(self, socket, fetch_info):
+        reply = b'{"AlpacaPort": 32323}', ("192.168.1.10", 32227)
+        socket.return_value.__enter__.return_value.recvfrom.side_effect = [reply, reply, TimeoutError]
+        fetch_info.side_effect = [{}, {"device_name": "Seestar S50", "serial": ""}]
+        configured = {"address": "192.168.1.11", "port": 32323}
+
+        self.assertEqual(discover_servers(
+            connected_server={"address": "192.168.1.10", "port": "32323"},
+            configured_server=configured,
+        ), [
+            {"address": "192.168.1.10", "port": 32323, "source": "udp"},
+            {**configured, "source": "configured", "device_name": "Seestar S50", "serial": ""},
+        ])
+        self.assertEqual(fetch_info.call_args_list, [
+            call("192.168.1.10", 32323), call("192.168.1.11", 32323),
+        ])
+
+    @patch("alpaca.discovery._fetch_device_info", return_value={})
+    @patch("alpaca.discovery.socket.socket", side_effect=OSError)
+    def test_unreachable_configured_endpoint_is_not_reported(self, socket, fetch_info):
+        self.assertEqual(discover_servers(
+            configured_server={"address": "192.168.1.11", "port": 32323},
+        ), [])
+        fetch_info.assert_called_once_with("192.168.1.11", 32323)
 
 
 if __name__ == "__main__":
