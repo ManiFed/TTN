@@ -179,6 +179,8 @@ class RecenterAndRetryTargetTest(unittest.TestCase):
              patch.object(dash, "_tel", MagicMock()), \
              patch.object(dash, "_cam", cam), \
              patch.object(dash, "_run_centering_bg", centering), \
+             patch.object(dash, "_slew_rejection", return_value=None), \
+             patch.object(dash, "_stand_down_latched", return_value=False), \
              patch.object(dash, "_capture_image", return_value=""), \
              patch("pathlib.Path.exists", return_value=True), \
              patch.object(dash, "_enqueue_photometry",

@@ -307,7 +307,7 @@ class DashboardWiringTest(unittest.TestCase):
              patch.object(dash, "_safety_mgr", None):
             response = self.client.post("/api/slew", json={"mode": "altaz", "alt": 60, "az": 90})
         self.assertEqual(response.status_code, 409)
-        self.assertIn("equipment is moving", response.get_json()["error"])
+        self.assertTrue(response.get_json()["retryable"])
         self.tel.begin_slew.assert_not_called()
 
     def test_sync_after_tracking_on_only(self):
