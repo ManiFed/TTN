@@ -15,9 +15,17 @@ def register(server, client: CloudClient) -> None:
     # ── Tonight / planning ────────────────────────────────────────────────
 
     @server.tool()
-    def network_targets() -> dict:
-        """Active targets across the network, sorted by observing priority."""
-        return client.get("/targets")
+    def network_targets(limit: int = 25, fields: str = "") -> dict:
+        """Active targets across the network, sorted by observing priority.
+
+        `limit` caps the result (default 25, max 200). `fields` is an optional
+        comma-separated list of columns to keep (e.g. "name,best_score");
+        target_id is always included.
+        """
+        params: dict = {"limit": int(limit)}
+        if fields:
+            params["fields"] = fields
+        return client.get("/targets", params)
 
     @server.tool()
     def target_details(object_name: str) -> dict:

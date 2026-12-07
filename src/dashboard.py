@@ -116,6 +116,9 @@ _state: dict[str, Any] = {
         "arm_state": None,
         "arm_busy":  False,
         "site_time": None,      # last mount site/UTC sync + read-back (issue #149)
+        # ISO-8601 UTC time of the last successful device read (issue #208);
+        # /api/status adds age_s computed from it at request time.
+        "updated_at": None,
     },
     "camera": {
         "enabled":          False,
@@ -4303,6 +4306,70 @@ def _emit_heartbeat() -> None:
     logger.info("Heartbeat — all systems nominal | %s", " | ".join(parts))
 
 
+# Incremented each time a slew is accepted.  A status read that began under an
+# older generation may predate the slew, so it cannot clear slewing (#208).
+_slew_gen: int = 0
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _mark_slew_started() -> None:
+    """Report slewing=true as soon as a slew is accepted (issue #208).
+
+    The poller only refreshes once a second, so without this the status can
+    say slewing=false right after a slew call returns.  updated_at is left
+    alone: no device read happened, so ra/dec keep their true age.  Reads that
+    began before this call are rejected via the slew generation counter.
+    """
+    global _slew_gen
+    with _state_lock:
+        _slew_gen += 1
+        _state["telescope"]["slewing"] = True
+
+
+def _add_telescope_age(snapshot: dict) -> None:
+    """Add age_s (seconds since updated_at) to a status snapshot's telescope block."""
+    tel = snapshot.get("telescope", {})
+    age = None
+    ts = tel.get("updated_at")
+    if ts:
+        try:
+            age = round(max(0.0, (datetime.now(timezone.utc)
+                                  - datetime.fromisoformat(ts)).total_seconds()), 3)
+        except (TypeError, ValueError):
+            age = None
+    tel["age_s"] = age
+
+
+def _refresh_telescope_state() -> None:
+    """Read the mount directly and update _state (used by /api/status?fresh=true)."""
+    if _tel is None:
+        return
+    with _state_lock:
+        if not _state["telescope"]["enabled"]:
+            return
+    with _state_lock:
+        gen = _slew_gen
+    try:
+        ra = float(_tel.ra())
+        dec = float(_tel.dec())
+        slewing = bool(_tel.is_slewing())
+        parked = bool(_tel.is_parked())
+        tracking = bool(_tel.is_tracking())
+    except Exception as exc:
+        logger.warning("Fresh telescope read failed; serving cached state: %s", exc)
+        return
+    with _state_lock:
+        if not slewing and gen != _slew_gen:
+            slewing = True  # read began before the slew was accepted
+        _state["telescope"].update(
+            connected=True, error=None, ra=ra, dec=dec, slewing=slewing,
+            parked=parked, tracking=tracking, updated_at=_utc_now_iso(),
+        )
+
+
 def _poll_loop() -> None:
     _tel_connected_prev: Optional[bool] = None
     _cam_connected_prev: Optional[bool] = None
@@ -4314,6 +4381,8 @@ def _poll_loop() -> None:
             cam_enabled = _state["camera"]["enabled"]
 
         if tel_enabled and _tel is not None:
+            with _state_lock:
+                read_gen = _slew_gen
             try:
                 # Coerce to float here rather than storing the raw device
                 # response: a malformed/non-numeric reply (firmware hiccup,
@@ -4329,10 +4398,12 @@ def _poll_loop() -> None:
                 tracking = bool(_tel.is_tracking())
                 arm_state = _read_arm_state()
                 with _state_lock:
+                    if not slewing and read_gen != _slew_gen:
+                        slewing = True  # read began before a slew was accepted (#208)
                     _state["telescope"].update(
                         connected=True, error=None, ra=ra, dec=dec,
                         slewing=slewing, parked=parked, tracking=tracking,
-                        arm_state=arm_state,
+                        arm_state=arm_state, updated_at=_utc_now_iso(),
                     )
                 if _tel_connected_prev is False:
                     logger.info("Telescope connection restored")
@@ -4646,9 +4717,14 @@ setup_assistant.register(
 
 @app.route("/api/status")
 def api_status():
+    # Issue #208: ?fresh=true reads the mount directly instead of serving the
+    # up-to-1 s-old poller copy.
+    if str(request.args.get("fresh", "")).lower() in ("1", "true", "yes"):
+        _refresh_telescope_state()
     with _state_lock:
         snapshot = copy.deepcopy(_state)
         gen_at_check = _safety_error_gen
+    _add_telescope_age(snapshot)
     if _commissioning is not None:
         snapshot["commissioning"] = _commissioning.status()
     # _state["error"] is written by _on_safety_unsafe() when a stop trips.
@@ -5006,7 +5082,7 @@ def _do_connect(host: str, port: int, set_as_default: bool = False) -> tuple[dic
             friendly = _friendly_conn_error("camera", host, port, exc)
             errors.append(friendly)
             with _state_lock:
-                _state["camera"]["error"] = friendly
+                _state["camera"].update(connected=False, error=friendly)
             _cam = None
 
     # Focuser and filter wheel are probed whatever config.yaml says: shipped
@@ -5101,6 +5177,74 @@ def _supervisor_devices_ok() -> bool:
 def _supervisor_connect(host: str, port: int) -> bool:
     _body, status = _do_connect(host, port)
     return status == 200
+
+
+def _supervisor_camera_ok() -> bool:
+    """False when an enabled camera is down and should be retried."""
+    if _manual_disconnect:
+        return True
+    if not (_load_config().get("devices", {}).get("camera", {}) or {}).get("enabled", False):
+        return True
+    with _state_lock:
+        if not _state.get("server"):
+            return True
+        # Never swap the camera out from under a capture in progress.
+        if _state["camera"].get("exposing") or _sched_state.get("current_phase") == "exposing":
+            return True
+        connected = bool(_state["camera"].get("connected"))
+    return _cam is not None and connected
+
+
+def _supervisor_reconnect_camera() -> bool:
+    """Reconnect only the camera, serialized with every capture/device command."""
+    global _cam
+    # Live stacking, manual captures, and scheduled captures all hold this
+    # lock while using the camera. Holding it across connect + replacement
+    # prevents swapping _cam during a frame, and prevents a capture starting
+    # between the ownership check and the replacement.
+    with _device_lock:
+        if _manual_disconnect:
+            return False
+        cfg = _load_config()
+        if not (cfg.get("devices", {}).get("camera", {}) or {}).get("enabled", False):
+            return False
+        with _state_lock:
+            srv = _state.get("server")
+        if not srv:
+            return False
+        host, port = srv["address"], srv["port"]
+        num = cfg.get("devices", {}).get("camera", {}).get("device_number", 0)
+        cam = Camera(host, port, num, cfg.get("alpaca", {}).get("api_version", 1))
+        try:
+            cam.connect()
+        except Exception as exc:
+            # A slow failure from an old server must not overwrite the state
+            # of a newer connection (or undo an explicit disconnect).
+            with _state_lock:
+                if not _manual_disconnect and _state.get("server") == srv:
+                    _state["camera"]["connected"] = False
+                    _state["camera"]["error"] = _friendly_conn_error(
+                        "camera", host, port, exc)
+            return False
+
+        # Disconnect/switch can be requested while connect() is in flight.
+        # Release the candidate if it no longer belongs to the active session.
+        with _state_lock:
+            stale = _manual_disconnect or _state.get("server") != srv
+            if not stale:
+                _cam = cam
+                _state["camera"].update(enabled=True, connected=True, error=None)
+        if stale:
+            try:
+                cam.disconnect()
+            except Exception as exc:
+                logger.warning("Could not release stale camera connection: %s", exc)
+            return False
+
+        logger.info("Camera reconnected to %s:%s", host, port)
+        if _cloud is not None:
+            _cloud.request_heartbeat()
+        return True
 
 
 def _supervisor_watcher_ok() -> bool:
@@ -5443,6 +5587,7 @@ def api_slew():
                 _check_mount_idle_for_slew()
                 _sync_mount_site_time("slew")
                 _tel.begin_slew_altaz(alt, az)
+            _mark_slew_started()
         except Exception as exc:
             if (busy := _slew_busy_response(exc)) is not None:
                 return busy
@@ -5465,6 +5610,7 @@ def api_slew():
                 with _device_lock:
                     _check_mount_idle_for_slew()
                     _tel.begin_slew(ra_h, dec_d)
+                _mark_slew_started()
                 logger.info("Alt-Az fallback slew: RA=%.4f h  Dec=%.4f °", ra_h, dec_d)
             except Exception as exc2:
                 if (busy := _slew_busy_response(exc2)) is not None:
@@ -5500,6 +5646,7 @@ def api_slew():
                 _check_mount_idle_for_slew()
                 _sync_mount_site_time("slew")
                 _tel.begin_slew(ra, dec)
+            _mark_slew_started()
             _remember_commanded_slew(ra, dec, label="api_slew")
         except Exception as exc:
             if (busy := _slew_busy_response(exc)) is not None:
@@ -6346,35 +6493,76 @@ def api_photometry_enqueue():
     return jsonify(out)
 
 
+_fits_header_cache: dict = {}  # path -> (mtime, size, object, date_obs)
+
+
+def _fits_header_info(path: str, stat) -> tuple:
+    """OBJECT / DATE-OBS for a FITS file, cached by (mtime, size)."""
+    cached = _fits_header_cache.get(path)
+    if cached and cached[0] == stat.st_mtime and cached[1] == stat.st_size:
+        return cached[2], cached[3]
+    obj = date_obs = ""
+    try:
+        from astropy.io import fits as _fits
+        with _fits.open(path, memmap=False, ignore_missing_simple=True) as hdul:
+            obj      = str(hdul[0].header.get("OBJECT", ""))
+            date_obs = str(hdul[0].header.get("DATE-OBS", ""))
+    except Exception:
+        pass
+    _fits_header_cache[path] = (stat.st_mtime, stat.st_size, obj, date_obs)
+    return obj, date_obs
+
+
 @app.route("/api/fits/list")
 def api_fits_list():
+    """FITS frames on disk, newest first.
+
+    Query params: ``limit`` (default 100, max 1000), ``date`` (exact date
+    folder name), ``object`` (case-insensitive substring of OBJECT). Headers
+    are only opened for files that survive the cheap filters, are cached, and
+    scanning stops once ``limit`` matches are found.
+    """
+    raw_limit = request.args.get("limit")
+    limit = request.args.get("limit", default=100, type=int)
+    if raw_limit is not None and (limit is None or limit < 0):
+        return jsonify({"error": "limit must be a non-negative integer"}), 400
+    limit = min(limit, 1000)
+    date_filter = (request.args.get("date") or "").strip()
+    obj_filter  = (request.args.get("object") or "").strip().lower()
+
     cfg        = _load_config()
     export_dir = cfg.get("photometry", {}).get("fits_export", {}).get("export_dir", "fits_export")
     files = []
-    if os.path.isdir(export_dir):
-        for date_dir in sorted(os.scandir(export_dir), key=lambda e: e.name, reverse=True):
-            if not date_dir.is_dir():
+    truncated = False
+    if os.path.isdir(export_dir) and limit > 0:
+        date_dirs = sorted(
+            (e for e in os.scandir(export_dir) if e.is_dir()),
+            key=lambda e: e.name, reverse=True,
+        )
+        for date_dir in date_dirs:
+            if date_filter and date_dir.name != date_filter:
                 continue
             for entry in sorted(os.scandir(date_dir.path), key=lambda e: e.name, reverse=True):
                 if not entry.name.lower().endswith((".fits", ".fit")):
                     continue
-                obj = date_obs = ""
-                try:
-                    from astropy.io import fits as _fits
-                    with _fits.open(entry.path, memmap=False, ignore_missing_simple=True) as hdul:
-                        obj      = str(hdul[0].header.get("OBJECT", ""))
-                        date_obs = str(hdul[0].header.get("DATE-OBS", ""))
-                except Exception:
-                    pass
+                stat = entry.stat()
+                obj, date_obs = _fits_header_info(entry.path, stat)
+                if obj_filter and obj_filter not in obj.lower():
+                    continue
+                if len(files) >= limit:
+                    truncated = True
+                    break
                 files.append({
                     "filename": entry.name,
                     "date":     date_dir.name,
-                    "size_kb":  round(entry.stat().st_size / 1024, 1),
+                    "size_kb":  round(stat.st_size / 1024, 1),
                     "object":   obj,
                     "date_obs": date_obs,
                     "path":     os.path.relpath(entry.path),
                 })
-    return jsonify({"files": files})
+            if truncated:
+                break
+    return jsonify({"files": files, "count": len(files), "truncated": truncated})
 
 
 @app.route("/api/fits/download/<path:filename>")
@@ -8734,6 +8922,8 @@ def launch(port: int = 5173) -> None:
         persist_default_server=_supervisor_persist_default,
         fetch_identity=_supervisor_fetch_identity,
         is_dark=lambda: bool(_cloud_state().get("is_dark")),
+        camera_ok=_supervisor_camera_ok,
+        reconnect_camera=_supervisor_reconnect_camera,
     )
     _supervisor.start()
     _start_self_updater()

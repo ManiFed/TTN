@@ -171,9 +171,18 @@ def register(server, agent: AgentClient) -> None:
         return agent.get("/api/history", {"limit": int(limit)})
 
     @server.tool()
-    def node_fits_list() -> dict:
-        """FITS frames on disk on this node."""
-        return agent.get("/api/fits/list")
+    def node_fits_list(limit: int = 50, date: str = "", object: str = "") -> dict:
+        """FITS frames on disk on this node, newest first.
+
+        `limit` caps the result (default 50); `date` is a YYYY-MM-DD folder
+        name; `object` is a case-insensitive substring of the OBJECT header.
+        """
+        params: dict = {"limit": int(limit)}
+        if date:
+            params["date"] = date
+        if object:
+            params["object"] = object
+        return agent.get("/api/fits/list", params)
 
     # ── Cloud identity ────────────────────────────────────────────────────
 
