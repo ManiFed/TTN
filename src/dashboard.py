@@ -5121,11 +5121,10 @@ def api_tracking():
     try:
         with _device_lock:
             _tel.set_tracking(enabled)
-    except Exception as exc:
+    except Exception:
         logger.exception("Set tracking failed")
         return jsonify({
             "error": "Unable to set telescope tracking",
-            "detail": str(exc)[:300],
         }), 500
     if enabled:
         _sync_mount_site_time("tracking_on")
