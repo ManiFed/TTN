@@ -49,6 +49,8 @@ from src.photometry import run_survey_pipeline as _run_survey_pipeline
 from src.aavso_submission import submit as _aavso_submit, preflight as _aavso_preflight
 from src.fits_export import export_enhanced_fits as _export_fits
 from src.geolocation import enrich_config_with_location
+from src.config_secrets import redact_text, restore, restore_text
+from telescope_mcp.redact import redact
 from src.telescope_specs import enrich_config_with_telescope
 from src.stacking import LiveStacker
 from src.cloud_communicator import CloudCommunicator
@@ -6206,9 +6208,23 @@ def api_aavso():
 def api_config_get():
     try:
         with open("config.yaml") as fh:
-            return fh.read(), 200, {"Content-Type": "text/plain; charset=utf-8"}
+            text = redact_text(fh.read())
     except FileNotFoundError:
-        return "", 200, {"Content-Type": "text/plain; charset=utf-8"}
+        text = ""
+    except yaml.YAMLError:
+        # Secrets can't be located in a broken file, so don't return any of it.
+        return jsonify({"error": "config.yaml is not valid YAML"}), 500
+    return text, 200, {"Content-Type": "text/plain; charset=utf-8"}
+
+
+def _stored_config() -> dict:
+    """config.yaml exactly as saved, without _load_config()'s enrichment."""
+    try:
+        with open("config.yaml") as fh:
+            cfg = yaml.safe_load(fh)
+    except FileNotFoundError:
+        return {}
+    return cfg if isinstance(cfg, dict) else {}
 
 
 @app.route("/api/config", methods=["POST"])
@@ -6262,8 +6278,8 @@ def api_config_post():
                      "with Content-Type: application/json?)" % missing
         }), 400
     try:
-        atomic_write_text("config.yaml", raw)
-    except OSError as exc:
+        atomic_write_text("config.yaml", restore_text(raw, _stored_config()))
+    except (OSError, yaml.YAMLError):
         logger.exception("Writing config.yaml failed")
         return jsonify({"error": "Could not save configuration"}), 500
     logger.info("config.yaml updated via dashboard")
@@ -6272,7 +6288,7 @@ def api_config_post():
 
 @app.route("/api/config/parsed", methods=["GET"])
 def api_config_parsed_get():
-    return jsonify(_load_config())
+    return jsonify(redact(_load_config()))
 
 
 @app.route("/api/config/parsed", methods=["POST"])
@@ -6281,6 +6297,7 @@ def api_config_parsed_post():
     if data is None:
         return jsonify({"error": "Invalid JSON"}), 400
     try:
+        data = restore(data, _stored_config())
         raw = yaml.dump(data, default_flow_style=False, allow_unicode=True, sort_keys=False)
         atomic_write_text("config.yaml", raw)
     except Exception as exc:

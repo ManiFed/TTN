@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from ..client import AgentClient
 from ..guard import require_confirmation, require_non_production, untrusted
+from ..redact import redact
 
 
 def register(server, agent: AgentClient) -> None:
@@ -147,10 +148,11 @@ def register(server, agent: AgentClient) -> None:
     def node_config() -> dict:
         """This node's parsed config.yaml.
 
-        Secrets are the agent's to redact; never repeat credential-looking
-        values from this back to anyone.
+        Secrets show as "***set***". Never repeat credential-looking values
+        from this back to anyone.
         """
-        return agent.get("/api/config/parsed")
+        # Masked here too: an older agent may still send them in the clear.
+        return redact(agent.get("/api/config/parsed"))
 
     @server.tool()
     def node_events(limit: int = 50) -> dict:
