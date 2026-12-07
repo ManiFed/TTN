@@ -15,7 +15,7 @@ OUT = Path(__file__).resolve().parent.parent
 N = 1024
 
 
-SRC = Path(__file__).resolve().parent / "source" / "pillars_of_creation_hubble.jpg"
+SRC = Path(__file__).resolve().parent / "source" / "ngc346_hubble.jpg"
 
 
 def backdrop():
@@ -38,13 +38,13 @@ def font(size):
     return ImageFont.load_default()
 
 
-def wordmark(img):
+def wordmark(img, cy_frac=0.80):
     f = font(250)
     text, track = "TTN", 18
     widths = [f.getlength(c) for c in text]
     total = sum(widths) + track * (len(text) - 1)
     x = (N - total) / 2
-    cy = N * 0.80
+    cy = N * cy_frac
     mask = Image.new("L", (N, N), 0)
     md = ImageDraw.Draw(mask)
     for c, w in zip(text, widths):
@@ -69,8 +69,8 @@ def wordmark(img):
     return img
 
 
-def build():
-    img = wordmark(backdrop())
+def build(cy_frac=0.80):
+    img = wordmark(backdrop(), cy_frac)
     m = Image.new("L", (N * 2, N * 2), 0)
     mg = int(N * 2 * 0.05)
     ImageDraw.Draw(m).rounded_rectangle([mg, mg, N * 2 - mg, N * 2 - mg], radius=int(N * 2 * 0.225), fill=255)
@@ -79,19 +79,47 @@ def build():
     return img
 
 
-def main():
-    icon = build()
-    icon.save(OUT / "icon.png")
-    icon.save(OUT / "icon.ico", sizes=[(s, s) for s in (16, 32, 48, 64, 128, 256)])
+def with_setup_label(icon):
+    """The app icon with a SETUP banner across the bottom, for the installer."""
+    img = icon.copy()
+    W = img.width
+    band_h = int(W * 0.17)
+    y0 = int(W * 0.95) - band_h
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([int(W * 0.14), y0, int(W * 0.86), y0 + band_h],
+                        radius=band_h // 2, fill=(70, 120, 235, 255))
+    f = None
+    for path, idx in [("/System/Library/Fonts/Helvetica.ttc", 0),
+                      ("C:/Windows/Fonts/arialbd.ttf", 0),
+                      ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0)]:
+        try:
+            f = ImageFont.truetype(path, int(band_h * 0.62), index=idx)
+            break
+        except OSError:
+            continue
+    f = f or ImageFont.load_default()
+    d.text((W // 2, y0 + band_h // 2), "SETUP", font=f, fill=(255, 255, 255, 255), anchor="mm")
+    return img
+
+
+def write_set(icon, stem):
+    icon.save(OUT / f"{stem}.png")
+    icon.save(OUT / f"{stem}.ico", sizes=[(s, s) for s in (16, 32, 48, 64, 128, 256)])
     if shutil.which("iconutil"):
         with tempfile.TemporaryDirectory() as t:
             iset = Path(t) / "AppIcon.iconset"
             iset.mkdir()
-            for s in (16, 32, 128, 256, 512):
-                icon.resize((s, s), Image.LANCZOS).save(iset / f"icon_{s}x{s}.png")
-                icon.resize((s * 2, s * 2), Image.LANCZOS).save(iset / f"icon_{s}x{s}@2x.png")
-            subprocess.run(["iconutil", "-c", "icns", str(iset), "-o", str(OUT / "icon.icns")], check=True)
-    print("wrote", sorted(p.name for p in OUT.glob("icon.*")))
+            for sz in (16, 32, 128, 256, 512):
+                icon.resize((sz, sz), Image.LANCZOS).save(iset / f"icon_{sz}x{sz}.png")
+                icon.resize((sz * 2, sz * 2), Image.LANCZOS).save(iset / f"icon_{sz}x{sz}@2x.png")
+            subprocess.run(["iconutil", "-c", "icns", str(iset), "-o", str(OUT / f"{stem}.icns")], check=True)
+
+
+def main():
+    write_set(build(), "icon")
+    # Installer variant: wordmark moved up so the SETUP banner doesn't cover it.
+    write_set(with_setup_label(build(0.56)), "icon-setup")
+    print("wrote", sorted(p.name for p in OUT.glob("icon*.*")))
 
 
 if __name__ == "__main__":

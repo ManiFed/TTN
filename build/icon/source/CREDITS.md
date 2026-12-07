@@ -1,8 +1,8 @@
 # Icon background
 
-`pillars_of_creation_hubble.jpg` — "Pillars of Creation" (Eagle Nebula), Hubble Space Telescope WFC3, 2014.
+`ngc346_hubble.jpg` — NGC 346, a star-forming region in the Small Magellanic Cloud, Hubble Space Telescope ACS, 2005.
 
-Credit: NASA, ESA, and the Hubble Heritage Team (STScI/AURA). Public domain
+Credit: NASA, ESA, and A. Nota (STScI/ESA). Public domain
 (NASA/ESA Hubble imagery may be used freely with credit).
-Source: https://commons.wikimedia.org/wiki/File:Pillars_of_creation_2014_HST_WFC3-UVIS_full-res.jpg
-Cropped square and downscaled to 2048 px.
+Source: https://commons.wikimedia.org/wiki/File:NGC_346_in_Small_magellanic_cloud.jpg
+Cropped square (to avoid the mosaic's empty corners) and downscaled to 2048 px.
