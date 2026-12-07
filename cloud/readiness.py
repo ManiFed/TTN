@@ -186,8 +186,12 @@ def check(config: dict | None = None, now: datetime | None = None) -> int:
     return warned
 
 
+LIVE_MAX_AGE_S = 30 * 60
+
+
 def on_node_incident(node: dict, incident_type: str,
-                     config: dict | None = None, now: datetime | None = None) -> bool:
+                     config: dict | None = None, now: datetime | None = None,
+                     occurred_at: datetime | None = None) -> bool:
     """Tell the owner now about a problem they can fix tonight.
 
     Called as the node reports an incident. At most once per kind per night,
@@ -199,6 +203,10 @@ def on_node_incident(node: dict, incident_type: str,
 
     now = now or _now()
     try:
+        # A queued report delivered late is history, not tonight's problem.
+        if occurred_at is not None and (
+                now - occurred_at).total_seconds() > LIVE_MAX_AGE_S:
+            return False
         nid = node["node_id"]
         lat, lon = _site(node)
         if (lat, lon) == (0.0, 0.0) or _solar_elevation(

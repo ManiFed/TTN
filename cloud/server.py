@@ -732,7 +732,15 @@ def api_node_incident(node):
         idempotency_key=str(body.get("idempotency_key") or ""),
     )
     from cloud import readiness
-    readiness.on_node_incident(node, incident_type, _config)
+    occurred_at = None
+    try:
+        occurred_at = datetime.fromisoformat(str(body.get("occurred_at")))
+        if occurred_at.tzinfo is None:
+            occurred_at = occurred_at.replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        pass
+    readiness.on_node_incident(node, incident_type, _config,
+                               occurred_at=occurred_at)
     return jsonify({"ok": True})
 
 

@@ -209,6 +209,20 @@ class LiveIncidentTest(unittest.TestCase):
         self.assertFalse(told2)
         mail2.assert_not_called()
 
+    def test_stale_queued_incident_is_not_alerted(self):
+        with patch.object(readiness, "db", self.fake), \
+             patch("cloud.mailer.send") as mail:
+            told = readiness.on_node_incident(
+                self.node, "telescope_unreachable", {}, now=self.now,
+                occurred_at=self.now - timedelta(hours=20))
+        self.assertFalse(told)
+        mail.assert_not_called()
+
+    def test_alert_bookkeeping_has_no_scheduler_penalty(self):
+        from cloud import incidents
+        self.assertEqual(
+            incidents.classify("owner_told_live")["attribution"], "system")
+
     def test_sleep_is_a_separate_problem(self):
         self.report()
         told, mail, _ = self.report("host_slept")
