@@ -26,7 +26,7 @@ pip install "mcp>=2.0"
 ```
 
 **On a member's machine, there is nothing to do.** `postinstall.sh` runs
-`scripts/register_mcp_client.py`, which merges one entry into Claude Desktop's
+`scripts/register_mcp_client.py`, which merges one entry into Claude Desktop's (and ChatGPT desktop's, where present)
 config pointing at the packaged agent with `--mcp`. It keeps a backup, writes
 atomically, and refuses outright if the existing config cannot be parsed — that
 file may list other MCP servers the member depends on, and rewriting it would

@@ -43,10 +43,10 @@ class WelcomeTest(unittest.TestCase):
         for other in ("Cursor", "Windsurf"):
             self.assertNotIn(other, WELCOME)
 
-    def test_it_does_not_promise_chatgpt(self):
-        """ChatGPT reaches MCP servers only as remote connectors, so it cannot
-        start the node software or see a telescope on a home network."""
-        self.assertNotIn("ChatGPT", WELCOME)
+    def test_it_names_chatgpt_desktop_not_web(self):
+        """Only the desktop app reaches a telescope on a home network."""
+        self.assertIn("ChatGPT desktop", WELCOME)
+        self.assertNotIn("ChatGPT on the web", WELCOME)
 
 
 class PostinstallTest(unittest.TestCase):

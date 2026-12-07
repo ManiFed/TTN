@@ -2,21 +2,21 @@
 <html>
 <head><meta charset="UTF-8"/>
 <style>
-body{font:13px/1.55 -apple-system,Helvetica;color:#1a1a1a;padding:16px 20px}
+body{font:13px/1.55 -apple-system,Helvetica;padding:16px 20px}
 h2{margin:0 0 4px;font-size:19px}
 ol{list-style:none;padding:0;margin:16px 0;counter-reset:n}
-li{counter-increment:n;position:relative;padding:9px 0 9px 36px;border-top:1px solid #e5e8f0}
+li{counter-increment:n;position:relative;padding:9px 0 9px 36px;border-top:1px solid #8a9bc0}
 li::before{content:counter(n);position:absolute;left:0;top:9px;width:22px;height:22px;border-radius:50%;background:#0b1730;color:#8fd9ff;text-align:center;line-height:22px;font-weight:600;font-size:12px}
-.box{background:#f4f7ff;border:1px solid #d8e2f5;border-radius:8px;padding:10px 13px}
-.quiet{color:#555}
+.box{border:1px solid #8a9bc0;border-radius:8px;padding:10px 13px}
+.quiet{opacity:.75}
 </style></head>
 <body>
 <h2>Installed. Follow the setup window.</h2>
-<p><strong>Telescope Net Setup</strong> is open. It finds your telescope, adds you to the network and gets Claude Desktop ready.</p>
+<p><strong>Telescope Net Setup</strong> is open. It finds your telescope, adds you to the network and gets your AI assistant ready.</p>
 <p class="box">First, put your telescope on your home Wi-Fi. In its own app this is called <strong>Station Mode</strong>. The app says &ldquo;connected&rdquo; either way, so check.</p>
-<p><strong>No setup window?</strong> (This happens on updates.) Open Claude Desktop and say <em>&ldquo;connect my telescope&rdquo;</em>. If Claude was already open, quit it completely and open it again.</p>
-<p class="quiet">Do not have Claude Desktop? It is free from <strong>https://claude.ai/download</strong>.</p>
-<p class="quiet">If your telescope is missing from Claude, quit Claude, wait a minute and open it once more. Claude can drop the telescope from its settings on the way out; the node software puts it back within a few minutes.</p>
+<p><strong>No setup window?</strong> (This happens on updates.) Open Claude Desktop or ChatGPT desktop and say <em>&ldquo;connect my telescope&rdquo;</em>. If your assistant was already open, quit it completely and open it again.</p>
+<p class="quiet">Do not have an assistant yet? Claude Desktop is free from <strong>https://claude.ai/download</strong>. (ChatGPT desktop is connected only if it was already installed when you ran this installer.)</p>
+<p class="quiet">If your telescope is missing from your assistant, quit it, wait a minute and open it once more. Claude can drop the telescope from its settings on the way out; the node software puts it back within a few minutes.</p>
 <p class="quiet">Still stuck? Run<br/><code>/Applications/TelescopeNetNode.app/Contents/MacOS/TelescopeNetNode --doctor</code><br/>or email <a href="mailto:info@boundlessskies.org">info@boundlessskies.org</a>.</p>
 </body>
 </html>

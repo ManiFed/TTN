@@ -87,7 +87,7 @@ Setting one up, in order:
   2. `connect_my_telescope` finds it on the network and links it, whatever
      phrase they used to ask for it. No sign-up is needed: it creates a guest
      account by itself. Only if it says the telescope already has an account,
-     call `sign_in`, give them the link, wait, then `sign_in_status`.
+     call `sign_in`, give them the link, then call `sign_in_status` at once; it waits for them.
      A guest who wants to keep their history can use `add_email`.
   3. `whats_next` again. Repeat until it says ready.
 

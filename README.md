@@ -123,11 +123,6 @@ node_v1-main/
 │   ├── tour.html         Interactive founding network experience (main site)
 │   └── README.md         Website documentation and API integration guide
 │
-├── app/                 Flutter desktop member app — the only member app (macOS only for now)
-│   ├── lib/              Screens (dashboard, observations, help/AI chat, nodes, notifications, more), API client, state, Aladin widgets
-│   ├── pubspec.yaml
-│   └── README.md         App build and accessibility notes
-│
 ├── scripts/
 │   ├── manage.py         Admin CLI (status, ingest, batch, submit, check-aavso, generate-code)
 │   ├── seed_demo.py      Demo data generator for testing
@@ -147,87 +142,7 @@ node_v1-main/
 │   ├── macos/            macOS .pkg + launchd plist
 │   └── linux/            systemd unit + install.sh
 │
-└── archive/              Deactivated code — never built, shipped, or tested
-    └── ios/              Retired iOS member apps (see archive/README.md)
 ```
-
----
-
-## Phase Status
-
-| Phase | Status | Goal |
-|-------|--------|------|
-| **0 — Proof of Concept** | ✅ Code complete | First AAVSO-accepted automated observation |
-| **1 — Core System** | 🚀 In progress | Installers shipped, member accounts live, **founding network site live**, Flutter app in development, 3–5 beta nodes |
-| **2 — Launch** | 🔜 Next | 50 nodes, signed desktop app distribution, first ATel, first grant application |
-| **3 — Growth** | Not started | 200 nodes, 25 countries, 10,000+ AAVSO submissions |
-
----
-
-## Recent Changes (June–July 2026)
-
-### Network Science Expansion
-
-A **self-calibrating photometric mesh** learns response-specific zero-point,
-color, extinction, and drift corrections from overlapping stable stars (see
-[docs/NETWORK_SCIENCE_EXPANSION.md](docs/NETWORK_SCIENCE_EXPANSION.md)).
-
-**Live fleet state** keeps a second-scale picture of the fleet, with mid-night
-reflow and reflex confirmation (see [LIVE_FLEET.md](LIVE_FLEET.md)).
-
-Some earlier programs have been archived; see
-[docs/ARCHIVED_FEATURES.md](docs/ARCHIVED_FEATURES.md).
-
-### Member App (Flutter) — Major Progress
-- **App redesign wired to real backend data**
-  - Observation history tab (`observations_tab.dart`): recent photometric measurements + per-night summaries
-  - Help tab (`help_tab.dart`): AI assistant chat (OpenRouter + Claude Haiku 4.5, 5 messages/week), node diagnostics, and safe `config.yaml` patch queue for node agents
-  - Science program suggestions (`suggest_program_screen.dart`): members can propose new targets/programs
-  - More menu, Me tab (moved to sidebar), target detail screens
-  - Real data only mode; members can name their telescopes
-  - Push notifications (Firebase) + night summary alerts
-  - Aladin Lite sky visualization integrated into the operational dashboard
-- **Dashboard iterations**: institutional/no-scroll layouts, workbench-style IDE UI, mission control previews (see `app/archive/`)
-- **Deployment**: Railway one-command API deploys (`scripts/deploy-api.sh`) and GitHub Actions desktop builds
-- **iOS apps deactivated** (2026-07-19): the desktop app is the only member application. Both the standalone SwiftUI app and the Flutter iOS build target moved to `archive/ios/` — not built, shipped, or tested. See `archive/README.md`.
-
-### Marketing Site Launch (`website/tour.html`)
-- **Interactive founding network experience** — single-page scrollytelling site
-  - Beautiful, responsive design with glassmorphism + dark theme
-  - Animated sky visualization using Aladin Lite (live star field background)
-  - Real-time stats pulled from the cloud API (`/api/v1/network/status`, `/api/v1/lightcurves/SS_Cyg`)
-  - Seven narrative sections: why it matters, the network idea, how to join, real example (SS Cygni), science impact, accessibility, founding seats
-  - Email signup + funding donation flow (JavaScript form handling)
-  - Fully responsive — mobile, tablet, desktop
-  - No build step, no dependencies — runs as static HTML in any browser or on the cloud server
-
-### Directory Reorganization
-- **Node Agent source files moved to `src/`** — cleaner separation of concerns
-  - `src/dashboard.py`, `src/cloud_communicator.py`, `src/photometry.py`, etc.
-  - Main entry point `main.py` and `config.yaml` remain at project root
-  - Installer and launch configurations updated
-
-- **Website structure** (`website/`)
-  - `website/tour.html` — **Main public site** (replaces index.html)
-  - `website/future/` — Phase 2+ member portal scaffolding
-  - `website/README.md` — Site setup and API integration docs
-
-- **Database and demo data organized into `cloud_data/`**
-  - `cloud_data/cloud.db` — SQLite database
-  - `cloud_data/aavso_batches/` — Generated submission files
-  - `scripts/seed_demo.py` — Demo data generator for testing (23 nodes across 14 countries)
-
-### Database Schema Extensions
-- New `tuning_state` table — stores live observability weights
-- New `weight_history` table — audit trail of all scoring weight changes
-- Fixed missing `filters` column in `nodes` table
-- All migrations applied automatically on cloud server startup
-
-### Alert Integration Improvements
-- **ATLAS** — fixed token-based authentication endpoint
-- All alert sources now use modern auth patterns
-
-### Other Updates
 
 ---
 
@@ -526,53 +441,6 @@ python3 scripts/seed_demo.py --wipe
 Then refresh your browser and watch the stats, map, and light curve populate.
 
 ---
-
-## Member App (`app/`) — Flutter Desktop Member Experience
-
-The Flutter **desktop** app is *the* place members control a telescope — the only
-member application, currently on macOS only. It provides
-telescope status, observation history, night summaries, an AI help assistant,
-science program suggestions, and push notifications. Designed with strong
-accessibility principles (large text, haptics, audio descriptions, screen reader
-support).
-
-It runs on the same computer as the node agent and talks to it directly on
-`http://127.0.0.1:5173` to install credentials and connect the telescope, which
-is why linking is a desktop operation. The node's own setup page at that address
-shows the pairing code and link state.
-
-> iOS is deactivated — see `archive/ios/`. There is no mobile member app.
-
-### Current Screens / Tabs
-
-| Tab/Screen | Purpose |
-|------------|---------|
-| Dashboard | Live node status, tonight's plan, network activity, Aladin sky view |
-| Nodes | List registered telescopes, claim nodes, name/rename |
-| Observations | Photometric history + night-by-night summaries; drill into targets |
-| Notifications | Alerts, night summaries, system messages (mark read) |
-| Help | Contact links + AI chat assistant (Claude Haiku via OpenRouter, weekly limit) + diagnostics + config patch requests |
-| More | Science program suggestions, settings, about |
-
-The app uses the member-authenticated cloud endpoints (`/api/v1/me/*`, `/api/v1/plan`, `/api/v1/observations`, `/api/v1/help/*`, etc.). It supports push via Firebase.
-
-### Quick Start — App (against local cloud)
-
-```bash
-# 1. Ensure cloud is running (see Quick Start — Cloud Server)
-cd cloud/
-PYTHONPATH="$PWD:$PWD/src" python3 -m cloud.main
-
-# 2. In another terminal, run the Flutter app
-cd app
-# (first time: flutter create . ; flutter pub get)
-flutter run --dart-define=BS_API_BASE=http://localhost:8800
-# For a real device on same LAN: use your host IP instead of localhost
-```
-
-**Desktop build:** `flutter build macos`.
-
-See `app/README.md` for full setup, accessibility notes, and API contract details.
 
 ### Key Features (Phase 1)
 
@@ -1000,5 +868,4 @@ Non-fatal — no cover calibrator device is configured at ALPACA index 0. Suppre
 | Sleep prevention | OS-native APIs | `caffeinate` (Mac) |
 | Packaging | PyInstaller one-file | pkgbuild/productbuild (Mac) |
 | Marketing site | HTML/CSS/JavaScript (static) | `tour.html` — interactive scrollytelling, Aladin Lite sky vis, live API data |
-| Member app | Flutter / Dart (macOS) | Real backend integration, AI Help assistant, TTS, and strong accessibility focus |
 | AI member support | OpenRouter (Claude Haiku) | Rate-limited chat in-app; queues safe config patches for node agents |
