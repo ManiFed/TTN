@@ -8128,8 +8128,17 @@ def api_schedule_abort():
 
 @app.route("/api/history", methods=["GET"])
 def api_history():
+    raw_limit = request.args.get("limit")
+    limit = request.args.get("limit", type=int)
+    if raw_limit is not None and (limit is None or limit < 0):
+        return jsonify({"error": "limit must be a non-negative integer"}), 400
+    include_thumbs = request.args.get("include_thumbs", "").lower() == "true"
     with _img_history_lock:
         images = list(reversed(_img_history))
+    if limit is not None:
+        images = images[:limit]
+    if not include_thumbs:
+        images = [{key: value for key, value in entry.items() if key != "thumb"} for entry in images]
     return jsonify({"images": images})
 
 
