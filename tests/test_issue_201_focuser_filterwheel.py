@@ -65,6 +65,14 @@ class FocuserFilterWheelTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         wheel.set_position_by_name.assert_called_once_with("ir")
 
+    def test_live_stack_blocks_filter_change(self):
+        wheel = self._wheel()
+        with patch.object(dash, "_wheel", wheel), \
+                patch.dict(dash._stack_state, {"running": True}):
+            resp = self.client.post("/api/filter", json={"name": "IR"})
+        self.assertEqual(resp.status_code, 409)
+        wheel.set_position_by_name.assert_not_called()
+
     def test_unknown_name_and_busy_do_not_move(self):
         wheel = self._wheel()
         with patch.object(dash, "_wheel", wheel):

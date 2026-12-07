@@ -4845,6 +4845,9 @@ def api_filter_set():
         busy = busy or _scan_state["running"]
     with _focus_lock:
         busy = busy or _focus_state["running"]
+    # Live stacking drops _device_lock between frames; one coadd, one filter.
+    with _stack_lock:
+        busy = busy or bool(_stack_state.get("running"))
     busy = busy or _manual_expose_owns_camera() or _science_capture_active()
     if busy or not _device_lock.acquire(blocking=False):
         return jsonify({"error": "Telescope is busy — wait for the current "
