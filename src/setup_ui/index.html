@@ -284,8 +284,33 @@ h1:focus-visible{outline:none}
       .then(function(r){return r.json().catch(function(){return {}}).then(function(j){j.status_ok=r.ok;return j})});
   }
 
+  // A saved telescope that failed to connect is not in `found`, so without this
+  // the only way past a transient failure was the node's own retry timer, which
+  // backs off to ten minutes. Offer an immediate retry instead.
+  function retry(t){
+    var box=$('picks');
+    if(!t.error||t.connected||!t.address||!t.port||t.found.length){
+      if(box.dataset.retry){delete box.dataset.retry; box.textContent=''; delete box.dataset.key}
+      return false;
+    }
+    if(box.dataset.retry) return true;
+    box.dataset.retry='1'; box.dataset.key=''; box.textContent='';
+    var b=document.createElement('button');
+    b.type='button'; b.className='quiet'; b.textContent='Try again';
+    b.onclick=function(){
+      b.disabled=true; b.textContent='Trying…';
+      post('/api/connect',{host:t.address,port:t.port}).then(function(j){
+        if(!j.status_ok) status($('scope'),'bad',j.error||'Could not connect.');
+        delete box.dataset.retry; box.textContent=''; tick();
+      });
+    };
+    box.appendChild(b);
+    return true;
+  }
+
   function picks(found){
     var box=$('picks'), key=JSON.stringify(found);
+    if(box.dataset.retry) return;
     if(box.dataset.key===key) return;
     box.dataset.key=key; box.textContent='';
     found.forEach(function(f){
@@ -310,7 +335,7 @@ h1:focus-visible{outline:none}
     else if(t.error) status($('scope'),'bad',t.error);
     else if(t.found.length) status($('scope'),'','Found one. Choose your telescope below.');
     else status($('scope'),'','Looking for your telescope… this can take a minute.');
-    picks(t.connected?[]:t.found);
+    if(!retry(t)) picks(t.connected?[]:t.found);
     $('scopeNext').disabled=!t.connected;
     var as=s.assistants||{claude:!!s.claude_installed,chatgpt:false};
     var changed=as.claude!==have.claude||as.chatgpt!==have.chatgpt;

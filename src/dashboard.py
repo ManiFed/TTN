@@ -4546,6 +4546,7 @@ def _setup_state() -> dict:
         "connected": bool(telescope.get("connected")),
         "name": telescope.get("device_name") or "",
         "address": server.get("address") or "",
+        "port": server.get("port") or 0,
         "error": telescope.get("error"),
         "found": list(supervisor.found) if supervisor is not None else [],
     }
@@ -4680,10 +4681,11 @@ def _friendly_conn_error(device: str, host: str, port: int, exc: Exception) -> s
     )
     if unreachable:
         return (
-            f"Can't reach the {device} at {host}:{port}. It looks like the Seestar is "
-            f"offline or its network address changed. Check that it's powered on and "
-            f"connected to Wi-Fi, then check your router's device list for its current IP "
-            f"(it may differ from {host} if it rejoined the network)."
+            f"Can't reach the {device} at {host}:{port} right now. The Seestar may be "
+            f"powered off or asleep, or this computer's network may have dropped for a "
+            f"moment. The node keeps retrying on its own, and you can retry now with "
+            f"\"Try again\". If it keeps failing, its address may have changed after it "
+            f"rejoined the network (a router's device list shows the current one)."
         )
     logger.error("Connect failed for %s at %s:%d: %s", device, host, port, exc)
     return f"Can't reach the {device} at {host}:{port}. See the node log for details."
