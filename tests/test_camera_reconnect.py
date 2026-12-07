@@ -1,6 +1,7 @@
 """Issue #210: a camera that is down while the telescope is up gets retried."""
 
 from unittest.mock import MagicMock
+import threading
 
 from src import dashboard
 from src.node_supervisor import NodeSupervisor
@@ -56,3 +57,73 @@ def test_reconnects_only_the_camera(monkeypatch):
     assert dashboard._state["camera"]["connected"]
     assert dashboard._supervisor_camera_ok()
     assert not tel.method_calls
+
+
+
+def test_failed_old_server_retry_does_not_overwrite_new_camera_state(monkeypatch):
+    cam = MagicMock()
+
+    def fail_after_server_switch():
+        dashboard._state["server"] = {"address": "10.0.0.3", "port": 32323}
+        raise RuntimeError("old server timed out")
+
+    cam.connect.side_effect = fail_after_server_switch
+    monkeypatch.setattr(dashboard, "Camera", lambda *a: cam)
+    monkeypatch.setattr(dashboard, "_cam", MagicMock())
+    monkeypatch.setattr(dashboard, "_cloud", None)
+    monkeypatch.setattr(dashboard, "_manual_disconnect", False)
+    monkeypatch.setattr(dashboard, "_load_config",
+                        lambda: {"devices": {"camera": {"enabled": True}}})
+    monkeypatch.setitem(dashboard._state, "server",
+                        {"address": "10.0.0.2", "port": 32323})
+    monkeypatch.setitem(dashboard._state, "camera",
+                        dict(dashboard._state["camera"], connected=True, error=None))
+
+    assert not dashboard._supervisor_reconnect_camera()
+    assert dashboard._state["camera"]["connected"]
+    assert dashboard._state["camera"]["error"] is None
+
+
+def test_pending_retry_is_released_after_manual_disconnect(monkeypatch):
+    cam = MagicMock()
+
+    def disconnect_while_connecting():
+        dashboard._manual_disconnect = True
+
+    cam.connect.side_effect = disconnect_while_connecting
+    monkeypatch.setattr(dashboard, "Camera", lambda *a: cam)
+    monkeypatch.setattr(dashboard, "_cam", None)
+    monkeypatch.setattr(dashboard, "_cloud", None)
+    monkeypatch.setattr(dashboard, "_manual_disconnect", False)
+    monkeypatch.setattr(dashboard, "_load_config",
+                        lambda: {"devices": {"camera": {"enabled": True}}})
+    monkeypatch.setitem(dashboard._state, "server",
+                        {"address": "10.0.0.2", "port": 32323})
+
+    assert not dashboard._supervisor_reconnect_camera()
+    cam.disconnect.assert_called_once()
+    assert dashboard._cam is None
+
+
+def test_camera_retry_waits_for_device_lock(monkeypatch):
+    lock = threading.RLock()
+    entered = threading.Event()
+    cam = MagicMock()
+    monkeypatch.setattr(dashboard, "_device_lock", lock)
+    monkeypatch.setattr(dashboard, "Camera",
+                        lambda *a: (entered.set() or cam))
+    monkeypatch.setattr(dashboard, "_cam", None)
+    monkeypatch.setattr(dashboard, "_cloud", None)
+    monkeypatch.setattr(dashboard, "_manual_disconnect", False)
+    monkeypatch.setattr(dashboard, "_load_config",
+                        lambda: {"devices": {"camera": {"enabled": True}}})
+    monkeypatch.setitem(dashboard._state, "server",
+                        {"address": "10.0.0.2", "port": 32323})
+
+    with lock:
+        worker = threading.Thread(target=dashboard._supervisor_reconnect_camera)
+        worker.start()
+        assert not entered.wait(0.05)
+    worker.join(timeout=2)
+    assert not worker.is_alive()
+    assert entered.is_set()
