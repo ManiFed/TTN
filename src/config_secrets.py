@@ -10,25 +10,37 @@ from typing import Any
 
 import yaml
 
-from telescope_mcp.redact import MASK, is_secret, should_mask
+from telescope_mcp.redact import MASK, is_secret, redact, should_mask
 
 
-def _scalars(node, path: tuple = (), seen: set | None = None):
+def _shares_nodes(text: str) -> bool:
+    """True if *text* uses anchors, aliases or merge keys.
+
+    Then one span of text can serve several paths, so it can't be edited in
+    place and the parsed data has to be rewritten instead.
+    """
+    return any(
+        isinstance(t, (yaml.AnchorToken, yaml.AliasToken))
+        or (isinstance(t, yaml.ScalarToken) and t.plain and t.value == "<<")
+        for t in yaml.scan(text, Loader=yaml.SafeLoader))
+
+
+def _dump(data: Any) -> str:
+    return yaml.dump(data, default_flow_style=False, allow_unicode=True,
+                     sort_keys=False)
+
+
+def _scalars(node, path: tuple = ()):
     """Yield ``(path, node)`` for every scalar value in a composed YAML tree."""
-    seen = set() if seen is None else seen
     if isinstance(node, yaml.ScalarNode):
         yield path, node
         return
-    if id(node) in seen:          # self-referencing alias
-        return
-    seen.add(id(node))
     if isinstance(node, yaml.MappingNode):
         for key, val in node.value:
-            yield from _scalars(val, path + (key.value,), seen)
+            yield from _scalars(val, path + (key.value,))
     elif isinstance(node, yaml.SequenceNode):
         for i, val in enumerate(node.value):
-            yield from _scalars(val, path + (i,), seen)
-    seen.discard(id(node))
+            yield from _scalars(val, path + (i,))
 
 
 def _splice(text: str, edits: dict) -> str:
@@ -43,9 +55,14 @@ def _splice(text: str, edits: dict) -> str:
 def redact_text(text: str) -> str:
     """Mask secrets in raw YAML, keeping comments and layout.
 
+    A file with anchors or merge keys is re-written from its parsed form,
+    which drops comments.
+
     Raises ``yaml.YAMLError`` if the file cannot be parsed, since secrets
     cannot then be located.
     """
+    if _shares_nodes(text):
+        return _dump(redact(yaml.safe_load(text)))
     root = yaml.compose(text, Loader=yaml.SafeLoader)
     if root is None:
         return text
@@ -73,6 +90,8 @@ def restore_text(text: str, current: dict) -> str:
     """Put stored secrets back where *text* still holds the mask."""
     if MASK not in text:
         return text
+    if _shares_nodes(text):
+        return _dump(restore(yaml.safe_load(text), current))
     root = yaml.compose(text, Loader=yaml.SafeLoader)
     edits = {}
     for path, node in _scalars(root):

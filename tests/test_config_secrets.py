@@ -79,6 +79,35 @@ class ConfigSecretsTest(TempCwdTestCase):
         self.client.post("/api/config", json={"other": {"token": MASK}})
         self.assertNotIn(MASK, pathlib.Path("config.yaml").read_text())
 
+    def test_anchors_and_merge_keys_round_trip(self):
+        head = "observatory:\n  name: t\nsafety: {}\ncloud: {}\nalpaca: {}\n"
+        for body in (
+            "aavso:\n  password: &pw hunter2\nother: *pw\n",
+            "defaults: &d {username: observer1, password: hunter2}\n"
+            "aavso:\n  <<: *d\n",
+            "aavso:\n  <<: {username: observer1, password: hunter2}\n",
+        ):
+            with self.subTest(body=body):
+                self.write("config.yaml", head + body)
+                before = self.stored()
+                text = self.client.get("/api/config").get_data(as_text=True)
+                parsed = self.client.get("/api/config/parsed").get_data(as_text=True)
+                for secret in ("observer1", "hunter2"):
+                    self.assertNotIn(secret, text + parsed)
+                resp = self.client.post(
+                    "/api/config", data=text, content_type="text/yaml")
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(self.stored(), before)
+
+    def test_shared_mapping_cannot_copy_a_secret_somewhere_readable(self):
+        text = self.client.get("/api/config").get_data(as_text=True)
+        head = text.split("aavso:")[0]
+        rest = "cloud:" + text.split("cloud:")[1]
+        body = (head + 'display: &a {username: "***set***"}\naavso: *a\n' + rest)
+        self.client.post("/api/config", data=body, content_type="text/yaml")
+        self.assertEqual(self.stored()["aavso"]["username"], "observer1")
+        self.assertNotIn("username", self.stored()["display"])
+
 
 if __name__ == "__main__":
     unittest.main()

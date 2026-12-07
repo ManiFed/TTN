@@ -29,12 +29,34 @@ def should_mask(value: Any) -> bool:
     return not (isinstance(value, str) and _PLACEHOLDER.fullmatch(value))
 
 
-def redact(value: Any, path: tuple = ()) -> Any:
-    """Return a copy of *value* with every secret replaced by ``MASK``."""
+def _secret_values(value: Any, path: tuple = ()):
     if isinstance(value, dict):
-        return {k: redact(v, path + (k,)) for k, v in value.items()}
-    if isinstance(value, list):
-        return [redact(v, path + (i,)) for i, v in enumerate(value)]
-    if is_secret(path) and should_mask(value):
-        return MASK
-    return value
+        for k, v in value.items():
+            yield from _secret_values(v, path + (k,))
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            yield from _secret_values(v, path + (i,))
+    elif isinstance(value, str) and is_secret(path) and should_mask(value):
+        yield value
+
+
+def redact(value: Any) -> Any:
+    """Return a copy of *value* with every secret replaced by ``MASK``.
+
+    A copy of a secret under an innocent key (a YAML alias or merge source)
+    is masked too.
+    """
+    secrets = set(_secret_values(value))
+
+    def walk(v: Any, path: tuple) -> Any:
+        if isinstance(v, dict):
+            return {k: walk(x, path + (k,)) for k, x in v.items()}
+        if isinstance(v, list):
+            return [walk(x, path + (i,)) for i, x in enumerate(v)]
+        if isinstance(v, str) and v in secrets:
+            return MASK
+        if is_secret(path) and should_mask(v):
+            return MASK
+        return v
+
+    return walk(value, ())
