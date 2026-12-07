@@ -1542,7 +1542,7 @@ def _capture_image(fits_path: Optional[str] = None,
                     hdr["OBJECT"] = object_name[:68]
                 filt = filt or _selected_filter_name()
                 if filt:
-                    hdr["FILTER"] = filt[:8]
+                    hdr["FILTER"] = filt[:68]
                 if item_id:
                     hdr["BSITEM"] = item_id[:68]
                 hdu = _fits.PrimaryHDU(data=sci.astype(np.float32), header=hdr)
@@ -2210,7 +2210,7 @@ def _run_survey_only(fits_path: str, cfg: dict) -> None:
     if _cloud is not None and sources:
         from src.calibration_identity import (response_descriptor, response_family,
                                               response_fingerprint, with_filter)
-        fcfg = with_filter(cfg, result.get("filter"))
+        fcfg = with_filter(cfg, result.get("physical_filter") or result.get("filter"))
         result["response_fingerprint"] = response_fingerprint(
             fcfg, str(getattr(_cloud, "_node_id", "") or ""))
         result["response_family"] = response_family(fcfg)
@@ -2387,7 +2387,7 @@ def _run_photometry_bg(fits_path: str, target_name: str | None = None,
                     _cloud.upload_aavso_txt(sub["file_path"])
             if _cloud is not None:
                 from src.calibration_identity import response_fingerprint, with_filter
-                fcfg = with_filter(cfg, result.get("filter"))
+                fcfg = with_filter(cfg, result.get("physical_filter") or result.get("filter"))
                 result["response_fingerprint"] = response_fingerprint(
                     fcfg, str(getattr(_cloud, "_node_id", "") or ""))
                 _cloud.submit_measurement(
@@ -3234,6 +3234,7 @@ def _run_stacking_bg(
     global _stacker, _stack_preview_b64
 
     stacker = LiveStacker()
+    stacker.filter_name = _selected_filter_name()
     with _stack_lock:
         _stacker = stacker
         _stack_preview_b64 = None
@@ -5290,53 +5291,55 @@ def _revive_image_watcher() -> bool:
 def api_disconnect():
     global _tel, _cam, _cover, _foc, _wheel, _manual_disconnect
     _manual_disconnect = True
-    with _state_lock:
-        _server = _state.get("server") or {}
-    _disc_host = _server.get("address", "")
-    _disc_port = _server.get("port", "")
-    _poller_stop.set()
-    with _state_lock:
-        _state["connected"] = False
-        _state["telescope"]["connected"] = False
-        _state["camera"]["connected"] = False
-        _state["focuser"]["connected"] = False
-        _state["filterwheel"].update(connected=False, supported=None, error=None,
-                                     position=None, name=None, names=[])
-        _state["server"] = None
-    try:
-        if _tel is not None:
-            _tel.disconnect()
-    except Exception:
-        pass
-    try:
-        if _cam is not None:
-            _cam.disconnect()
-    except Exception:
-        pass
-    try:
-        if _foc is not None:
-            _foc.disconnect()
-    except Exception:
-        pass
-    try:
-        if _wheel is not None:
-            _wheel.disconnect()
-    except Exception:
-        pass
-    try:
-        if _cover is not None:
-            _cover.disconnect()
-    except Exception:
-        pass
-    _tel   = None
-    _cam   = None
-    _cover = None
-    _foc   = None
-    _wheel = None
-    with _state_lock:
-        _state["telescope"]["arm_state"] = None
-        _state["telescope"]["arm_busy"]  = False
-        _state["cover"].update(connected=False, error=None)
+    # Wait for any in-flight camera reconnect/capture before releasing devices.
+    with _device_lock:
+        with _state_lock:
+            _server = _state.get("server") or {}
+        _disc_host = _server.get("address", "")
+        _disc_port = _server.get("port", "")
+        _poller_stop.set()
+        with _state_lock:
+            _state["connected"] = False
+            _state["telescope"]["connected"] = False
+            _state["camera"]["connected"] = False
+            _state["focuser"]["connected"] = False
+            _state["filterwheel"].update(connected=False, supported=None, error=None,
+                                         position=None, name=None, names=[])
+            _state["server"] = None
+        try:
+            if _tel is not None:
+                _tel.disconnect()
+        except Exception:
+            pass
+        try:
+            if _cam is not None:
+                _cam.disconnect()
+        except Exception:
+            pass
+        try:
+            if _foc is not None:
+                _foc.disconnect()
+        except Exception:
+            pass
+        try:
+            if _wheel is not None:
+                _wheel.disconnect()
+        except Exception:
+            pass
+        try:
+            if _cover is not None:
+                _cover.disconnect()
+        except Exception:
+            pass
+        _tel   = None
+        _cam   = None
+        _cover = None
+        _foc   = None
+        _wheel = None
+        with _state_lock:
+            _state["telescope"]["arm_state"] = None
+            _state["telescope"]["arm_busy"]  = False
+            _state["cover"].update(connected=False, error=None)
     if _disc_host:
         logger.info("Disconnected from %s:%s", _disc_host, _disc_port)
     else:
@@ -7000,9 +7003,10 @@ def _export_live_stack_science(
         logger.error("Coadd export path escaped fits_export dir: %s", out_path)
         return None
     cards = dict(header_cards or {})
-    _flt = _selected_filter_name()
+    # The filter the subs were shot through, not whatever is selected now.
+    _flt = getattr(stacker, "filter_name", None)
     if _flt:
-        cards.setdefault("FILTER", _flt[:8])
+        cards.setdefault("FILTER", _flt[:68])
     from src.telescope_specs import camera_number
     full_scale = camera_number(_cam, "maxadu")
     if full_scale:

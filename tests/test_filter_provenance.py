@@ -13,6 +13,13 @@ class FilterProvenanceTests(unittest.TestCase):
         self.assertEqual(out["photometry"]["filter_id"], "LP")
         self.assertEqual(self.CFG["photometry"]["filter_name"], "CV")  # not mutated
 
+    def test_mapped_slot_keeps_identity_from_physical_name(self):
+        cfg = {"photometry": {"filter_name": "CV",
+                              "filter_bands": {"UV/IR Cut": "CV"}}}
+        phot = with_filter(cfg, "UV/IR Cut")["photometry"]
+        self.assertEqual((phot["filter_name"], phot["filter_id"]),
+                         ("CV", "UV/IR Cut"))
+
     def test_configured_band_keeps_physical_filter_id(self):
         cfg = {"photometry": {"filter_name": "CV", "filter_id": "Baader-UV/IR"}}
         out = with_filter(cfg, "CV")

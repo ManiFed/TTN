@@ -1,5 +1,6 @@
 """Issue #201: focuser and filter wheel are probed, reported and controllable."""
 
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -16,6 +17,13 @@ class FocuserFilterWheelTest(unittest.TestCase):
             patch.dict(dash._state["filterwheel"]),
             patch.dict(dash._state["camera"], {"exposing": False}),
             patch.dict(dash._state, {"server": None, "connected": False}),
+            # Other tests can leave these set; start from an idle node.
+            patch.dict(dash._sched_state, {"running": False}),
+            patch.dict(dash._scan_state, {"running": False}),
+            patch.dict(dash._focus_state, {"running": False}),
+            patch.dict(dash._stack_state, {"running": False}),
+            patch.object(dash, "_science_capture_active", return_value=False),
+            patch.object(dash, "_device_lock", threading.RLock()),
             patch.object(dash, "_foc", None),
             patch.object(dash, "_wheel", None),
             patch.object(dash, "_cover", None),
