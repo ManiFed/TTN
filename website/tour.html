@@ -455,11 +455,13 @@
   /* Each request: a sentence typed, the tube slews to it, the reply lands.
      x/y are the target's place in the sky as a fraction of the viewport. */
   var requests=[
-    {say:'What’s the plan tonight?', reply:'SS Cygni first, from dusk.',   name:'SS CYG', x:.71, y:.19},
+    {say:'What’s the plan tonight?', reply:'SS Cygni first, from dusk.',   name:'SS CYG', x:.82, y:.30},
     {say:'Then image the Whirlpool.',   reply:'Queued after your research.', name:'M51',    x:.87, y:.23},
-    {say:'Show me.',                    reply:'Your measurements are ready.', name:'SS CYG', x:.93, y:.40}
+    {say:'Show me.',                    reply:'Your measurements are ready.', name:'SS CYG', x:.82, y:.30, dur:12,
+      zoom:{ra:325.68, dec:43.59, fov:.9}}
   ];
   var CYCLE=7.5, aim=null;
+  var skyZoom=null; // set once the real sky is up: flies it into a target and back
   var stillMotion=matchMedia('(prefers-reduced-motion: reduce)').matches;
   function ease(v){v=Math.max(0,Math.min(1,v));return v*v*(3-2*v);}
 
@@ -605,7 +607,11 @@
     ridge(hz+92,16,5.6,'#0c0a0b','#030304','rgba(143,190,235,.12)');
 
     // the hero telescope and the request it is answering
-    var tt=stillMotion?5:t, i=Math.floor(tt/CYCLE)%requests.length, u=tt%CYCLE, q=requests[i];
+    var tt=stillMotion?5:t, i=0, total=0;
+    requests.forEach(function(r){total+=r.dur||CYCLE;});
+    var u=tt%total;
+    while(u>=(requests[i].dur||CYCLE)){u-=requests[i].dur||CYCLE;i++;}
+    var q=requests[i], dur=q.dur||CYCLE;
     var s=wide?Math.max(.62,Math.min(1.25,Math.min(W/1440,H/900))):.30;
     var px=W*(wide?.765:.86), py=H-(wide?218:205)*s;
     var tx=W*(wide?q.x:.88), ty=wide?H*q.y:H*.62;
@@ -622,9 +628,13 @@
     }
     telescope(px,py,s,aim,t);
     if(W>=1100){
-      ex.save();ex.globalAlpha=1-ease((u-(CYCLE-.5))/.5);
+      ex.save();ex.globalAlpha=1-ease((u-(dur-.5))/.5);
       conversation(W*.575,Math.max(130,H*.44),q,stillMotion?5:u);
       ex.restore();
+    }
+    if(skyZoom){
+      var z=(q.zoom&&W>=1100&&!stillMotion)?ease((u-3.6)/3)*(1-ease((u-9.4)/2.2)):0;
+      skyZoom(z,q);
     }
   }
 
@@ -696,7 +706,8 @@
   function start(aladin){
     if (tourStarted) {
       aladinInstance = aladin || aladinInstance;
-      if (scrollCompute) scrollCompute();
+      if (scrollCompute) scrollCompute(true);
+      setTimeout(function(){ dispatchEvent(new Event('resize')); },400);
       return;
     }
     tourStarted = true;
@@ -731,6 +742,51 @@
       }
       skyMotion=requestAnimationFrame(frame);
     }
+    var zoomed=false, zoomPaint=0;
+    skyZoom=function(k,q){
+      var sky=aladinInstance, home=stops[0];
+      if(!sky) return;
+      // scrolling hands the camera straight back to the tour
+      if(curSection!==0 || scrollY>60){
+        if(zoomed && curSection===0) moveSkySmoothly(sky,home.cra,home.cdec,home.fov);
+        zoomed=false; return;
+      }
+      if(k<=0 && !zoomed) return;
+      var now=performance.now();
+      if(k>0 && now-zoomPaint<30) return;
+      zoomPaint=now; zoomed=k>0;
+      cancelAnimationFrame(skyMotion);
+      // the object never leaves the reticle: only the field of view changes
+      pinSky(sky,q,home.fov*Math.pow(q.zoom.fov/home.fov,k));
+    };
+    /* Point the camera so q.zoom's object sits at screen fraction (q.x, q.y).
+       Starts from a flat estimate, then corrects against Aladin's own projection. */
+    function pinSky(sky,q,fov){
+      var el=document.getElementById('sky'), w=el.clientWidth, h=el.clientHeight;
+      var o=q.zoom, deg=fov/w, cos=Math.cos(o.dec*Math.PI/180);
+      var ra=o.ra+(q.x-.5)*w*deg/cos, dec=o.dec+(q.y-.5)*h*deg;
+      sky.setFoV(fov);
+      sky.gotoRaDec(ra,dec);
+      for(var n=0;n<3;n++){
+        var at=sky.world2pix(o.ra,o.dec);
+        if(!at) break;
+        ra+=(at[0]-q.x*w)*deg*-1/Math.cos(dec*Math.PI/180);
+        dec+=(q.y*h-at[1])*deg;
+        sky.gotoRaDec(ra,dec);
+      }
+      cur.ra=(ra+360)%360; cur.dec=dec; cur.fov=fov;
+    }
+    /* On screens that show the conversation, the opening view already has the
+       "Show me" object under its reticle, so the zoom needs no pan. */
+    function frameHero(){
+      var sky=aladinInstance, home=stops[0];
+      var q=requests.filter(function(r){return r.zoom;})[0];
+      if(home.base===undefined) home.base={ra:home.cra,dec:home.cdec};
+      home.cra=home.base.ra; home.cdec=home.base.dec;
+      if(!sky || innerWidth<1100) return;
+      pinSky(sky,q,home.fov);
+      home.cra=cur.ra; home.cdec=cur.dec;
+    }
     function applySkySection(i, force){
       var a=stops[i], sky=aladinInstance;
       tgt.ra=a.cra; tgt.dec=a.cdec; tgt.fov=a.fov;
@@ -749,7 +805,8 @@
       activeSkySection=i;
       window.__tourState = {section:i, ra:tgt.ra, dec:tgt.dec, fov:tgt.fov, aladinActive:!!sky};
     }
-    function compute(){
+    function compute(fresh){
+      if(fresh===true){ frameHero(); activeSkySection=-1; }
       var sc=scrollY||document.documentElement.scrollTop, i=0;
       // Begin the camera handoff while the next panel is entering, so its target
       // is centred by the time the panel becomes the reading focus.
@@ -783,11 +840,16 @@
       var ni=e.key==='ArrowDown'?Math.min(els.length-1,ci+1):Math.max(0,ci-1);
       els[ni].scrollIntoView({behavior:'smooth'});
     });
+    frameHero();
     compute();
     applySkySection(curSection, true);
-    addEventListener('resize', function(){
-      applySkySection(curSection, true);
-    }, {passive:true});
+    // Aladin resizes its own view a beat after the window does (and settles late
+    // on first load), so frame again once it has caught up.
+    var settle=0;
+    function reframe(){ frameHero(); applySkySection(curSection, true); }
+    function reframeSoon(){ clearTimeout(settle); settle=setTimeout(reframe,400); }
+    reframeSoon();
+    addEventListener('resize', function(){ reframe(); reframeSoon(); }, {passive:true});
   }
 
   // If the sky engine never loads (flaky mobile network, blocked CDN), freeze the
