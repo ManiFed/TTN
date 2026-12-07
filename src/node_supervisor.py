@@ -15,6 +15,9 @@ person intervened.  This supervisor closes those gaps with one periodic loop:
   identity, and promote only a confirmed real Seestar.  This makes "power
   blip → service restart → observing resumes" true headless without ever
   reconnecting to a simulator.
+* **Camera recovery** — the telescope can be up while the camera is not
+  (Alpaca 1031 right after power-on).  Retry just the camera, with backoff,
+  without disturbing the mount.
 * **Image watcher** — re-mount the Seestar SMB share and restart the watcher
   if the watch path vanished (Seestar reboot, stale CIFS mount).
 * **Disk health** — emit telemetry when free space is low and prune old
@@ -71,6 +74,8 @@ class NodeSupervisor:
         persist_default_server: Optional[Callable[[str, int], None]] = None,
         fetch_identity: Optional[Callable[[str, int], dict]] = None,
         is_dark: Optional[Callable[[], bool]] = None,
+        camera_ok: Optional[Callable[[], bool]] = None,
+        reconnect_camera: Optional[Callable[[], bool]] = None,
     ) -> None:
         self._load_config = load_config
         self._devices_connected = devices_connected
@@ -90,6 +95,11 @@ class NodeSupervisor:
         # Optional: whether it is observing-dark now. Without it, outages are
         # never escalated (a telescope switched off by day is normal).
         self._is_dark = is_dark
+        # Optional: retry a camera that is down while other devices are up.
+        self._camera_ok = camera_ok
+        self._reconnect_camera = reconnect_camera
+        self._camera_backoff_s = _RECONNECT_BASE_S
+        self._next_camera_retry_at = 0.0     # monotonic
         self._unreachable_since: Optional[float] = None   # monotonic
         self._unreachable_reported = False
 
@@ -135,6 +145,7 @@ class NodeSupervisor:
         self._check_host_sleep()
         self._track_outage(now)
         self._check_device_connection(now)
+        self._check_camera(now)
         self._check_image_watcher(now)
         self._check_disk(now)
 
@@ -359,6 +370,30 @@ class NodeSupervisor:
             return True, known_name
         name = str(info.get("device_name") or known_name or "")
         return is_verified_seestar(name), name
+
+    # ── Camera recovery ────────────────────────────────────────────────────────
+
+    def _check_camera(self, now: float) -> None:
+        if self._camera_ok is None or self._reconnect_camera is None:
+            return
+        # With nothing connected at all, the full reconnect above owns recovery.
+        if not self._devices_connected() or self._camera_ok():
+            self._camera_backoff_s = _RECONNECT_BASE_S
+            self._next_camera_retry_at = 0.0
+            return
+        if now < self._next_camera_retry_at:
+            return
+        self._next_camera_retry_at = now + self._camera_backoff_s
+        self._camera_backoff_s = min(self._camera_backoff_s * 2, _RECONNECT_MAX_S)
+        try:
+            ok = self._reconnect_camera()
+        except Exception as exc:
+            ok = False
+            logger.warning("Supervisor: camera reconnect raised: %s", exc)
+        if ok:
+            telemetry.event("camera_reconnected", severity="info", detail={})
+        else:
+            logger.warning("Supervisor: camera still down")
 
     # ── Image watcher ──────────────────────────────────────────────────────────
 

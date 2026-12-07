@@ -4854,7 +4854,7 @@ def _do_connect(host: str, port: int, set_as_default: bool = False) -> tuple[dic
             friendly = _friendly_conn_error("camera", host, port, exc)
             errors.append(friendly)
             with _state_lock:
-                _state["camera"]["error"] = friendly
+                _state["camera"].update(connected=False, error=friendly)
             _cam = None
 
     if devices.get("focuser", {}).get("enabled", False):
@@ -4949,6 +4949,52 @@ def _supervisor_devices_ok() -> bool:
 def _supervisor_connect(host: str, port: int) -> bool:
     _body, status = _do_connect(host, port)
     return status == 200
+
+
+def _supervisor_camera_ok() -> bool:
+    """False when an enabled camera is down and should be retried."""
+    if _manual_disconnect:
+        return True
+    if not (_load_config().get("devices", {}).get("camera", {}) or {}).get("enabled", False):
+        return True
+    with _state_lock:
+        if not _state.get("server"):
+            return True
+        # Never swap the camera out from under a capture in progress.
+        if _state["camera"].get("exposing") or _sched_state.get("current_phase") == "exposing":
+            return True
+        connected = bool(_state["camera"].get("connected"))
+    return _cam is not None and connected
+
+
+def _supervisor_reconnect_camera() -> bool:
+    """Reconnect only the camera, leaving the mount and other devices alone."""
+    global _cam
+    cfg = _load_config()
+    with _state_lock:
+        srv = _state.get("server")
+    if not srv:
+        return False
+    host, port = srv["address"], srv["port"]
+    num = cfg.get("devices", {}).get("camera", {}).get("device_number", 0)
+    try:
+        cam = Camera(host, port, num, cfg.get("alpaca", {}).get("api_version", 1))
+        cam.connect()
+    except Exception as exc:
+        with _state_lock:
+            _state["camera"]["connected"] = False
+            _state["camera"]["error"] = _friendly_conn_error("camera", host, port, exc)
+        return False
+    # The member may have disconnected or switched servers while we waited.
+    with _state_lock:
+        if _manual_disconnect or _state.get("server") != srv:
+            return False
+        _cam = cam
+        _state["camera"].update(enabled=True, connected=True, error=None)
+    logger.info("Camera reconnected to %s:%s", host, port)
+    if _cloud is not None:
+        _cloud.request_heartbeat()
+    return True
 
 
 def _supervisor_watcher_ok() -> bool:
@@ -8557,6 +8603,8 @@ def launch(port: int = 5173) -> None:
         persist_default_server=_supervisor_persist_default,
         fetch_identity=_supervisor_fetch_identity,
         is_dark=lambda: bool(_cloud_state().get("is_dark")),
+        camera_ok=_supervisor_camera_ok,
+        reconnect_camera=_supervisor_reconnect_camera,
     )
     _supervisor.start()
     _start_self_updater()
