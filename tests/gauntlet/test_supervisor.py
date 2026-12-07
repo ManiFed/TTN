@@ -320,6 +320,17 @@ class SupervisorGauntletTest(TempCwdTestCase):
         self.assertFalse(os.path.exists(old))
         self.assertTrue(os.path.exists(new))
 
+    def test_retention_keeps_everything_when_outbox_unreadable(self):
+        os.makedirs("data/fits", exist_ok=True)
+        old = "data/fits/unsent.fits"
+        with open(old, "w") as fh:
+            fh.write("x")
+        os.utime(old, (time.time() - 30 * 86400,) * 2)
+        with open("data/node_outbox.db", "w") as fh:
+            fh.write("this is not a sqlite database" * 50)
+        self.assertEqual(prune_old_files(retention_days=14), 0)
+        self.assertTrue(os.path.exists(old))
+
     def test_retention_survives_missing_directories(self):
         self.assertEqual(prune_old_files(retention_days=14), 0)
 
