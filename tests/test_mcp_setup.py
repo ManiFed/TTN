@@ -46,7 +46,9 @@ class _Fixture(unittest.TestCase):
         # host as "address" -- not "host". A fake using "host" here would
         # hide the bug where connect_my_telescope read the wrong key and
         # connected to "None" instead of the discovered telescope.
-        self.discovered = {"servers": [{"address": "192.168.1.44", "port": 11111}]}
+        # The telescope this computer already used, so it is known to be theirs.
+        self.discovered = {"servers": [{"address": "192.168.1.44", "port": 11111}],
+                           "default_server": {"host": "192.168.1.44", "port": 11111}}
         self.identity = {"registered": False}
         self.status = {"telescope": {"connected": True},
                        "camera": {"connected": True},
@@ -83,6 +85,35 @@ class _Fixture(unittest.TestCase):
             if args and args[0] == "/api/connect":
                 return args[1]
         return None
+
+
+class StrangerTelescopeTest(_Fixture):
+    """Finding a telescope on the network is not proof it is theirs."""
+
+    def _connects(self):
+        return [c for c in self.agent.post.call_args_list
+                if c[0] and c[0][0] == "/api/connect"]
+
+    def test_an_unknown_telescope_is_not_connected_without_confirmation(self):
+        self.discovered = {"servers": [{"address": "10.0.0.9", "port": 11111}]}
+        ok, text, _ = call(self.server, "connect_my_telescope", {})
+        self.assertTrue(ok, text)
+        self.assertIn("needs_confirmation", text)
+        self.assertEqual(self._connects(), [])
+
+    def test_a_neighbours_telescope_is_not_picked_over_the_known_one(self):
+        self.discovered = {
+            "servers": [{"address": "10.0.0.9", "port": 11111},
+                        {"address": "192.168.1.44", "port": 11111}],
+            "default_server": {"host": "192.168.1.44", "port": 11111}}
+        call(self.server, "connect_my_telescope", {})
+        self.assertEqual(self._connects()[0][0][1]["host"], "192.168.1.44")
+
+    def test_a_confirmed_address_connects(self):
+        self.discovered = {"servers": [{"address": "10.0.0.9", "port": 11111}]}
+        call(self.server, "connect_my_telescope",
+             {"host": "10.0.0.9", "port": 11111})
+        self.assertEqual(self._connects()[0][0][1]["host"], "10.0.0.9")
 
 
 class IdentityReuseTest(_Fixture):
