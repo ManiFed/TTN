@@ -731,6 +731,8 @@ def api_node_incident(node):
         detail=detail,
         idempotency_key=str(body.get("idempotency_key") or ""),
     )
+    from cloud import readiness
+    readiness.on_node_incident(node, incident_type, _config)
     return jsonify({"ok": True})
 
 

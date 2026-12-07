@@ -73,3 +73,14 @@ the night. The operator gets a 🟡 alert. Each node is checked once per night:
 the warning is recorded as a `not_ready_before_dark` incident with key
 `readiness:{night}`, so a restart never sends it twice. Nights the member
 stood down are skipped.
+
+## During the night: live owner alerts
+
+Some problems only start after dark. When the node reports
+`telescope_unreachable` (the Seestar stopped answering for 20 minutes) or
+`host_slept` (the computer fell asleep), `readiness.on_node_incident` tells
+the owner right away, in-app and by email, with the fix. Most nights can
+still be saved after either one. The operator gets a 🟠 alert.
+
+Each kind is sent at most once per night (key `told:{kind}:{night}`), only
+while it's dark at the site, and never on a night the member stood down.
