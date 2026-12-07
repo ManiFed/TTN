@@ -43,6 +43,7 @@ from alpaca.camera import Camera, ExposureCancelled
 from alpaca.focuser import Focuser
 from alpaca.autofocus import autofocus_device, AutofocusCancelled, AutofocusError
 from alpaca.covercalibrator import CoverCalibrator
+from src.blank_frame import inspect_frame
 from src.image_watcher import ImageWatcher
 from src.photometry import run_pipeline as _run_photometry
 from src.photometry import run_survey_pipeline as _run_survey_pipeline
@@ -120,6 +121,7 @@ _state: dict[str, Any] = {
         "state":            None,
         "state_name":       None,
         "image_ready":      None,
+        "blank_frame":      None,  # set when the last frame got no light (#202)
         "exposing":         False,
         "exposure_start_ts": None,
         "exposure_duration": None,
@@ -1394,6 +1396,25 @@ class FitsWriteError(RuntimeError):
     """The camera readout succeeded, but its science FITS could not be saved."""
 
 
+def _record_blank_frame(report: Optional[dict], fits_path: str = "",
+                        filter_name: str = "") -> None:
+    """Publish (or clear) the no-light flag in /api/status (issue #202)."""
+    with _state_lock:
+        if report:
+            report = dict(
+                report,
+                fits_file=os.path.basename(fits_path) if fits_path else "",
+                arm_state=_state["telescope"].get("arm_state"),
+                filter=filter_name or None,
+                at=time.time(),
+            )
+        _state["camera"]["blank_frame"] = report
+    if report:
+        logger.error("%s (median %s, p99.9 %s, %d stars)", report["message"],
+                     report["median"], report["p999"], report["star_count"])
+        _telemetry.event("blank_frame", severity="warning", detail=report)
+
+
 def _capture_image(fits_path: Optional[str] = None,
                    exp_dur: Optional[float] = None,
                    target: Optional[str] = None) -> Optional[str]:
@@ -1503,6 +1524,15 @@ def _capture_image(fits_path: Optional[str] = None,
                 message = f"FITS save failed at '{fits_path}': {exc}"
                 logger.error(message)
                 raise FitsWriteError(message) from exc
+
+        with _sched_lock:
+            filter_name = (str(_sched_state.get("current_filter") or "")
+                           if _sched_state.get("running") else "")
+        from src.telescope_specs import camera_number
+        _record_blank_frame(
+            inspect_frame(arr_raw, exposure_s=exp_dur,
+                          full_scale=camera_number(_cam, "maxadu")),
+            fits_path or "", filter_name)
 
         # ── Display PNG (stretched for viewing) ───────────────────────────
         mn, mx = float(arr_display.min()), float(arr_display.max())
@@ -3030,7 +3060,10 @@ def _run_centering_bg(
     settle_s: float,
 ) -> None:
     """Background thread: slew → plate-solve → correct until target is centered."""
-    from alpaca.platesolve import center_on_target_device, CenteringCancelled, CenteringError
+    from alpaca.platesolve import (
+        BlankFrameError, CenteringCancelled, CenteringError,
+        center_on_target_device,
+    )
 
     cfg      = _load_config()
     phot     = cfg.get("photometry", {}) or {}
@@ -3102,6 +3135,11 @@ def _run_centering_bg(
             with _center_lock:
                 _center_state["error"] = "cancelled"
             logger.warning("Auto-centering cancelled by user")
+        except BlankFrameError as exc:
+            _record_blank_frame(exc.report)
+            with _center_lock:
+                _center_state["error"] = str(exc)
+            logger.error("Auto-centering stopped: %s", exc)
         except CenteringError as exc:
             # A clean, reportable failure — includes real ASTAP solve
             # failures like "No solution found!" (issue #79), not just the

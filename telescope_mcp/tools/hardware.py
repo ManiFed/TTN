@@ -301,6 +301,10 @@ def register(server, agent: AgentClient) -> None:
 
         Optional ``target_name`` / ``auid`` writes a real OBJECT (not
         ``Manual RA …``) so photometry/VSP can resolve comparison stars (#89).
+
+        This returns as soon as the exposure starts. Afterwards check
+        ``node_status`` → ``camera.blank_frame``: if set, no light is reaching
+        the sensor (cap, arm, dew, filter, cloud), so stop and tell the owner.
         """
         require_non_production("expose the camera")
         body: dict = {"seconds": seconds, "count": int(count)}

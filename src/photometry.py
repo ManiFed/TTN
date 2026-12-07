@@ -62,6 +62,8 @@ import warnings
 
 warnings.filterwarnings("ignore", category=FITSFixedWarning)
 
+from src.blank_frame import inspect_frame
+
 logger = logging.getLogger("photometry")
 
 
@@ -158,6 +160,7 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
 
     # Colour sensors: never measure the raw mosaic.
     full_scale = header.get("SATURATE")
+    raw_data = data
     if data.ndim == 2 and header.get("BAYERPAT"):
         from src.telescope_specs import bayer_luminance
         data = bayer_luminance(data, full_scale)
@@ -170,6 +173,22 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
         return None, _rejection("frame_type", "non_light_frame",
                                 f"IMAGETYP={image_type} is not a light frame",
                                 fits_path, imagetyp=image_type)
+
+    # ── Blank frame (issue #202) ───────────────────────────────────────────────
+    # Checked before plate solving so it is not reported as an ASTAP failure.
+    # Without EXPTIME a starless frame could just be too short to judge.
+    exposure_s = header.get("EXPTIME")
+    blank = (inspect_frame(raw_data, exposure_s=exposure_s,
+                           full_scale=full_scale)
+             if exposure_s is not None else None)
+    if blank:
+        logger.error("%s: %s", os.path.basename(fits_path), blank["message"])
+        return None, _rejection(
+            "frame", blank["reason_code"], blank["message"], fits_path,
+            str(header.get("OBJECT", "")).strip(),
+            filter=str(header.get("FILTER", "")).strip() or None,
+            **{k: blank[k] for k in
+               ("median", "p999", "star_count", "hot_pixel_count")})
 
     # ── Detector gain ──────────────────────────────────────────────────────────
     # Priority: FITS header EGAIN/CCDGAIN (camera-reported) > config > default
