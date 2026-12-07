@@ -1,0 +1,81 @@
+# Scaling to ~100 nodes
+
+Where the limits are, what has been fixed, and what remains. The scheduling
+algorithm is not the constraint; the serving path and failure handling are.
+
+## What the solver costs (`python -m sim sweep-nodes`, solver only, seed 42)
+
+| Fleet | CHORUS (2 nights) | Legacy `network_planner` (1 night) |
+|---|---|---|
+| 10 | 1.9 s | 1.4 s |
+| 25 | n/a | 9.2 s |
+| 50 | 10.6 s | 39.9 s |
+| 100 | 19.8 s | n/a |
+| 200 | 35.4 s | n/a |
+
+CHORUS is ~linear (~10 s per night's plan at 100 nodes); legacy is ~quadratic.
+Keep `scheduler.chorus` on. Excludes DB, astropy and weather I/O.
+
+## Measuring the serving path: `scripts/fleet_load.py`
+
+Drives N synthetic nodes (heartbeat 5 s observing / 60 s idle, plan polling, one
+SSE stream each) against a cloud and reports per-endpoint p50/p95/p99, errors,
+and a `/health` probe. Use a scratch database and a staging cloud, never
+production. See the script docstring for the two-step `seed` / `run` usage.
+
+Results, 100 nodes, 33% observing, production gunicorn (`-w 1 --threads 8`),
+local Postgres (`fsync=off`, no network hop: absolute numbers are optimistic,
+the before/after ratios are what matter):
+
+| Scenario | heartbeat p50 / p99 | node req. errors | SSE streams |
+|---|---|---|---|
+| Before: scrypt keys, no SSE | 38.9 / 64 ms | 0% | n/a |
+| Before: SSE embedded in API (the default) | all time out | 100% (API wedged) | 8 of 100 |
+| After: fast key hash, no SSE | 5.5 / 20 ms | 0% | n/a |
+| After: embedded SSE, capped (default 4) | 5.4 / 42 ms | 0% | 4 (96 poll) |
+| After: separate gevent realtime service | 5.0 / 14 ms | 0% | 100 of 100 |
+
+## Fixed
+
+1. **Per-request auth cost.** Node keys are server-generated 256-bit tokens, so
+   a slow KDF added ~30 ms CPU to every request for no security. New keys are
+   stored as `sha256$...`; legacy `scrypt$` rows verify once and upgrade
+   themselves on first successful auth (`cloud/registry.py`).
+2. **SSE starving the API.** With `EMBED_REALTIME=1` (default) each connected node
+   pinned one of 8 gunicorn threads; 8 nodes took the API (incl. `/health`)
+   down. Embedded streams are now capped (`EMBED_REALTIME_MAX_STREAMS`, default
+   4); extra nodes get a 503 and poll (`realtime/app.py`).
+3. **Synchronised herds.** Heartbeat, plan-poll and SSE-reconnect waits on the
+   node now carry +/-10% jitter (`src/cloud_communicator.py`).
+
+## Do before going past ~10 nodes (config, no code)
+
+- Run the gevent realtime service (`railway.realtime.toml`), set
+  `EMBED_REALTIME=0` on the API, and set `cloud.realtime_url` in node configs.
+  Without it only `EMBED_REALTIME_MAX_STREAMS` nodes get live push.
+- Move background loops off the API process: `RUN_BACKGROUND_LOOPS=0` on the
+  API, a second service with it on. A 10-20 s CPU-bound replan currently holds
+  the API worker's GIL.
+- Confirm a persistent volume (or object storage) backs `cloud_data/`.
+
+## Remaining (not done)
+
+- **Heartbeat write amplification.** ~5-6 autocommitted statements per
+  heartbeat, rewriting the wide `nodes` row and `last_conditions` every 5 s.
+  Do one transaction; write `nodes.last_heartbeat` at most every 30-60 s and keep
+  the fast cadence for `node_live_state` only.
+- **DB pool** is 20 connections and raises (not waits) when exhausted
+  (`cloud/db.py`); size it with threads/workers and Postgres `max_connections`.
+- **Weather prefetch** is serial per site with 15-20 s timeouts and no negative
+  caching (`network_planner.py`); prefetch concurrently, cache failures.
+- **On-demand plan generation.** `GET /plan` for a node with no current plan
+  runs CHORUS in the request; the harness saw 0.3-0.6 s per call (inflated by
+  the sandbox having no internet for weather). A cold start could stampede it.
+- **Staged node rollout.** No canary/percentage rollout for self-update.
+- **Fleet-level alert rollup** (`nights.watch_live` alerts per node).
+- **Ingest / plate-solve worker** still runs in the API process
+  (`Dockerfile.solver` was never written).
+- **Science saturation.** In the sim, accepted measurements did not grow past
+  ~50 nodes on the fixed `launch_50_nodes` catalog (328/308/301 at 50/100/200,
+  one seed). Run a multi-seed sweep with a scaled catalog to see what 100 nodes
+  is actually buying.

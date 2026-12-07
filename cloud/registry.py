@@ -38,7 +38,29 @@ _SCRYPT_P = 1
 _SCRYPT_DKLEN = 32
 
 
+_FAST_PREFIX = "sha256$"
+
+
+def _is_hashed(stored) -> bool:
+    return isinstance(stored, str) and stored.startswith(("scrypt$", _FAST_PREFIX))
+
+
 def _hash_api_key(api_key: str) -> str:
+    """Hash a node API key for storage.
+
+    Node keys are always server-generated 256-bit random tokens
+    (``secrets.token_urlsafe(32)``), so a slow KDF buys nothing: there is no
+    low-entropy secret to brute-force. A plain SHA-256 costs microseconds,
+    where scrypt cost ~30 ms of CPU on *every* authenticated request -- the
+    dominant per-request cost once a fleet heartbeats every few seconds.
+    Legacy ``scrypt$`` rows still verify and are upgraded on next success.
+    """
+    digest = hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()
+    return f"{_FAST_PREFIX}{digest}"
+
+
+def _hash_api_key_scrypt(api_key: str) -> str:
+    """Legacy slow format; kept for tests and for reading old rows."""
     raw = (api_key or "").encode("utf-8")
     salt = secrets.token_bytes(16)
     dk = hashlib.scrypt(
@@ -54,6 +76,10 @@ def _hash_api_key(api_key: str) -> str:
 
 def _verify_api_key(api_key: str, stored_hash: str) -> bool:
     raw = (api_key or "").encode("utf-8")
+    if isinstance(stored_hash, str) and stored_hash.startswith(_FAST_PREFIX):
+        expected = stored_hash[len(_FAST_PREFIX):]
+        actual = hashlib.sha256(raw).hexdigest()
+        return hmac.compare_digest(actual, expected)
     if isinstance(stored_hash, str) and stored_hash.startswith("scrypt$"):
         try:
             _, n_s, r_s, p_s, salt_hex, dk_hex = stored_hash.split("$", 5)
@@ -117,7 +143,7 @@ def register_node(info: dict, lp_api_key: str = "", trusted_relink: bool = False
         if existing and not trusted_relink:
             if not _verify_api_key(info.get("api_key", ""), existing["api_key"]):
                 raise ValueError("node_id already registered with a different API key")
-            if isinstance(existing.get("api_key"), str) and not existing["api_key"].startswith("scrypt$"):
+            if not str(existing.get("api_key") or "").startswith(_FAST_PREFIX):
                 db.execute(
                     "UPDATE nodes SET api_key = %s WHERE node_id = %s",
                     (_hash_api_key(info.get("api_key", "")), existing["node_id"]),
@@ -266,9 +292,13 @@ def authenticate(node_id: str, api_key: str) -> Optional[dict]:
     if row is None:
         return None
     stored = row.get("api_key")
-    if isinstance(stored, str) and stored.startswith("scrypt$"):
+    if _is_hashed(stored):
         if not _verify_api_key(api_key, stored):
             return None
+        if not stored.startswith(_FAST_PREFIX):
+            # Legacy scrypt row: pay the slow verify once, then never again.
+            db.execute("UPDATE nodes SET api_key = %s WHERE node_id = %s",
+                       (_hash_api_key(api_key), node_id))
     else:
         if not isinstance(stored, str) or not secrets.compare_digest(stored, api_key):
             return None

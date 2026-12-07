@@ -58,6 +58,19 @@ def _make_pair_token() -> str:
     return f"{word}-{digits}"
 
 logger = logging.getLogger("cloud_communicator")
+
+# Fleet-wide periodic loops (heartbeat, plan poll, SSE reconnect) all start
+# from the same moments -- a cloud restart, a deploy, an outage ending -- and
+# fixed intervals keep every node in lockstep afterwards. A small random
+# spread turns that herd of simultaneous requests into a smooth trickle.
+_JITTER_FRAC = 0.2
+
+
+def _jittered(seconds: float) -> float:
+    """*seconds* spread uniformly over +/-10% (``_JITTER_FRAC`` total width)."""
+    if seconds <= 0:
+        return seconds
+    return seconds * (1.0 + random.uniform(-_JITTER_FRAC / 2, _JITTER_FRAC / 2))
 AGENT_VERSION = "1.0.0"
 
 def _utc_offset_hours() -> float:
@@ -737,6 +750,7 @@ class CloudCommunicator:
         """Sleep for *interval* seconds, waking early on stop() or request_heartbeat()."""
         step = 1.0
         elapsed = 0.0
+        interval = _jittered(interval)
         while elapsed < interval and not self._stop.is_set() and not self._kick.is_set():
             self._stop.wait(min(step, interval - elapsed))
             elapsed += step
@@ -789,7 +803,7 @@ class CloudCommunicator:
                             self._on_sse_event(line[6:].strip())
             except Exception as exc:
                 logger.debug("SSE connection dropped: %s", exc)
-                self._stop.wait(backoff)
+                self._stop.wait(_jittered(backoff))
                 backoff = min(backoff * 2, 60.0)
 
     def _on_sse_event(self, kind: str) -> None:
@@ -865,7 +879,7 @@ class CloudCommunicator:
                     self._poll_config_patches()
                 except Exception as exc:
                     logger.debug("Config patch poll failed: %s", exc)
-            self._stop.wait(self._plan_poll_s)
+            self._stop.wait(_jittered(self._plan_poll_s))
 
     def _record_clock_sample(self, server_time: str, sent_at: float,
                              received_at: float) -> None:
