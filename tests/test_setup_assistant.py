@@ -142,3 +142,33 @@ class GuestLink(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SetupStateAndErrorTests(unittest.TestCase):
+    """A saved telescope that failed to connect must be retryable from the setup page."""
+
+    def test_setup_state_reports_the_port_to_retry(self):
+        import src.dashboard as dash
+        with dash._state_lock:
+            dash._state["server"] = {"address": "172.22.6.32", "port": 32323}
+        state = dash._setup_state()
+        self.assertEqual(state["address"], "172.22.6.32")
+        self.assertEqual(state["port"], 32323)
+
+    def test_unreachable_message_points_at_retry_not_only_the_router(self):
+        import src.dashboard as dash
+        msg = dash._friendly_conn_error(
+            "telescope", "172.22.6.32", 32323, ConnectionError("timed out"))
+        self.assertIn("Try again", msg)
+        self.assertIn("retrying on its own", msg)
+
+    def test_setup_state_falls_back_to_saved_server_after_failed_connect(self):
+        from unittest.mock import patch
+        import src.dashboard as dash
+        with dash._state_lock:
+            dash._state["server"] = None  # what _do_connect leaves after a failure
+        cfg = {"alpaca": {"default_server": {"address": "172.22.6.32", "port": 32323}}}
+        with patch.object(dash, "_load_config", return_value=cfg):
+            state = dash._setup_state()
+        self.assertEqual(state["address"], "172.22.6.32")
+        self.assertEqual(state["port"], 32323)
