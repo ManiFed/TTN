@@ -4894,7 +4894,7 @@ def _do_connect(host: str, port: int, set_as_default: bool = False) -> tuple[dic
             friendly = _friendly_conn_error("camera", host, port, exc)
             errors.append(friendly)
             with _state_lock:
-                _state["camera"]["error"] = friendly
+                _state["camera"].update(connected=False, error=friendly)
             _cam = None
 
     if devices.get("focuser", {}).get("enabled", False):
@@ -4991,6 +4991,74 @@ def _supervisor_connect(host: str, port: int) -> bool:
     return status == 200
 
 
+def _supervisor_camera_ok() -> bool:
+    """False when an enabled camera is down and should be retried."""
+    if _manual_disconnect:
+        return True
+    if not (_load_config().get("devices", {}).get("camera", {}) or {}).get("enabled", False):
+        return True
+    with _state_lock:
+        if not _state.get("server"):
+            return True
+        # Never swap the camera out from under a capture in progress.
+        if _state["camera"].get("exposing") or _sched_state.get("current_phase") == "exposing":
+            return True
+        connected = bool(_state["camera"].get("connected"))
+    return _cam is not None and connected
+
+
+def _supervisor_reconnect_camera() -> bool:
+    """Reconnect only the camera, serialized with every capture/device command."""
+    global _cam
+    # Live stacking, manual captures, and scheduled captures all hold this
+    # lock while using the camera. Holding it across connect + replacement
+    # prevents swapping _cam during a frame, and prevents a capture starting
+    # between the ownership check and the replacement.
+    with _device_lock:
+        if _manual_disconnect:
+            return False
+        cfg = _load_config()
+        if not (cfg.get("devices", {}).get("camera", {}) or {}).get("enabled", False):
+            return False
+        with _state_lock:
+            srv = _state.get("server")
+        if not srv:
+            return False
+        host, port = srv["address"], srv["port"]
+        num = cfg.get("devices", {}).get("camera", {}).get("device_number", 0)
+        cam = Camera(host, port, num, cfg.get("alpaca", {}).get("api_version", 1))
+        try:
+            cam.connect()
+        except Exception as exc:
+            # A slow failure from an old server must not overwrite the state
+            # of a newer connection (or undo an explicit disconnect).
+            with _state_lock:
+                if not _manual_disconnect and _state.get("server") == srv:
+                    _state["camera"]["connected"] = False
+                    _state["camera"]["error"] = _friendly_conn_error(
+                        "camera", host, port, exc)
+            return False
+
+        # Disconnect/switch can be requested while connect() is in flight.
+        # Release the candidate if it no longer belongs to the active session.
+        with _state_lock:
+            stale = _manual_disconnect or _state.get("server") != srv
+            if not stale:
+                _cam = cam
+                _state["camera"].update(enabled=True, connected=True, error=None)
+        if stale:
+            try:
+                cam.disconnect()
+            except Exception as exc:
+                logger.warning("Could not release stale camera connection: %s", exc)
+            return False
+
+        logger.info("Camera reconnected to %s:%s", host, port)
+        if _cloud is not None:
+            _cloud.request_heartbeat()
+        return True
+
+
 def _supervisor_watcher_ok() -> bool:
     if _image_watcher is None:
         return False
@@ -5027,52 +5095,56 @@ def _revive_image_watcher() -> bool:
 def api_disconnect():
     global _tel, _cam, _cover, _foc, _manual_disconnect
     _manual_disconnect = True
-    with _state_lock:
-        _server = _state.get("server") or {}
-    _disc_host = _server.get("address", "")
-    _disc_port = _server.get("port", "")
-    _poller_stop.set()
-    with _state_lock:
-        _state["connected"] = False
-        _state["telescope"]["connected"] = False
-        _state["camera"]["connected"] = False
-        _state["focuser"]["connected"] = False
-        _state["server"] = None
-    try:
-        if _tel is not None:
-            _tel.disconnect()
-    except Exception:
-        pass
-    try:
-        if _cam is not None:
-            _cam.disconnect()
-    except Exception:
-        pass
-    try:
-        if _foc is not None:
-            _foc.disconnect()
-    except Exception:
-        pass
-    try:
-        if _cover is not None:
-            _cover.disconnect()
-    except Exception:
-        pass
-    _tel   = None
-    _cam   = None
-    _cover = None
-    _foc   = None
-    with _state_lock:
-        _state["telescope"]["arm_state"] = None
-        _state["telescope"]["arm_busy"]  = False
-        _state["cover"].update(connected=False, error=None)
-    if _disc_host:
-        logger.info("Disconnected from %s:%s", _disc_host, _disc_port)
-    else:
-        logger.info("Disconnected from ALPACA server")
-    if _cloud is not None:
-        _cloud.request_heartbeat()
-    return jsonify({"ok": True})
+    # Wait for any in-flight camera reconnect/capture before releasing devices.
+    # The reconnect path checks _manual_disconnect again before publishing its
+    # candidate, and this lock ensures a late candidate cannot outlive disconnect.
+    with _device_lock:
+        with _state_lock:
+            _server = _state.get("server") or {}
+        _disc_host = _server.get("address", "")
+        _disc_port = _server.get("port", "")
+        _poller_stop.set()
+        with _state_lock:
+            _state["connected"] = False
+            _state["telescope"]["connected"] = False
+            _state["camera"]["connected"] = False
+            _state["focuser"]["connected"] = False
+            _state["server"] = None
+        try:
+            if _tel is not None:
+                _tel.disconnect()
+        except Exception:
+            pass
+        try:
+            if _cam is not None:
+                _cam.disconnect()
+        except Exception:
+            pass
+        try:
+            if _foc is not None:
+                _foc.disconnect()
+        except Exception:
+            pass
+        try:
+            if _cover is not None:
+                _cover.disconnect()
+        except Exception:
+            pass
+        _tel   = None
+        _cam   = None
+        _cover = None
+        _foc   = None
+        with _state_lock:
+            _state["telescope"]["arm_state"] = None
+            _state["telescope"]["arm_busy"]  = False
+            _state["cover"].update(connected=False, error=None)
+        if _disc_host:
+            logger.info("Disconnected from %s:%s", _disc_host, _disc_port)
+        else:
+            logger.info("Disconnected from ALPACA server")
+        if _cloud is not None:
+            _cloud.request_heartbeat()
+        return jsonify({"ok": True})
 
 
 @app.route("/api/telescope/unpark", methods=["POST"])
@@ -8612,6 +8684,8 @@ def launch(port: int = 5173) -> None:
         persist_default_server=_supervisor_persist_default,
         fetch_identity=_supervisor_fetch_identity,
         is_dark=lambda: bool(_cloud_state().get("is_dark")),
+        camera_ok=_supervisor_camera_ok,
+        reconnect_camera=_supervisor_reconnect_camera,
     )
     _supervisor.start()
     _start_self_updater()
