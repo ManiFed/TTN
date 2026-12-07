@@ -1,7 +1,7 @@
 """Issue #204: a blank Seestar serial must not leave a stale name or veto reconnect."""
 
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from src.node_supervisor import NodeSupervisor
 
@@ -43,6 +43,49 @@ class BlankSerialReconnect(unittest.TestCase):
         connect = self.run_once(_entry("Seestar S50", "different"))
         self.assertNotIn(("10.0.0.2", 32323),
                          [c.args for c in connect.call_args_list])
+
+    def test_exact_serial_preferred_over_blank_serial(self):
+        blank = {"address": "10.0.0.3", "port": 32323,
+                 "device_name": "Seestar S50", "serial": ""}
+        exact = _entry("Seestar S50", "mine")
+        connect = MagicMock(side_effect=lambda h, p: h != "10.0.0.1")
+        _supervisor([blank, exact], "mine", connect)._check_device_connection(1.0)
+        hosts = [c.args[0] for c in connect.call_args_list]
+        self.assertEqual(hosts[1], "10.0.0.2")
+        self.assertNotIn("10.0.0.3", hosts)
+
+    def test_ambiguous_blank_serials_rejected(self):
+        a = _entry("Seestar S50")
+        b = {"address": "10.0.0.3", "port": 32323,
+             "device_name": "Seestar S50", "serial": ""}
+        connect = MagicMock(return_value=False)
+        _supervisor([a, b], "mine", connect)._check_device_connection(1.0)
+        hosts = [c.args[0] for c in connect.call_args_list]
+        self.assertNotIn("10.0.0.2", hosts)
+        self.assertNotIn("10.0.0.3", hosts)
+
+
+class StaleNameOnConnect(unittest.TestCase):
+    def test_name_saved_and_serial_preserved_when_serial_blank(self):
+        import src.dashboard as dash
+        cfg = {"alpaca": {"api_version": 1},
+               "devices": {"telescope": {"enabled": True, "device_number": 0}}}
+        patches = []
+        with patch.object(dash, "_load_config", return_value=cfg), \
+             patch.object(dash, "Telescope", return_value=MagicMock()), \
+             patch.object(dash, "_safety_mgr", None), \
+             patch.object(dash, "_sync_mount_site_time"), \
+             patch("alpaca.discovery._fetch_device_info",
+                   return_value={"device_name": "Seestar S50", "serial": ""}), \
+             patch("src.config_patch.apply_config_patch") as apply, \
+             patch.object(dash, "_tel", None), patch.object(dash, "_cam", None), \
+             patch.object(dash, "_foc", None), patch.object(dash, "_cover", None):
+            try:
+                dash._do_connect("10.0.0.9", 32323)
+            except Exception:
+                pass  # later device phases are irrelevant here
+        apply.assert_called_once_with(
+            {"observatory": {"telescope_name": "Seestar S50"}})
 
 
 if __name__ == "__main__":

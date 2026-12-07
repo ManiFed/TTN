@@ -279,6 +279,19 @@ class NodeSupervisor:
             want_serial = str(
                 (cfg.get("observatory") or {}).get("telescope_serial") or ""
             ).strip().lower()
+            # Exact serial matches are tried before anything else, so a
+            # blank-serial device can never win ahead of the right scope.
+            found = sorted(
+                found,
+                key=lambda e: 0 if want_serial and str(
+                    e.get("serial") or "").strip().lower() == want_serial else 1)
+            # A blank serial proves nothing about *which* Seestar answered
+            # (the name is shared by every unit), so only fall back to it when
+            # it is unambiguous: exactly one verified blank-serial candidate.
+            blank_candidates = [
+                e for e in found
+                if not str(e.get("serial") or "").strip()
+                and is_verified_seestar(str(e.get("device_name") or ""))]
             for entry in found:
                 alt_host = str(entry.get("address") or "")
                 alt_port = int(entry.get("port") or 0)
@@ -301,6 +314,12 @@ class NodeSupervisor:
                             "Supervisor: skipping discovered %s:%d — not a "
                             "verified Seestar (identified as '%s')",
                             alt_host, alt_port, device_name or "(unknown)")
+                        continue
+                    if len(blank_candidates) != 1:
+                        logger.info(
+                            "Supervisor: skipping blank-serial %s:%d — %d "
+                            "blank-serial Seestars found, cannot tell which "
+                            "is ours", alt_host, alt_port, len(blank_candidates))
                         continue
                 elif want_serial:
                     # A known serial (UniqueID) is the strongest identifier —
