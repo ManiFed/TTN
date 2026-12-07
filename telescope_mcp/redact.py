@@ -36,8 +36,8 @@ def _secret_values(value: Any, path: tuple = ()):
     elif isinstance(value, list):
         for i, v in enumerate(value):
             yield from _secret_values(v, path + (i,))
-    elif isinstance(value, str) and is_secret(path) and should_mask(value):
-        yield value
+    elif is_secret(path) and should_mask(value) and not isinstance(value, bool):
+        yield type(value), value
 
 
 def redact(value: Any) -> Any:
@@ -53,7 +53,7 @@ def redact(value: Any) -> Any:
             return {k: walk(x, path + (k,)) for k, x in v.items()}
         if isinstance(v, list):
             return [walk(x, path + (i,)) for i, x in enumerate(v)]
-        if isinstance(v, str) and v in secrets:
+        if (type(v), v) in secrets:
             return MASK
         if is_secret(path) and should_mask(v):
             return MASK

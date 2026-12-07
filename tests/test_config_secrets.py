@@ -83,6 +83,7 @@ class ConfigSecretsTest(TempCwdTestCase):
         head = "observatory:\n  name: t\nsafety: {}\ncloud: {}\nalpaca: {}\n"
         for body in (
             "aavso:\n  password: &pw hunter2\nother: *pw\n",
+            "aavso:\n  password: &pw 987654\nother: *pw\n",
             "defaults: &d {username: observer1, password: hunter2}\n"
             "aavso:\n  <<: *d\n",
             "aavso:\n  <<: {username: observer1, password: hunter2}\n",
@@ -92,7 +93,7 @@ class ConfigSecretsTest(TempCwdTestCase):
                 before = self.stored()
                 text = self.client.get("/api/config").get_data(as_text=True)
                 parsed = self.client.get("/api/config/parsed").get_data(as_text=True)
-                for secret in ("observer1", "hunter2"):
+                for secret in ("observer1", "hunter2", "987654"):
                     self.assertNotIn(secret, text + parsed)
                 resp = self.client.post(
                     "/api/config", data=text, content_type="text/yaml")
