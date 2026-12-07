@@ -3234,7 +3234,7 @@ def _run_stacking_bg(
     global _stacker, _stack_preview_b64
 
     stacker = LiveStacker()
-    stacker.filter_name = _selected_filter_name()
+    stacker.filter_name = None  # read under _device_lock at the first frame
     with _stack_lock:
         _stacker = stacker
         _stack_preview_b64 = None
@@ -3267,6 +3267,9 @@ def _run_stacking_bg(
                 break
             try:
                 with _device_lock:
+                    # Under the lock, any filter move has finished.
+                    if stacker.filter_name is None:
+                        stacker.filter_name = _selected_filter_name()
                     _cam.expose(exposure_s, readout_timeout=60.0, cancel_check=_cancelled)
                     img = _cam.image_array()
             except ExposureCancelled:
@@ -4988,8 +4991,9 @@ def api_filter_set():
         return jsonify({"error": "Filter change failed: "
                                  f"{_cover_failure_reason(exc)}"}), 502
     finally:
+        # Publish the settled name before a waiting capture can read it.
+        _read_filter_wheel()
         _device_lock.release()
-    _read_filter_wheel()
     with _state_lock:
         return jsonify({"ok": True, **_state["filterwheel"]})
 

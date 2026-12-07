@@ -73,6 +73,46 @@ class FocuserFilterWheelTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         wheel.set_position_by_name.assert_called_once_with("ir")
 
+    def test_new_filter_name_is_published_before_the_lock_is_released(self):
+        wheel = self._wheel()
+        free_during_reads = []
+
+        def probe():
+            def attempt():
+                got = dash._device_lock.acquire(blocking=False)
+                free_during_reads.append(got)
+                if got:
+                    dash._device_lock.release()
+            other = threading.Thread(target=attempt)
+            other.start()
+            other.join()
+            return 1
+
+        wheel.position.side_effect = probe
+        with patch.object(dash, "_wheel", wheel):
+            resp = self.client.post("/api/filter", json={"name": "IR"})
+        self.assertEqual(resp.status_code, 200)
+        # First read is the name check, the second follows the move.
+        self.assertEqual(free_during_reads, [True, False])
+
+    def test_stack_records_the_filter_once_it_holds_the_device(self):
+        class MoveFinishesWhileWaiting:
+            def __enter__(self):
+                dash._state["filterwheel"]["name"] = "IR"
+
+            def __exit__(self, *exc):
+                return False
+
+        cam = MagicMock()
+        cam.expose.side_effect = dash.ExposureCancelled("stop")
+        dash._state["filterwheel"]["name"] = "LP"
+        with patch.object(dash, "_cam", cam), \
+                patch.object(dash, "_stacker", None), \
+                patch.object(dash, "_device_lock", MoveFinishesWhileWaiting()), \
+                patch.object(dash, "_preview_commands_allowed", return_value=True):
+            dash._run_stacking_bg(1, 0.1, 1, export_science=False)
+            self.assertEqual(dash._stacker.filter_name, "IR")
+
     def test_live_stack_blocks_filter_change(self):
         wheel = self._wheel()
         with patch.object(dash, "_wheel", wheel), \
