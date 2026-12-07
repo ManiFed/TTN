@@ -114,3 +114,24 @@ def test_moving_the_site_flags_the_old_horizon_mask(site_config):
     assert reply["horizon_scan_needed"] is True
     client.post("/api/safety/horizon-mask", json={"polygon": []})
     assert client.get("/api/site").get_json()["horizon_scan_needed"] is False
+
+
+def test_session_end_without_manual_site_returns_home_everywhere(site_config):
+    dashboard._on_cloud_location(31.55, -99.38)
+    dashboard._on_cloud_location(40.0, -100.0, session=True)
+    dashboard._on_cloud_location(31.55, -99.38)
+    assert dashboard._load_config()["safety"]["observer"]["latitude"] == 31.55
+    assert dashboard._observer_lat_lon_from_disk()[0] == 31.55
+
+
+@pytest.mark.parametrize("session_lat, updates", [(40.0, 0), (0, 1)])
+def test_site_update_leaves_session_sky_brightness(monkeypatch, session_lat, updates):
+    from cloud import registry
+    statements = []
+    monkeypatch.setattr(registry.db, "execute", lambda sql, args=(): statements.append(sql))
+    monkeypatch.setattr(registry.db, "query_one",
+                        lambda *a: {"portable": 1, "session_lat": session_lat})
+    monkeypatch.setattr(registry, "fetch_light_pollution", lambda *a: (21.0, 3))
+    assert registry.update_location(
+        "n", {"latitude": 31.55, "longitude": -99.38, "elevation": 500})["ok"]
+    assert sum("light_pollution_mpsas" in s for s in statements) == updates

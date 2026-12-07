@@ -477,11 +477,22 @@ def update_location(node_id: str, site: dict, lp_api_key: str = "") -> dict:
     if not (-90 <= lat <= 90 and -180 <= lon <= 180 and -430 <= elev <= 9000) \
             or (lat == 0 and lon == 0):
         return {"ok": False, "error": "coordinates out of range"}
-    mpsas, bortle = fetch_light_pollution(lat, lon, lp_api_key)
-    db.execute("UPDATE nodes SET latitude = %s, longitude = %s, elevation = %s, "
-               "light_pollution_mpsas = %s, bortle = %s WHERE node_id = %s",
-               (lat, lon, elev, mpsas, bortle, node_id))
+    db.execute("UPDATE nodes SET latitude = %s, longitude = %s, elevation = %s "
+               "WHERE node_id = %s", (lat, lon, elev, node_id))
+    node = db.query_one("SELECT portable, session_lat FROM nodes WHERE node_id = %s",
+                        (node_id,))
+    # During a session these columns describe the session site; end_session
+    # brings them back to the fixed one.
+    if not (node and node.get("portable") and node.get("session_lat")):
+        _store_sky_brightness(node_id, lat, lon, lp_api_key)
     return {"ok": True}
+
+
+def _store_sky_brightness(node_id: str, lat: float, lon: float,
+                          lp_api_key: str) -> None:
+    mpsas, bortle = fetch_light_pollution(lat, lon, lp_api_key)
+    db.execute("UPDATE nodes SET light_pollution_mpsas = %s, bortle = %s "
+               "WHERE node_id = %s", (mpsas, bortle, node_id))
 
 
 def update_characterization(node_id: str, report: dict) -> dict:
@@ -946,13 +957,17 @@ def start_session(node_id: str, lat: float, lon: float, city: str,
     return {"mpsas": mpsas, "bortle": bortle}
 
 
-def end_session(node_id: str) -> None:
+def end_session(node_id: str, lp_api_key: str = "") -> None:
     """Explicitly end a portable node's session — sets status back to sleeping."""
     db.execute(
         "UPDATE nodes SET status = 'sleeping', session_lat = 0, session_lon = 0,"
         " session_city = '', session_site_name = '' WHERE node_id = %s AND portable = 1",
         (node_id,),
     )
+    node = db.query_one("SELECT portable, latitude, longitude FROM nodes "
+                        "WHERE node_id = %s", (node_id,))
+    if node and node.get("portable") and (node.get("latitude") or node.get("longitude")):
+        _store_sky_brightness(node_id, node["latitude"], node["longitude"], lp_api_key)
     logger.info("Session ended: node %s → sleeping", node_id)
 
 

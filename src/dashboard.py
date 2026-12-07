@@ -3858,8 +3858,11 @@ def _on_cloud_location(lat: float, lon: float, session: bool = False) -> None:
         elif manual:
             cfg["observatory"] = {**obs_cfg, "latitude": lat, "longitude": lon,
                                   "site_source": "manual"}
-        elif moved:
-            cfg["observatory"] = {**obs_cfg, "site_source": "cloud"}
+        elif moved or obs_cfg.get("site_source") == "cloud_session":
+            # Both sections: observatory wins on the next load, and may still
+            # hold the session site mirrored into it.
+            cfg["observatory"] = {**obs_cfg, "latitude": lat, "longitude": lon,
+                                  "site_source": "cloud"}
         atomic_write_text("config.yaml", yaml.dump(
             cfg, default_flow_style=False, sort_keys=False, allow_unicode=True))
         if _safety_mgr is not None:

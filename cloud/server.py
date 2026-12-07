@@ -2537,7 +2537,7 @@ def api_me_end_session(user, node_id):
     """Manually end a portable node's session (sets it back to sleeping)."""
     if not _assert_owns_node(user["user_id"], node_id):
         return jsonify({"error": "node not found"}), 404
-    registry.end_session(node_id)
+    registry.end_session(node_id, _config.get("light_pollution", {}).get("api_key", ""))
     return jsonify({"ok": True})
 
 
