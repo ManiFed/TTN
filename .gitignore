@@ -1,6 +1,8 @@
 .DS_Store
 */.DS_Store
 .codex/
+.claude/
+.github/
 .superpowers/
 __pycache__/
 *.pyc
