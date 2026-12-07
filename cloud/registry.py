@@ -39,11 +39,8 @@ _SCRYPT_P = 1
 _SCRYPT_DKLEN = 32
 
 
-_FAST_PREFIX = "sha256$"
-
-
 def _is_hashed(stored) -> bool:
-    return isinstance(stored, str) and stored.startswith(("scrypt$", _FAST_PREFIX))
+    return isinstance(stored, str) and stored.startswith("scrypt$")
 
 
 def _hash_api_key(api_key: str) -> str:
@@ -80,10 +77,6 @@ def _hash_api_key_scrypt(api_key: str) -> str:
 
 def _verify_api_key(api_key: str, stored_hash: str) -> bool:
     raw = (api_key or "").encode("utf-8")
-    if isinstance(stored_hash, str) and stored_hash.startswith(_FAST_PREFIX):
-        expected = stored_hash[len(_FAST_PREFIX):]
-        actual = hashlib.sha256(raw).hexdigest()
-        return hmac.compare_digest(actual, expected)
     if isinstance(stored_hash, str) and stored_hash.startswith("scrypt$"):
         try:
             _, n_s, r_s, p_s, salt_hex, dk_hex = stored_hash.split("$", 5)
@@ -147,7 +140,7 @@ def register_node(info: dict, lp_api_key: str = "", trusted_relink: bool = False
         if existing and not trusted_relink:
             if not _verify_api_key(info.get("api_key", ""), existing["api_key"]):
                 raise ValueError("node_id already registered with a different API key")
-            if not str(existing.get("api_key") or "").startswith(_FAST_PREFIX):
+            if not str(existing.get("api_key") or "").startswith("scrypt$"):
                 # The upsert below writes existing["api_key"] back.
                 existing["api_key"] = _hash_api_key(info.get("api_key", ""))
 
@@ -297,12 +290,15 @@ def authenticate(node_id: str, api_key: str) -> Optional[dict]:
     if _is_hashed(stored):
         if not _verify_api_key(api_key, stored):
             return None
-        if not stored.startswith(_FAST_PREFIX):
-            # Legacy scrypt row: pay the slow verify once, then never again.
-            db.execute("UPDATE nodes SET api_key = %s WHERE node_id = %s",
-                       (_hash_api_key(api_key), node_id))
     else:
-        if not isinstance(stored, str) or not secrets.compare_digest(stored, api_key):
+        if not isinstance(stored, str):
+            return None
+        if stored.startswith("sha256$"):
+            expected = stored[len("sha256$"):]
+            actual = hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()
+            if not hmac.compare_digest(actual, expected):
+                return None
+        elif not secrets.compare_digest(stored, api_key):
             return None
         db.execute("UPDATE nodes SET api_key = %s WHERE node_id = %s",
                    (_hash_api_key(api_key), node_id))
