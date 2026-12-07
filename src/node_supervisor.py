@@ -425,6 +425,11 @@ def prune_old_files(retention_days: float, dirs=_PRUNE_DIRS,
     """Delete regular files older than the retention window. Returns count."""
     cutoff = (now or time.time()) - retention_days * 86400.0
     protected = _pending_science_files()
+    if protected is None:
+        # Cannot tell which frames are still waiting to upload. Deleting
+        # blind could destroy unsent science, so skip this sweep.
+        logger.warning("Retention sweep skipped: outbox unreadable")
+        return 0
     removed = 0
     for d in dirs:
         try:
@@ -446,24 +451,33 @@ def prune_old_files(retention_days: float, dirs=_PRUNE_DIRS,
     return removed
 
 
-def _pending_science_files(path: Path = Path("data") / "node_outbox.db") -> set[Path]:
-    """Raw FITS referenced by unacknowledged SQLite payloads are never pruned."""
+def _pending_science_files(
+        path: Path = Path("data") / "node_outbox.db") -> Optional[set[Path]]:
+    """Raw FITS referenced by unacknowledged SQLite payloads are never pruned.
+
+    Returns None when the outbox exists but cannot be read, so the caller
+    can refuse to delete anything rather than treat "unknown" as "nothing".
+    """
     if not path.exists():
         return set()
     out: set[Path] = set()
     try:
         conn = sqlite3.connect(str(path), timeout=2)
         try:
-            rows = conn.execute("SELECT payload FROM outbox WHERE priority>=90").fetchall()
+            rows = conn.execute(
+                "SELECT payload FROM outbox WHERE priority>=90").fetchall()
         finally:
             conn.close()
-        for (raw,) in rows:
+    except Exception:
+        return None
+    for (raw,) in rows:
+        try:
             payload = json.loads(raw)
             candidate = payload.get("_raw_fits_path")
             if not candidate and isinstance(payload.get("frame"), dict):
                 candidate = payload["frame"].get("_raw_fits_path")
             if candidate:
                 out.add(Path(candidate).resolve())
-    except Exception:
-        return set()
+        except Exception:
+            continue    # one bad row must not unprotect the others
     return out
