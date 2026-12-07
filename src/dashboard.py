@@ -115,6 +115,9 @@ _state: dict[str, Any] = {
         "arm_state": None,
         "arm_busy":  False,
         "site_time": None,      # last mount site/UTC sync + read-back (issue #149)
+        # ISO-8601 UTC time of the last successful device read (issue #208);
+        # /api/status adds age_s computed from it at request time.
+        "updated_at": None,
     },
     "camera": {
         "enabled":          False,
@@ -4286,6 +4289,70 @@ def _emit_heartbeat() -> None:
     logger.info("Heartbeat — all systems nominal | %s", " | ".join(parts))
 
 
+# Incremented each time a slew is accepted.  A status read that began under an
+# older generation may predate the slew, so it cannot clear slewing (#208).
+_slew_gen: int = 0
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _mark_slew_started() -> None:
+    """Report slewing=true as soon as a slew is accepted (issue #208).
+
+    The poller only refreshes once a second, so without this the status can
+    say slewing=false right after a slew call returns.  updated_at is left
+    alone: no device read happened, so ra/dec keep their true age.  Reads that
+    began before this call are rejected via the slew generation counter.
+    """
+    global _slew_gen
+    with _state_lock:
+        _slew_gen += 1
+        _state["telescope"]["slewing"] = True
+
+
+def _add_telescope_age(snapshot: dict) -> None:
+    """Add age_s (seconds since updated_at) to a status snapshot's telescope block."""
+    tel = snapshot.get("telescope", {})
+    age = None
+    ts = tel.get("updated_at")
+    if ts:
+        try:
+            age = round(max(0.0, (datetime.now(timezone.utc)
+                                  - datetime.fromisoformat(ts)).total_seconds()), 3)
+        except (TypeError, ValueError):
+            age = None
+    tel["age_s"] = age
+
+
+def _refresh_telescope_state() -> None:
+    """Read the mount directly and update _state (used by /api/status?fresh=true)."""
+    if _tel is None:
+        return
+    with _state_lock:
+        if not _state["telescope"]["enabled"]:
+            return
+    with _state_lock:
+        gen = _slew_gen
+    try:
+        ra = float(_tel.ra())
+        dec = float(_tel.dec())
+        slewing = bool(_tel.is_slewing())
+        parked = bool(_tel.is_parked())
+        tracking = bool(_tel.is_tracking())
+    except Exception as exc:
+        logger.warning("Fresh telescope read failed; serving cached state: %s", exc)
+        return
+    with _state_lock:
+        if not slewing and gen != _slew_gen:
+            slewing = True  # read began before the slew was accepted
+        _state["telescope"].update(
+            connected=True, error=None, ra=ra, dec=dec, slewing=slewing,
+            parked=parked, tracking=tracking, updated_at=_utc_now_iso(),
+        )
+
+
 def _poll_loop() -> None:
     _tel_connected_prev: Optional[bool] = None
     _cam_connected_prev: Optional[bool] = None
@@ -4297,6 +4364,8 @@ def _poll_loop() -> None:
             cam_enabled = _state["camera"]["enabled"]
 
         if tel_enabled and _tel is not None:
+            with _state_lock:
+                read_gen = _slew_gen
             try:
                 # Coerce to float here rather than storing the raw device
                 # response: a malformed/non-numeric reply (firmware hiccup,
@@ -4312,10 +4381,12 @@ def _poll_loop() -> None:
                 tracking = bool(_tel.is_tracking())
                 arm_state = _read_arm_state()
                 with _state_lock:
+                    if not slewing and read_gen != _slew_gen:
+                        slewing = True  # read began before a slew was accepted (#208)
                     _state["telescope"].update(
                         connected=True, error=None, ra=ra, dec=dec,
                         slewing=slewing, parked=parked, tracking=tracking,
-                        arm_state=arm_state,
+                        arm_state=arm_state, updated_at=_utc_now_iso(),
                     )
                 if _tel_connected_prev is False:
                     logger.info("Telescope connection restored")
@@ -4629,9 +4700,14 @@ setup_assistant.register(
 
 @app.route("/api/status")
 def api_status():
+    # Issue #208: ?fresh=true reads the mount directly instead of serving the
+    # up-to-1 s-old poller copy.
+    if str(request.args.get("fresh", "")).lower() in ("1", "true", "yes"):
+        _refresh_telescope_state()
     with _state_lock:
         snapshot = copy.deepcopy(_state)
         gen_at_check = _safety_error_gen
+    _add_telescope_age(snapshot)
     if _commissioning is not None:
         snapshot["commissioning"] = _commissioning.status()
     # _state["error"] is written by _on_safety_unsafe() when a stop trips.
@@ -5395,6 +5471,7 @@ def api_slew():
                 _check_mount_idle_for_slew()
                 _sync_mount_site_time("slew")
                 _tel.begin_slew_altaz(alt, az)
+            _mark_slew_started()
         except Exception as exc:
             if (busy := _slew_busy_response(exc)) is not None:
                 return busy
@@ -5417,6 +5494,7 @@ def api_slew():
                 with _device_lock:
                     _check_mount_idle_for_slew()
                     _tel.begin_slew(ra_h, dec_d)
+                _mark_slew_started()
                 logger.info("Alt-Az fallback slew: RA=%.4f h  Dec=%.4f °", ra_h, dec_d)
             except Exception as exc2:
                 if (busy := _slew_busy_response(exc2)) is not None:
@@ -5452,6 +5530,7 @@ def api_slew():
                 _check_mount_idle_for_slew()
                 _sync_mount_site_time("slew")
                 _tel.begin_slew(ra, dec)
+            _mark_slew_started()
             _remember_commanded_slew(ra, dec, label="api_slew")
         except Exception as exc:
             if (busy := _slew_busy_response(exc)) is not None:
