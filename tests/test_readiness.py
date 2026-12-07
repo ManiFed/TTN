@@ -218,6 +218,12 @@ class LiveIncidentTest(unittest.TestCase):
         self.assertFalse(told)
         mail.assert_not_called()
 
+    def test_sleeping_node_is_not_alerted(self):
+        self.node["status"] = "sleeping"
+        told, mail, _ = self.report()
+        self.assertFalse(told)
+        mail.assert_not_called()
+
     def test_alert_bookkeeping_has_no_scheduler_penalty(self):
         from cloud import incidents
         self.assertEqual(
@@ -242,3 +248,11 @@ class LiveIncidentTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EventTimeTest(unittest.TestCase):
+    def test_uses_event_unix_time_and_falls_back(self):
+        from src.cloud_communicator import _event_time
+        self.assertEqual(_event_time({"unix": 1700000000.0}).timestamp(), 1700000000.0)
+        self.assertLess((datetime.now(timezone.utc) - _event_time({})).total_seconds(), 5)
+        self.assertLess((datetime.now(timezone.utc) - _event_time({"unix": "x"})).total_seconds(), 5)

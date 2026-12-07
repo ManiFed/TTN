@@ -208,6 +208,8 @@ def on_node_incident(node: dict, incident_type: str,
                 now - occurred_at).total_seconds() > LIVE_MAX_AGE_S:
             return False
         nid = node["node_id"]
+        if registry.effective_status(node) != "active":
+            return False  # sleeping/vacation: idle on purpose
         lat, lon = _site(node)
         if (lat, lon) == (0.0, 0.0) or _solar_elevation(
                 lat, lon, now.timestamp()) >= _threshold(node):
