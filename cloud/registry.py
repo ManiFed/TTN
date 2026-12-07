@@ -294,10 +294,9 @@ def authenticate(node_id: str, api_key: str) -> Optional[dict]:
         if not isinstance(stored, str):
             return None
         if stored.startswith("sha256$"):
-            expected = stored[len("sha256$"):]
-            actual = hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()
-            if not hmac.compare_digest(actual, expected):
-                return None
+            # Legacy weak-hash format is no longer accepted for authentication.
+            # Force fail-closed so credentials must be re-issued through recovery.
+            return None
         elif not secrets.compare_digest(stored, api_key):
             return None
         db.execute("UPDATE nodes SET api_key = %s WHERE node_id = %s",
