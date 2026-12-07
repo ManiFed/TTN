@@ -8,6 +8,8 @@ is a real instrument on the other end and it can be pointed at the sun.
 
 from __future__ import annotations
 
+import time
+
 from ..client import AgentClient
 from ..guard import require_confirmation, require_non_production, untrusted
 from ..redact import redact
@@ -289,6 +291,30 @@ def register(server, agent: AgentClient) -> None:
         return agent.post("/api/telescope/site-time/sync", timeout=30.0)
 
     @server.tool()
+    def node_site() -> dict:
+        """The observatory site in use and where it came from.
+
+        ``source`` is manual, config, cloud, cloud_session, ip_geolocation (a
+        guess that can be tens of km out) or unset.
+        """
+        return agent.get("/api/site")
+
+    @server.tool()
+    def node_set_site(latitude: float, longitude: float, elevation: float,
+                      confirm: bool = False) -> dict:
+        """Set the observatory site: degrees (east positive) and metres.
+
+        Saves it, updates the live sun/horizon safety checks, re-syncs the
+        mount and tells the cloud. A wrong site makes those safety checks
+        wrong, so use the owner's real coordinates. Requires confirm=true.
+        """
+        require_non_production("change the observatory site")
+        require_confirmation(confirm, "change the observatory site")
+        return agent.post("/api/site",
+                          {"latitude": latitude, "longitude": longitude,
+                           "elevation": elevation}, timeout=60.0)
+
+    @server.tool()
     def node_slew(ra_hours: float, dec_deg: float) -> dict:
         """Slew the telescope to given coordinates. RA in hours, Dec in degrees.
 
@@ -318,7 +344,9 @@ def register(server, agent: AgentClient) -> None:
         Optional ``target_name`` / ``auid`` writes a real OBJECT (not
         ``Manual RA …``) so photometry/VSP can resolve comparison stars (#89).
 
-        This returns as soon as the exposure starts. Afterwards check
+        For up to 60 s of total exposure this waits and returns ``fits_written``
+        (the saved paths) and ``error``. Longer runs return at once: read
+        ``node_status`` → ``camera.last_exposure`` later. Either way check
         ``node_status`` → ``camera.blank_frame``: if set, no light is reaching
         the sensor (cap, arm, dew, filter, cloud), so stop and tell the owner.
         """
@@ -330,8 +358,23 @@ def register(server, agent: AgentClient) -> None:
             body["target_name"] = tn
         elif au:
             body["auid"] = au
-        return agent.post("/api/camera/expose", body,
-                          timeout=max(60.0, seconds * count + 30.0))
+        started = agent.post("/api/camera/expose", body,
+                             timeout=max(60.0, seconds * count + 30.0))
+        req = started.get("request_id") if isinstance(started, dict) else None
+        if not req or seconds * count > 60:
+            return started
+        deadline = time.monotonic() + seconds * count + 60
+        while time.monotonic() < deadline:
+            time.sleep(1.0)
+            last = ((agent.get("/api/status") or {}).get("camera") or {}
+                    ).get("last_exposure") or {}
+            if last.get("request_id") != req:
+                continue
+            if last.get("done"):
+                return {**started, "fits_written": last.get("fits_written"),
+                        "error": last.get("error")}
+        return {**started, "fits_written": None,
+                "error": "still not finished: check camera.last_exposure later"}
 
     @server.tool()
     def node_abort_exposure() -> dict:

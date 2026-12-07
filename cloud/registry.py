@@ -11,6 +11,7 @@ the node's location.
 import json
 import logging
 import secrets
+import threading
 import hashlib
 import hmac
 import os
@@ -464,6 +465,39 @@ def heartbeat(node_id: str, conditions: Optional[dict] = None, *,
     sql += " WHERE node_id = %s"
     params.append(node_id)
     (tx or db).execute(sql, tuple(params))
+
+
+def update_location(node_id: str, site: dict, lp_api_key: str = "") -> dict:
+    """Replace a node's fixed coordinates, leaving everything else alone."""
+    try:
+        lat = float(site["latitude"])
+        lon = float(site["longitude"])
+        elev = float(site["elevation"])
+    except (KeyError, TypeError, ValueError):
+        return {"ok": False, "error": "latitude, longitude and elevation required"}
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180 and -430 <= elev <= 9000) \
+            or (lat == 0 and lon == 0):
+        return {"ok": False, "error": "coordinates out of range"}
+    db.execute("UPDATE nodes SET latitude = %s, longitude = %s, elevation = %s "
+               "WHERE node_id = %s", (lat, lon, elev, node_id))
+    node = db.query_one("SELECT portable, session_lat FROM nodes WHERE node_id = %s",
+                        (node_id,))
+    # During a session these columns describe the session site; end_session
+    # brings them back to the fixed one.
+    if not (node and node.get("portable") and node.get("session_lat")):
+        _store_sky_brightness(node_id, lat, lon, lp_api_key)
+    return {"ok": True}
+
+
+def _store_sky_brightness(node_id: str, lat: float, lon: float,
+                          lp_api_key: str) -> None:
+    mpsas, bortle = fetch_light_pollution(lat, lon, lp_api_key)
+    # While the lookup ran a session may have started or the fixed site moved;
+    # either way this result is stale.
+    db.execute("UPDATE nodes SET light_pollution_mpsas = %s, bortle = %s "
+               "WHERE node_id = %s AND latitude = %s AND longitude = %s "
+               "AND NOT (portable = 1 AND COALESCE(session_lat, 0) <> 0)",
+               (mpsas, bortle, node_id, lat, lon))
 
 
 def update_characterization(node_id: str, report: dict) -> dict:
@@ -928,13 +962,21 @@ def start_session(node_id: str, lat: float, lon: float, city: str,
     return {"mpsas": mpsas, "bortle": bortle}
 
 
-def end_session(node_id: str) -> None:
+def end_session(node_id: str, lp_api_key: str = "") -> None:
     """Explicitly end a portable node's session — sets status back to sleeping."""
     db.execute(
         "UPDATE nodes SET status = 'sleeping', session_lat = 0, session_lon = 0,"
         " session_city = '', session_site_name = '' WHERE node_id = %s AND portable = 1",
         (node_id,),
     )
+    node = db.query_one("SELECT portable, latitude, longitude FROM nodes "
+                        "WHERE node_id = %s", (node_id,))
+    if node and node.get("portable") and (node.get("latitude") or node.get("longitude")):
+        # The lookup can outlast the caller's timeout, so don't make it wait.
+        threading.Thread(
+            target=_store_sky_brightness,
+            args=(node_id, node["latitude"], node["longitude"], lp_api_key),
+            daemon=True, name="lp-refresh").start()
     logger.info("Session ended: node %s → sleeping", node_id)
 
 

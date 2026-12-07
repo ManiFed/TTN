@@ -658,6 +658,16 @@ def api_characterization(node):
     return (jsonify(result), 200) if result.get("ok") else (jsonify(result), 400)
 
 
+@app.route("/api/v1/nodes/location", methods=["POST"])
+@require_node
+def api_node_location(node):
+    """The owner corrected the node's fixed site."""
+    result = registry.update_location(
+        node["node_id"], _json_body(),
+        _config.get("light_pollution", {}).get("api_key", ""))
+    return (jsonify(result), 200) if result.get("ok") else (jsonify(result), 400)
+
+
 @app.route("/api/v1/nodes/heartbeat", methods=["POST"])
 @require_node
 def api_heartbeat(node):
@@ -695,7 +705,8 @@ def api_heartbeat(node):
     # portable node moved to a new site never told its own safety/horizon
     # logic -- this lets it notice the change and re-run a horizon scan.
     if bool(node.get("portable")) and node.get("session_lat") not in (None, 0, 0.0):
-        observer = {"latitude": node["session_lat"], "longitude": node["session_lon"]}
+        observer = {"latitude": node["session_lat"], "longitude": node["session_lon"],
+                    "session": True}
     else:
         observer = {"latitude": node["latitude"], "longitude": node["longitude"]}
     reply = {
@@ -2526,7 +2537,7 @@ def api_me_end_session(user, node_id):
     """Manually end a portable node's session (sets it back to sleeping)."""
     if not _assert_owns_node(user["user_id"], node_id):
         return jsonify({"error": "node not found"}), 404
-    registry.end_session(node_id)
+    registry.end_session(node_id, _config.get("light_pollution", {}).get("api_key", ""))
     return jsonify({"ok": True})
 
 

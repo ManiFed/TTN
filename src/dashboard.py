@@ -51,6 +51,7 @@ from src.photometry import run_survey_pipeline as _run_survey_pipeline
 from src.aavso_submission import submit as _aavso_submit, preflight as _aavso_preflight
 from src.fits_export import export_enhanced_fits as _export_fits
 from src.geolocation import enrich_config_with_location
+from src.config_patch import apply_config_patch
 from src.config_secrets import redact_text, restore, restore_text
 from telescope_mcp.redact import redact
 from src.telescope_specs import enrich_config_with_telescope
@@ -133,6 +134,7 @@ _state: dict[str, Any] = {
         "exposure_duration": None,
         "exposure_readout_timeout": None,
         "exposure_generation": 0,
+        "last_exposure": None,  # {request_id, done, fits_written, error}
     },
     "focuser": {
         "enabled":   False,
@@ -3148,6 +3150,7 @@ def _run_centering_bg(
                 solver=solver_type,
                 solver_path=solver_path,
                 search_radius=radius,
+                pixel_scale=float(phot.get("pixel_scale") or 0) or None,
                 fallback_search_radius=float(
                     phot.get("astap_fallback_search_radius", 60)),
                 cancel_check=_cancelled,
@@ -3818,7 +3821,7 @@ def _run_horizon_scan(
             _scan_state["running"] = False
 
 
-def _on_cloud_location(lat: float, lon: float) -> None:
+def _on_cloud_location(lat: float, lon: float, session: bool = False) -> None:
     """Cloud told us the node's current effective observer location (a
     portable node's active session site, or its fixed coordinates). The
     node agent has no other way to learn this -- it only knows whatever
@@ -3836,6 +3839,12 @@ def _on_cloud_location(lat: float, lon: float) -> None:
         cfg = _load_config()
         if "safety" not in cfg or cfg["safety"] is None:
             cfg["safety"] = {}
+        obs_cfg = cfg.get("observatory") or {}
+        manual = obs_cfg.get("manual_site")
+        if manual and not session:
+            # The owner's explicit site outranks the registered one, including
+            # when a session elsewhere has just ended.
+            lat, lon = float(manual["latitude"]), float(manual["longitude"])
         observer = cfg["safety"].get("observer") or {}
         old_lat, old_lon = observer.get("latitude"), observer.get("longitude")
         moved = (
@@ -3844,6 +3853,16 @@ def _on_cloud_location(lat: float, lon: float) -> None:
             or abs(float(old_lon) - lon) > 0.01
         )
         cfg["safety"]["observer"] = {**observer, "latitude": lat, "longitude": lon}
+        if session:
+            cfg["observatory"] = {**obs_cfg, "site_source": "cloud_session"}
+        elif manual:
+            cfg["observatory"] = {**obs_cfg, "latitude": lat, "longitude": lon,
+                                  "site_source": "manual"}
+        elif moved or obs_cfg.get("site_source") == "cloud_session":
+            # Both sections: observatory wins on the next load, and may still
+            # hold the session site mirrored into it.
+            cfg["observatory"] = {**obs_cfg, "latitude": lat, "longitude": lon,
+                                  "site_source": "cloud"}
         atomic_write_text("config.yaml", yaml.dump(
             cfg, default_flow_style=False, sort_keys=False, allow_unicode=True))
         if _safety_mgr is not None:
@@ -4243,6 +4262,7 @@ def _auto_horizon_scan() -> None:
         if "safety" not in cfg or cfg["safety"] is None:
             cfg["safety"] = {}
         cfg["safety"]["horizon_mask"] = result
+        (cfg.get("observatory") or {}).pop("horizon_scan_needed", None)
         atomic_write_text("config.yaml", yaml.dump(
             cfg, default_flow_style=False, sort_keys=False, allow_unicode=True))
         if _safety_mgr is not None:
@@ -5465,6 +5485,78 @@ def api_arm_close():
     return _command_arm("close")
 
 
+def _site_source() -> str:
+    """Where the configured site came from: manual, config, cloud,
+    cloud_session, ip_geolocation (a guess) or unset."""
+    obs = _load_config().get("observatory") or {}
+    if obs.get("site_source"):
+        return str(obs["site_source"])
+    lat, lon = _observer_lat_lon_from_disk()
+    return "config" if (lat or lon) else "unset"
+
+
+def _site_report() -> dict:
+    lat, lon, elev = _observer_site_from_disk()
+    source = _site_source()
+    if source == "ip_geolocation" and not (lat or lon):
+        obs = _load_config().get("observatory") or {}
+        lat, lon = obs.get("latitude"), obs.get("longitude")
+    warnings = []
+    if source == "ip_geolocation":
+        warnings.append("The site is a guess from this computer's internet "
+                        "address. Set the real one with node_set_site.")
+    if not elev:
+        warnings.append("Elevation is not set.")
+    scan_needed = bool((_load_config().get("observatory") or {})
+                       .get("horizon_scan_needed"))
+    if scan_needed:
+        warnings.append("The horizon mask is from the previous site. Run "
+                        "node_horizon_scan_start when it is safe to move.")
+    return {"latitude": lat, "longitude": lon, "elevation": elev,
+            "horizon_scan_needed": scan_needed,
+            "source": source, "warnings": warnings}
+
+
+@app.route("/api/site")
+def api_site_get():
+    return jsonify(_site_report())
+
+
+@app.route("/api/site", methods=["POST"])
+def api_site_post():
+    """Set the observatory site: config, live safety manager, mount, cloud."""
+    data = request.get_json(silent=True) or {}
+    try:
+        lat = float(data["latitude"])
+        lon = float(data["longitude"])
+        elev = float(data["elevation"])
+    except (KeyError, TypeError, ValueError):
+        return jsonify({"error": "latitude, longitude and elevation must be numbers"}), 400
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180 and -430 <= elev <= 9000) \
+            or (lat == 0 and lon == 0):
+        return jsonify({"error": "latitude, longitude or elevation out of range"}), 400
+    site = {"latitude": lat, "longitude": lon, "elevation": elev}
+    old_lat, old_lon = _observer_lat_lon_from_disk()
+    observatory = {**site, "site_source": "manual", "manual_site": site}
+    # The horizon mask describes the old site's obstructions. A scan moves the
+    # mount, so ask for one instead of starting it.
+    if ((abs(old_lat - lat) > 0.01 or abs(old_lon - lon) > 0.01)
+            and (_load_config().get("safety") or {}).get("horizon_mask")):
+        observatory["horizon_scan_needed"] = True
+    try:
+        apply_config_patch({"observatory": observatory,
+                            "safety": {"observer": site}})
+    except Exception:
+        logger.exception("Saving the observatory site failed")
+        return jsonify({"error": "Could not save configuration"}), 500
+    if _safety_mgr is not None:
+        _safety_mgr.set_observer(lat, lon)
+    mount = _sync_mount_site_time("site_changed") if _tel is not None else None
+    cloud_updated = bool(_cloud is not None and _cloud.update_location(lat, lon, elev))
+    return jsonify({**_site_report(), "mount_sync": mount,
+                    "cloud_updated": cloud_updated})
+
+
 @app.route("/api/telescope/site-time")
 def api_telescope_site_time():
     """Read-only: the mount's UTCDate / site lat, lon, elevation + clock offset.
@@ -5484,7 +5576,8 @@ def api_telescope_site_time():
         logger.info("Mount site/time read: %s failed: %s", attr, msg)
     lat, lon, elev = _observer_site_from_disk()
     reading = _public_site_time(reading) or {}
-    reading["configured"] = {"latitude": lat, "longitude": lon, "elevation": elev}
+    reading["configured"] = {"latitude": lat, "longitude": lon, "elevation": elev,
+                             "source": _site_source()}
     with _state_lock:
         reading["last_sync"] = copy.deepcopy(_state["telescope"].get("site_time"))
     return jsonify(reading)
@@ -5870,6 +5963,9 @@ def api_expose():
                 "— proceeding with the new exposure anyway")
 
     req_id = uuid.uuid4().hex[:10]
+    with _state_lock:
+        _state["camera"]["last_exposure"] = {
+            "request_id": req_id, "done": False, "fits_written": [], "error": None}
 
     def _do():
         _pier_cam_pause.set()
@@ -6091,6 +6187,11 @@ def api_expose():
                         logger.error(silent)
                     elif fits_written:
                         _state["camera"]["error"] = None
+                    _state["camera"]["last_exposure"] = {
+                        "request_id": req_id, "done": True,
+                        "fits_written": [os.path.relpath(p) for p in fits_written],
+                        "error": (last_error or (None if fits_written
+                                  else "no FITS was written"))}
             # Issue #133/#127: release Seestar firmware capture-active so the
             # next StartExposure within ~5s succeeds without manual abort.
             try:
@@ -6106,6 +6207,7 @@ def api_expose():
         duration, binning, binning, count, readout_timeout)
     return jsonify({
         "ok": True,
+        "request_id": req_id,
         "duration": duration,
         "count": count,
         "readout_timeout": readout_timeout,
@@ -6537,26 +6639,67 @@ def api_photometry_enqueue():
 _fits_header_cache: dict = {}  # path -> (mtime, size, object, date_obs)
 
 
+_fits_header_errors: set = set()
+
+
+def _fits_files_on_disk(export_dir: str) -> list:
+    """(mtime, path, date folder, source, stat) for every FITS the node holds."""
+    with _state_lock:
+        watch = str(_state.get("image_watcher", {}).get("watch_path") or "")
+    found, seen = [], set()
+    for source, root in (("fits_export", export_dir), ("data_fits", "data/fits"),
+                         ("image_watcher", watch)):
+        if not root or not os.path.isdir(root):
+            continue
+        for folder, _dirs, names in os.walk(root):
+            for name in names:
+                if not name.lower().endswith((".fits", ".fit")):
+                    continue
+                path = os.path.join(folder, name)
+                real = os.path.realpath(path)
+                try:
+                    stat = os.stat(path)
+                except OSError:
+                    continue
+                if real in seen:
+                    continue
+                seen.add(real)
+                parent = os.path.basename(folder)
+                if source != "fits_export" or folder == root:
+                    parent = datetime.fromtimestamp(
+                        stat.st_mtime, timezone.utc).strftime("%Y-%m-%d")
+                found.append((stat.st_mtime, path, parent, source, stat))
+    found.sort(key=lambda item: item[:2], reverse=True)
+    return found
+
+
 def _fits_header_info(path: str, stat) -> tuple:
     """OBJECT / DATE-OBS for a FITS file, cached by (mtime, size)."""
     cached = _fits_header_cache.get(path)
     if cached and cached[0] == stat.st_mtime and cached[1] == stat.st_size:
         return cached[2], cached[3]
     obj = date_obs = ""
+    _fits_header_errors.discard(path)
     try:
         from astropy.io import fits as _fits
         with _fits.open(path, memmap=False, ignore_missing_simple=True) as hdul:
             obj      = str(hdul[0].header.get("OBJECT", ""))
             date_obs = str(hdul[0].header.get("DATE-OBS", ""))
-    except Exception:
-        pass
+    except Exception as exc:
+        # Often a frame still being written: say so, and retry next time.
+        logger.warning("Cannot read FITS header of %s: %s", path, exc)
+        _fits_header_errors.add(path)
+        _fits_header_cache.pop(path, None)
+        return obj, date_obs
     _fits_header_cache[path] = (stat.st_mtime, stat.st_size, obj, date_obs)
     return obj, date_obs
 
 
 @app.route("/api/fits/list")
 def api_fits_list():
-    """FITS frames on disk, newest first.
+    """FITS frames on disk, newest (by file time) first.
+
+    Covers fits_export/, data/fits/ and the image-watcher path.
 
     Query params: ``limit`` (default 100, max 1000), ``date`` (exact date
     folder name), ``object`` (case-insensitive substring of OBJECT). Headers
@@ -6575,34 +6718,29 @@ def api_fits_list():
     export_dir = cfg.get("photometry", {}).get("fits_export", {}).get("export_dir", "fits_export")
     files = []
     truncated = False
-    if os.path.isdir(export_dir) and limit > 0:
-        date_dirs = sorted(
-            (e for e in os.scandir(export_dir) if e.is_dir()),
-            key=lambda e: e.name, reverse=True,
-        )
-        for date_dir in date_dirs:
-            if date_filter and date_dir.name != date_filter:
-                continue
-            for entry in sorted(os.scandir(date_dir.path), key=lambda e: e.name, reverse=True):
-                if not entry.name.lower().endswith((".fits", ".fit")):
-                    continue
-                stat = entry.stat()
-                obj, date_obs = _fits_header_info(entry.path, stat)
-                if obj_filter and obj_filter not in obj.lower():
-                    continue
-                if len(files) >= limit:
-                    truncated = True
-                    break
-                files.append({
-                    "filename": entry.name,
-                    "date":     date_dir.name,
-                    "size_kb":  round(stat.st_size / 1024, 1),
-                    "object":   obj,
-                    "date_obs": date_obs,
-                    "path":     os.path.relpath(entry.path),
-                })
-            if truncated:
-                break
+    for _mtime, path, date, source, stat in (
+            _fits_files_on_disk(export_dir) if limit > 0 else []):
+        if date_filter and date != date_filter:
+            continue
+        obj, date_obs = _fits_header_info(path, stat)
+        unreadable = path in _fits_header_errors
+        if obj_filter and obj_filter not in obj.lower():
+            continue
+        if len(files) >= limit:
+            truncated = True
+            break
+        entry = {
+            "filename": os.path.basename(path),
+            "date":     date,
+            "size_kb":  round(stat.st_size / 1024, 1),
+            "object":   obj,
+            "date_obs": date_obs,
+            "path":     os.path.relpath(path),
+            "source":   source,
+        }
+        if unreadable:
+            entry["header_error"] = True
+        files.append(entry)
     return jsonify({"files": files, "count": len(files), "truncated": truncated})
 
 
@@ -6775,6 +6913,7 @@ def api_horizon_mask_post():
         cfg["safety"]["horizon_mask"] = [[float(p[0]), float(p[1])] for p in polygon]
     else:
         cfg["safety"].pop("horizon_mask", None)
+    (cfg.get("observatory") or {}).pop("horizon_scan_needed", None)
     try:
         atomic_write_text("config.yaml", yaml.dump(
             cfg, default_flow_style=False, sort_keys=False, allow_unicode=True))

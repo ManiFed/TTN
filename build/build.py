@@ -68,9 +68,13 @@ BINARIES_DIR = ROOT / "build" / "binaries"
 # contains astap.exe. No aarch64 Linux build is published directly on
 # hnsky.org anymore (only via a SourceForge redirect) -- omitted for now,
 # falls back to pointing-WCS like any other unlisted platform.
+# macOS bundles the command-line solver (astap_cli): the GUI build raised an
+# "Access violation" dialog on every unattended solve (issue #206).
 _ASTAP_RELEASES = {
-    "darwin_arm64":  "https://www.hnsky.org/astap_mac_M1.zip",
-    "darwin_x86_64": "https://www.hnsky.org/astap_mac_X86_64.zip",
+    "darwin_arm64":  ("https://sourceforge.net/projects/astap-program/files/macOS%20installer/astap_command-line_version_macOS_"
+                     "M1.zip/download"),
+    "darwin_x86_64": ("https://sourceforge.net/projects/astap-program/files/macOS%20installer/astap_command-line_version_macOS_"
+                     "x86_64.zip/download"),
     "linux_x86_64":  "https://www.hnsky.org/astap_amd64.tar.gz",
     "windows_amd64": "https://www.hnsky.org/astapwin32.zip",
 }
@@ -97,12 +101,16 @@ def download_astap_binaries() -> bool:
     BINARIES_DIR.mkdir(parents=True, exist_ok=True)
     dest = BINARIES_DIR / ("astap.exe" if platform.system() == "Windows" else "astap")
 
-    if dest.exists():
-        print(f"  ASTAP binary already at {dest.relative_to(ROOT)}")
-        return True
-
     key = _platform_key()
     url = _ASTAP_RELEASES.get(key)
+    # Records which download produced the cached binary, so a changed URL
+    # (GUI build -> astap_cli) is not masked by an earlier checkout's file.
+    stamp = BINARIES_DIR / "astap.source"
+    if dest.exists() and (not url or (stamp.exists() and stamp.read_text() == url)):
+        print(f"  ASTAP binary already at {dest.relative_to(ROOT)}")
+        return True
+    dest.unlink(missing_ok=True)
+
     if not url:
         print(f"  WARNING: No ASTAP release URL for platform '{key}' — skipping")
         return False
@@ -114,7 +122,7 @@ def download_astap_binaries() -> bool:
         return False
 
     with tempfile.TemporaryDirectory() as tmp:
-        archive = Path(tmp) / Path(url).name
+        archive = Path(tmp) / Path(url.removesuffix("/download")).name
         print("  Downloading...", end=" ", flush=True)
         try:
             # HTTPS release URL is validated above.
@@ -138,6 +146,7 @@ def download_astap_binaries() -> bool:
         shutil.copy2(extracted, dest)
         if platform.system() != "Windows":
             dest.chmod(0o755)
+        stamp.write_text(url)
         print(f"done → {dest.relative_to(ROOT)}")
 
     return True
@@ -238,10 +247,10 @@ def _extract_astap(archive: Path, workdir: Path):
         with zipfile.ZipFile(archive) as zf:
             for entry in zf.namelist():
                 base = entry.rsplit("/", 1)[-1]
-                if base in ("astap.exe", "astap"):
+                if base in ("astap.exe", "astap", "astap_cli"):
                     zf.extract(entry, workdir)
                     extracted = (workdir / entry).resolve()
-                    if base == "astap":
+                    if base != "astap.exe":
                         extracted.chmod(0o755)
                     return extracted
         return None
