@@ -12,6 +12,7 @@ is identical to the old SQLite version so callers don't need to change.
     db.execute("INSERT …", params)
 """
 
+import contextlib
 import json
 import logging
 import os
@@ -1283,6 +1284,57 @@ def execute(sql: str, params: tuple = (), returning_id: bool = False) -> int:
                 row = cur.fetchone()
                 return row["id"] if row else 0
             return 0
+    finally:
+        release(conn)
+
+
+class Tx:
+    """Statements sharing one pooled connection and one commit.
+
+    Obtained from :func:`transaction`. Same parameter cleaning as the
+    module-level helpers; no statement here commits on its own.
+    """
+
+    def __init__(self, cur):
+        self._cur = cur
+
+    def execute(self, sql: str, params: tuple = ()) -> None:
+        self._cur.execute(sql, _clean_params(params))
+
+    def query(self, sql: str, params: tuple = ()) -> list:
+        self._cur.execute(sql, _clean_params(params))
+        return [dict(r) for r in self._cur.fetchall()]
+
+    def query_one(self, sql: str, params: tuple = ()) -> Optional[dict]:
+        rows = self.query(sql, params)
+        return rows[0] if rows else None
+
+    @contextlib.contextmanager
+    def savepoint(self):
+        """Run a best-effort block: a failing statement inside it is rolled
+        back and re-raised without aborting the surrounding transaction."""
+        self._cur.execute("SAVEPOINT tx_sp")
+        try:
+            yield
+        except Exception:
+            self._cur.execute("ROLLBACK TO SAVEPOINT tx_sp")
+            raise
+        else:
+            self._cur.execute("RELEASE SAVEPOINT tx_sp")
+
+
+@contextlib.contextmanager
+def transaction():
+    """One connection checkout and one commit for several statements.
+
+    Commits when the block exits normally, rolls back if it raises. Use for
+    hot paths that would otherwise pay a checkout + commit per statement.
+    """
+    conn = connect()
+    try:
+        with conn:
+            cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+            yield Tx(cur)
     finally:
         release(conn)
 

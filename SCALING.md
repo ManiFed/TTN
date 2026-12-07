@@ -47,6 +47,29 @@ the before/after ratios are what matter):
    4); extra nodes get a 503 and poll (`realtime/app.py`).
 3. **Synchronised herds.** Heartbeat, plan-poll and SSE-reconnect waits on the
    node now carry +/-10% jitter (`src/cloud_communicator.py`).
+4. **Heartbeat write amplification.** A beat used to make up to 5 separately
+   committed statements, rewriting the wide `nodes` row (with the
+   `last_conditions` JSON) every 5 s per observing node. Now it is one
+   transaction (`db.transaction()`): `node_live_state` is upserted on every beat,
+   the `nodes` row at most every `HEARTBEAT_DB_WRITE_MIN_S` (default 30 s) and
+   immediately on first contact, after a gap, or when the clock state changes.
+   The clock-skew write is folded into that same UPDATE. The previous live-state
+   row is locked (`FOR UPDATE`) so overlapping beats can't double-accrue dark
+   time, and live-state/accounting failures are isolated by savepoints so they
+   can never undo the beat. Cost of the throttle: `last_heartbeat` and
+   `last_conditions` can lag by up to 30 s; every consumer works in minutes.
+
+   Measured, 100 nodes all observing (20 beats/s, 60 s, Postgres counters):
+
+   | | before | after |
+   |---|---|---|
+   | commits/s | 64.2 | 21.9 (-66%) |
+   | `nodes` row updates/s | 20.1 | 3.1 (-85%) |
+   | `node_live_state` writes/s | 20.1 | 19.9 (unchanged by design) |
+   | heartbeat p95 / p99 | 19.3 / 40.6 ms | 11.2 / 19.9 ms |
+
+   Local Postgres, so the latency gain understates what a networked DB shows
+   (each saved commit is a saved round trip).
 
 ## Do before going past ~10 nodes (config, no code)
 
@@ -60,10 +83,6 @@ the before/after ratios are what matter):
 
 ## Remaining (not done)
 
-- **Heartbeat write amplification.** ~5-6 autocommitted statements per
-  heartbeat, rewriting the wide `nodes` row and `last_conditions` every 5 s.
-  Do one transaction; write `nodes.last_heartbeat` at most every 30-60 s and keep
-  the fast cadence for `node_live_state` only.
 - **DB pool** is 20 connections and raises (not waits) when exhausted
   (`cloud/db.py`); size it with threads/workers and Postgres `max_connections`.
 - **Weather prefetch** is serial per site with 15-20 s timeouts and no negative

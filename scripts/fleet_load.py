@@ -118,7 +118,10 @@ def run_node(cred, base, stats, stop, fast, speed, use_sse, timeout, sse_base=""
         stats.record(label, (time.perf_counter() - t0) * 1000.0, ok)
 
     def heartbeat_loop():
-        stop.wait(random.uniform(0, HEARTBEAT_IDLE_S / speed))   # desynchronise starts
+        # Desynchronise starts across one of this node's own intervals, so
+        # fast-heartbeat nodes reach steady state immediately.
+        stop.wait(random.uniform(
+            0, (HEARTBEAT_FAST_S if fast else HEARTBEAT_IDLE_S) / speed))
         while not stop.is_set():
             interval = (HEARTBEAT_FAST_S if fast else HEARTBEAT_IDLE_S) / speed
             body = {"conditions": {"utc_offset_hours": 0.0, "sky_temp_c": -20.0},

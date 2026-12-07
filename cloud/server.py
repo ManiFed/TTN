@@ -662,25 +662,33 @@ def api_characterization(node):
 @require_node
 def api_heartbeat(node):
     body = _json_body()
-    registry.heartbeat(node["node_id"], body.get("conditions"))
+    clock = None
     if body.get("clock_skew_s") is not None:
         try:
-            skew = float(body["clock_skew_s"])
-            db.execute("UPDATE nodes SET clock_skew_s=%s,clock_qualified_at=%s WHERE node_id=%s",
-                       (skew, _now() if body.get("clock_qualified") else "", node["node_id"]))
+            clock = (float(body["clock_skew_s"]), bool(body.get("clock_qualified")))
         except (TypeError, ValueError):
-            pass
+            clock = None
     # Live fleet state: fold the optional second-scale phase report into the
     # live fleet map. Old node agents omit "state" and simply don't appear live.
     state = body.get("state")
-    if isinstance(state, dict):
-        try:
-            live.record_state(
-                node["node_id"], state,
-                heartbeat_s=float(body.get("heartbeat_s") or 60.0),
-                utc_offset_hours=float(node.get("utc_offset_hours") or 0.0))
-        except Exception as exc:
-            logger.debug("live.record_state failed for %s: %s", node["node_id"], exc)
+    write_row = registry.heartbeat_write_due(node, clock)
+    # One transaction (one pool checkout, one commit) for everything this beat
+    # writes. The wide nodes row is only touched when due; the small
+    # node_live_state upsert still happens on every beat.
+    with db.transaction() as tx:
+        if write_row:
+            registry.heartbeat(node["node_id"], body.get("conditions"),
+                               clock=clock, tx=tx)
+        if isinstance(state, dict):
+            try:
+                with tx.savepoint():    # a live-state failure must not undo the beat
+                    live.record_state(
+                        node["node_id"], state,
+                        heartbeat_s=float(body.get("heartbeat_s") or 60.0),
+                        utc_offset_hours=float(node.get("utc_offset_hours") or 0.0),
+                        tx=tx)
+            except Exception as exc:
+                logger.debug("live.record_state failed for %s: %s", node["node_id"], exc)
     # Current effective observer location (session location for a portable
     # node with an active session, else the node's fixed coordinates). The
     # node agent only knows its own config-file location otherwise, so a

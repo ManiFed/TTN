@@ -13,6 +13,7 @@ import logging
 import secrets
 import hashlib
 import hmac
+import os
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -373,7 +374,50 @@ def reissue_api_key(node_id: str) -> Optional[str]:
     return new_api_key
 
 
-def heartbeat(node_id: str, conditions: Optional[dict] = None) -> None:
+#: A node on the fast (5 s) heartbeat would otherwise rewrite its wide `nodes`
+#: row, including the `last_conditions` JSON blob, twelve times a minute. Every
+#: reader of last_heartbeat/last_conditions works on minute-or-longer scales
+#: (stale cutoff 15 min, readiness and night review windows), so the row is
+#: written at most this often. Live second-scale state lives in
+#: node_live_state, which is still written on every beat.
+HEARTBEAT_WRITE_MIN_S = float(os.environ.get("HEARTBEAT_DB_WRITE_MIN_S", "30"))
+
+#: Clock skew changes smaller than this don't force an early row write.
+_CLOCK_SKEW_FORCE_S = 0.25
+
+
+def heartbeat_write_due(node_row: dict, clock: Optional[tuple] = None,
+                        now: Optional[datetime] = None) -> bool:
+    """Whether this beat must touch the nodes row (vs. only live state).
+
+    Always true for: first contact, a beat after a gap (the node was effectively
+    offline, so status/last_heartbeat must refresh immediately), a change in
+    clock-qualified state or a skew jump. Otherwise true once per
+    HEARTBEAT_WRITE_MIN_S. ``clock`` is (skew_s, qualified) from the beat.
+    """
+    if not node_row.get("first_heartbeat_at"):
+        return True
+    try:
+        last = datetime.fromisoformat(str(node_row.get("last_heartbeat")))
+        if last.tzinfo is None:
+            last = last.replace(tzinfo=timezone.utc)
+        age = ((now or datetime.now(timezone.utc)) - last).total_seconds()
+    except (TypeError, ValueError):
+        return True
+    if age >= HEARTBEAT_WRITE_MIN_S or age < 0:
+        return True
+    if clock is not None:
+        skew, qualified = clock
+        if bool(node_row.get("clock_qualified_at")) != bool(qualified):
+            return True
+        old = node_row.get("clock_skew_s")
+        if old is None or abs(float(old) - skew) >= _CLOCK_SKEW_FORCE_S:
+            return True
+    return False
+
+
+def heartbeat(node_id: str, conditions: Optional[dict] = None, *,
+              clock: Optional[tuple] = None, tx=None) -> None:
     """Record a heartbeat, optionally with current local conditions
     (sky temperature, detected cloud, safety state, utc_offset_hours, ...).
 
@@ -411,9 +455,14 @@ def heartbeat(node_id: str, conditions: Optional[dict] = None) -> None:
         if isinstance(offset, (int, float)) and -14.0 <= offset <= 14.0:
             sql += ", utc_offset_hours = %s"
             params.append(float(offset))
+    if clock is not None:
+        # Folded into this UPDATE rather than a second statement per beat.
+        skew, qualified = clock
+        sql += ", clock_skew_s = %s, clock_qualified_at = %s"
+        params.extend([skew, _now() if qualified else ""])
     sql += " WHERE node_id = %s"
     params.append(node_id)
-    db.execute(sql, tuple(params))
+    (tx or db).execute(sql, tuple(params))
 
 
 def update_characterization(node_id: str, report: dict) -> dict:
