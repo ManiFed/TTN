@@ -68,7 +68,7 @@ class TrackingGuardTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         tel.set_tracking.assert_called_once_with(True)
 
-    def test_failure_includes_detail(self):
+    def test_failure_returns_generic_error_without_exception_details(self):
         tel = MagicMock()
         tel.is_slewing.return_value = False
         tel.set_tracking.side_effect = RuntimeError("ErrorNumber 1279")
@@ -76,7 +76,10 @@ class TrackingGuardTests(unittest.TestCase):
             resp = self.client.post("/api/telescope/tracking",
                                     json={"enabled": True})
         self.assertEqual(resp.status_code, 500)
-        self.assertIn("1279", resp.get_json()["detail"])
+        body = resp.get_json()
+        self.assertEqual(body["error"], "Unable to set telescope tracking")
+        self.assertNotIn("detail", body)
+        self.assertNotIn("1279", resp.get_data(as_text=True))
 
 
 if __name__ == "__main__":
