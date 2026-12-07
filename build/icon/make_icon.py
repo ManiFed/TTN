@@ -1,98 +1,86 @@
 """Generate The Telescope Net app icon (build/icon.png, .icns, .ico).
 
-Run:  python build/icon/make_icon.py     (needs Pillow; .icns needs macOS iconutil)
+A real Hubble photo (build/icon/source) behind a "TTN" wordmark. Outputs are committed; re-run only to change
+the design.
+
+Run:  python build/icon/make_icon.py   (needs Pillow + numpy; .icns needs macOS iconutil;
+                                         the wordmark uses a macOS system font)
 """
-import math, shutil, subprocess, tempfile
+import shutil, subprocess, tempfile
 from pathlib import Path
-from PIL import Image, ImageDraw, ImageFilter
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 OUT = Path(__file__).resolve().parent.parent
-S = 2048  # supersampled canvas; downsampled to 1024
+N = 1024
 
 
-def radial(size, inner, outer, radius):
-    """Soft radial glow layer."""
-    g = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    d = ImageDraw.Draw(g)
-    c = size // 2
-    steps = 60
-    for i in range(steps, 0, -1):
-        t = i / steps
-        a = int(inner[3] * (1 - t) ** 2)
-        r = int(radius * t)
-        d.ellipse([c - r, c - r, c + r, c + r], fill=(*inner[:3], a))
-    return g
+SRC = Path(__file__).resolve().parent / "source" / "ngc346_hubble.jpg"
 
 
-def build():
-    img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    # Background squircle (macOS icon grid: ~824/1024 body, we fill full for simplicity)
-    bg = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    bd = ImageDraw.Draw(bg)
-    m = int(S * 0.05)
-    bd.rounded_rectangle([m, m, S - m, S - m], radius=int(S * 0.225), fill=(4, 7, 22, 255))
-    # vertical gradient wash
-    grad = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    gd = ImageDraw.Draw(grad)
-    for y in range(S):
-        t = y / S
-        gd.line([(0, y), (S, y)], fill=(30, 50, 120, int(90 * (1 - t))))
-    mask = bg.split()[3]
-    bg = Image.alpha_composite(bg, Image.composite(grad, Image.new("RGBA", (S, S), (0, 0, 0, 0)), mask))
-    img = Image.alpha_composite(img, bg)
+def backdrop(cy_frac=0.509):
+    """Real Hubble photo (see source/CREDITS.md) with a soft dark band behind the wordmark."""
+    img = Image.open(SRC).convert("RGB").resize((N, N), Image.LANCZOS)
+    ys = np.linspace(0, 1, N)[:, None]
+    scrim = np.exp(-(((ys - cy_frac) / 0.17) ** 2)) * 0.62
+    arr = np.asarray(img, dtype=float) * (1 - scrim[..., None])
+    return Image.fromarray(arr.astype(np.uint8)).convert("RGBA")
 
-    c = S // 2
-    # Network ring + nodes
-    ring = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    rd = ImageDraw.Draw(ring)
-    R = int(S * 0.30)
-    rd.ellipse([c - R, c - R, c + R, c + R], outline=(120, 170, 255, 150), width=int(S * 0.008))
-    n = 7
-    pts = []
-    for i in range(n):
-        a = -math.pi / 2 + i * 2 * math.pi / n
-        pts.append((c + R * math.cos(a), c + R * math.sin(a)))
-    for i, p in enumerate(pts):  # spokes to centre + chords
-        rd.line([p, (c, c)], fill=(120, 170, 255, 90), width=int(S * 0.005))
-        q = pts[(i + 2) % n]
-        rd.line([p, q], fill=(120, 170, 255, 60), width=int(S * 0.004))
-    img = Image.alpha_composite(img, ring)
 
-    # Node glows + dots
-    glow = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    gd = ImageDraw.Draw(glow)
-    for (x, y) in pts:
-        r = int(S * 0.05)
-        gd.ellipse([x - r, y - r, x + r, y + r], fill=(110, 170, 255, 120))
-    glow = glow.filter(ImageFilter.GaussianBlur(S * 0.02))
+def font(size):
+    for path, idx in [("/System/Library/Fonts/Avenir Next.ttc", 8),   # Heavy
+                      ("/System/Library/Fonts/Supplemental/Arial Black.ttf", 0),
+                      ("/System/Library/Fonts/Helvetica.ttc", 1)]:
+        try:
+            return ImageFont.truetype(path, size, index=idx)
+        except Exception:
+            continue
+    return ImageFont.load_default()
+
+
+def wordmark(img, cy_frac=0.509):
+    f = font(250)
+    text, track = "TTN", 18
+    widths = [f.getlength(c) for c in text]
+    total = sum(widths) + track * (len(text) - 1)
+    x = (N - total) / 2
+    cy = N * cy_frac
+    mask = Image.new("L", (N, N), 0)
+    md = ImageDraw.Draw(mask)
+    for c, w in zip(text, widths):
+        md.text((x, cy), c, font=f, fill=255, anchor="lm")
+        x += w + track
+    glow = Image.new("RGBA", (N, N), (120, 170, 255, 0))
+    glow.putalpha(mask.filter(ImageFilter.GaussianBlur(26)).point(lambda v: int(v * 0.9)))
     img = Image.alpha_composite(img, glow)
-    dd = ImageDraw.Draw(img)
-    for (x, y) in pts:
-        r = int(S * 0.028)
-        dd.ellipse([x - r, y - r, x + r, y + r], fill=(235, 244, 255, 255))
+    shadow = Image.new("RGBA", (N, N), (0, 0, 20, 0))
+    shadow.putalpha(mask.filter(ImageFilter.GaussianBlur(6)).point(lambda v: int(v * 0.6)))
+    img = Image.alpha_composite(img, shadow.transform(shadow.size, Image.AFFINE, (1, 0, -4, 0, 1, -8)))
+    # white-to-ice vertical gradient fill
+    ys = np.linspace(0, 1, N)[:, None]
+    gr = np.zeros((N, N, 4), dtype=np.uint8)
+    gr[..., 0] = (255 - 40 * ys).astype(np.uint8)
+    gr[..., 1] = (255 - 20 * ys).astype(np.uint8)
+    gr[..., 2] = 255
+    gr[..., 3] = 255
+    fill = Image.fromarray(gr, "RGBA")
+    fill.putalpha(mask)
+    img = Image.alpha_composite(img, fill)
+    return img
 
-    # Central star: glow + 4-point flare
-    big = radial(S, (150, 200, 255, 230), None, int(S * 0.30))
-    img = Image.alpha_composite(img, big)
-    st = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    sd = ImageDraw.Draw(st)
-    L, w = int(S * 0.20), int(S * 0.022)
-    sd.polygon([(c, c - L), (c + w, c - w), (c + L * 0.0 + w, c - w)], fill=None)
-    for ang in (0, 90):
-        a = math.radians(ang)
-        dx, dy = math.cos(a), math.sin(a)
-        px, py = -dy, dx
-        sd.polygon([(c + dx * L, c + dy * L), (c + px * w, c + py * w),
-                    (c - dx * L, c - dy * L), (c - px * w, c - py * w)], fill=(255, 255, 255, 255))
-    r = int(S * 0.05)
-    sd.ellipse([c - r, c - r, c + r, c + r], fill=(255, 255, 255, 255))
-    img = Image.alpha_composite(img, st)
-    return img.resize((1024, 1024), Image.LANCZOS)
+
+def build(cy_frac=0.509):
+    img = wordmark(backdrop(cy_frac), cy_frac)
+    m = Image.new("L", (N * 2, N * 2), 0)
+    mg = int(N * 2 * 0.05)
+    ImageDraw.Draw(m).rounded_rectangle([mg, mg, N * 2 - mg, N * 2 - mg], radius=int(N * 2 * 0.225), fill=255)
+    m = m.resize((N, N), Image.LANCZOS)
+    img.putalpha(m)
+    return img
 
 
 def with_setup_label(icon):
     """The app icon with a SETUP banner across the bottom, for the installer."""
-    from PIL import ImageFont
     img = icon.copy()
     W = img.width
     band_h = int(W * 0.17)
@@ -100,18 +88,17 @@ def with_setup_label(icon):
     d = ImageDraw.Draw(img)
     d.rounded_rectangle([int(W * 0.14), y0, int(W * 0.86), y0 + band_h],
                         radius=band_h // 2, fill=(70, 120, 235, 255))
-    font = None
-    for path in ("/System/Library/Fonts/Helvetica.ttc",
-                 "/System/Library/Fonts/SFNS.ttf",
-                 "C:/Windows/Fonts/arialbd.ttf",
-                 "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"):
+    f = None
+    for path, idx in [("/System/Library/Fonts/Helvetica.ttc", 0),
+                      ("C:/Windows/Fonts/arialbd.ttf", 0),
+                      ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0)]:
         try:
-            font = ImageFont.truetype(path, int(band_h * 0.62))
+            f = ImageFont.truetype(path, int(band_h * 0.62), index=idx)
             break
         except OSError:
             continue
-    font = font or ImageFont.load_default()
-    d.text((W // 2, y0 + band_h // 2), "SETUP", font=font, fill=(255, 255, 255, 255), anchor="mm")
+    f = f or ImageFont.load_default()
+    d.text((W // 2, y0 + band_h // 2), "SETUP", font=f, fill=(255, 255, 255, 255), anchor="mm")
     return img
 
 
@@ -122,16 +109,16 @@ def write_set(icon, stem):
         with tempfile.TemporaryDirectory() as t:
             iset = Path(t) / "AppIcon.iconset"
             iset.mkdir()
-            for s in (16, 32, 128, 256, 512):
-                icon.resize((s, s), Image.LANCZOS).save(iset / f"icon_{s}x{s}.png")
-                icon.resize((s * 2, s * 2), Image.LANCZOS).save(iset / f"icon_{s}x{s}@2x.png")
+            for sz in (16, 32, 128, 256, 512):
+                icon.resize((sz, sz), Image.LANCZOS).save(iset / f"icon_{sz}x{sz}.png")
+                icon.resize((sz * 2, sz * 2), Image.LANCZOS).save(iset / f"icon_{sz}x{sz}@2x.png")
             subprocess.run(["iconutil", "-c", "icns", str(iset), "-o", str(OUT / f"{stem}.icns")], check=True)
 
 
 def main():
-    icon = build()
-    write_set(icon, "icon")
-    write_set(with_setup_label(icon), "icon-setup")
+    write_set(build(), "icon")
+    # Installer variant: wordmark centred in the space above the SETUP banner.
+    write_set(with_setup_label(build(0.449)), "icon-setup")
     print("wrote", sorted(p.name for p in OUT.glob("icon*.*")))
 
 
