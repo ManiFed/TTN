@@ -17,11 +17,13 @@ import json
 import logging
 import os
 import threading
+import time
 from typing import Any, Optional
 
 import psycopg2
 import psycopg2.errors
 import psycopg2.extras
+import psycopg2.pool
 from psycopg2.pool import ThreadedConnectionPool
 
 logger = logging.getLogger("cloud.db")
@@ -29,6 +31,29 @@ logger = logging.getLogger("cloud.db")
 _DB_URL: Optional[str] = None
 _pool: Optional[ThreadedConnectionPool] = None
 _init_lock = threading.Lock()
+
+# ── Pool sizing ────────────────────────────────────────────────────────────────
+# Postgres allows `max_connections` (Railway default ~100) across *every*
+# process: this pool, the realtime service's pool, its LISTEN connection, and
+# anything operators open. Size each service's DB_POOL_MAX so the sum, plus
+# headroom, stays below it. A request thread needs one connection at a time, so
+# DB_POOL_MAX should be at least (gunicorn threads + background loops).
+POOL_MAX = max(1, int(os.environ.get("DB_POOL_MAX", "20") or 20))
+POOL_MIN = max(1, min(int(os.environ.get("DB_POOL_MIN", "2") or 2), POOL_MAX))
+# How long a request may wait for a free connection before giving up. psycopg2's
+# own pool raises the instant it is empty, turning any burst above the pool size
+# into 500s -- and, via /health, into a restart of a perfectly healthy process.
+POOL_WAIT_S = float(os.environ.get("DB_POOL_WAIT_S", "10") or 10)
+
+
+class PoolTimeout(psycopg2.pool.PoolError):
+    """No database connection became free within DB_POOL_WAIT_S."""
+
+
+_slots: Optional[threading.BoundedSemaphore] = None   # one per pool connection
+_pool_lock = threading.Lock()                         # guards the counters below
+_checked_out: set = set()                             # ids of conns we handed out
+_stats = {"waited": 0, "wait_s": 0.0, "timeouts": 0, "peak": 0, "replaced": 0}
 
 # Each element is one DDL statement (no trailing semicolon needed).
 _SCHEMA: list[str] = [
@@ -1177,14 +1202,18 @@ def _run_migrations(conn) -> None:
 
 def init(url: str = "") -> None:
     """Connect, create schema if missing, run column migrations."""
-    global _DB_URL, _pool
+    global _DB_URL, _pool, _slots
     with _init_lock:
         _DB_URL = url or os.environ.get("DATABASE_URL", "")
         if not _DB_URL:
             raise RuntimeError(
                 "No database URL configured. Set DATABASE_URL or pass url to db.init()."
             )
-        _pool = ThreadedConnectionPool(minconn=2, maxconn=20, dsn=_DB_URL)
+        _pool = ThreadedConnectionPool(minconn=POOL_MIN, maxconn=POOL_MAX, dsn=_DB_URL)
+        _slots = threading.BoundedSemaphore(POOL_MAX)
+        with _pool_lock:
+            _checked_out.clear()
+            _stats.update(waited=0, wait_s=0.0, timeouts=0, peak=0, replaced=0)
         conn = _pool.getconn()
         try:
             cur = conn.cursor()
@@ -1215,16 +1244,70 @@ def init(url: str = "") -> None:
 
 
 def connect():
-    """Get a connection from the pool. Call db.release(conn) when done."""
-    if _pool is None:
+    """Get a connection from the pool. Call db.release(conn) when done.
+
+    Waits up to DB_POOL_WAIT_S for a free connection instead of failing the
+    moment the pool is momentarily empty; raises PoolTimeout after that.
+    Connections the server has closed under us (restart, idle kill) are
+    replaced rather than handed out.
+    """
+    if _pool is None or _slots is None:
         raise RuntimeError("cloud.db.init() has not been called")
-    return _pool.getconn()
+    if not _slots.acquire(blocking=False):
+        t0 = time.monotonic()
+        if not _slots.acquire(timeout=POOL_WAIT_S):
+            with _pool_lock:
+                _stats["timeouts"] += 1
+                in_use = len(_checked_out)
+            raise PoolTimeout(
+                f"no database connection free after {POOL_WAIT_S:.0f}s "
+                f"({in_use}/{POOL_MAX} in use; raise DB_POOL_MAX or look for "
+                f"a connection that is never released)")
+        with _pool_lock:
+            _stats["waited"] += 1
+            _stats["wait_s"] += time.monotonic() - t0
+    try:
+        conn = _pool.getconn()
+        if conn.closed:                       # dead: drop it, take a fresh one
+            _pool.putconn(conn)
+            conn = _pool.getconn()
+            with _pool_lock:
+                _stats["replaced"] += 1
+    except BaseException:
+        _slots.release()
+        raise
+    with _pool_lock:
+        _checked_out.add(id(conn))
+        _stats["peak"] = max(_stats["peak"], len(_checked_out))
+    return conn
 
 
 def release(conn) -> None:
-    """Return a pooled connection. Called in finally blocks instead of close()."""
-    if _pool is not None:
+    """Return a pooled connection. Called in finally blocks instead of close().
+
+    Idempotent: releasing a connection that is not checked out is a no-op, so a
+    double release can never over-credit the pool.
+    """
+    if _pool is None:
+        return
+    with _pool_lock:
+        if id(conn) not in _checked_out:
+            return
+        _checked_out.discard(id(conn))
+    try:
         _pool.putconn(conn)
+    finally:
+        if _slots is not None:
+            _slots.release()
+
+
+def pool_stats() -> dict:
+    """Pool occupancy and contention counters, for /health and tuning."""
+    with _pool_lock:
+        return {"max": POOL_MAX, "in_use": len(_checked_out),
+                "peak": _stats["peak"], "waited": _stats["waited"],
+                "wait_s": round(_stats["wait_s"], 3),
+                "timeouts": _stats["timeouts"], "replaced": _stats["replaced"]}
 
 
 # ── Convenience helpers ────────────────────────────────────────────────────────
@@ -1255,7 +1338,10 @@ def query(sql: str, params: tuple = ()) -> list:
         cur.execute(sql, _clean_params(params))
         return [dict(r) for r in cur.fetchall()]
     except Exception:
-        conn.rollback()
+        try:
+            conn.rollback()
+        except Exception:      # connection already dead: keep the real error
+            pass
         raise
     finally:
         release(conn)

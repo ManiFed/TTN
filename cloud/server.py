@@ -1768,7 +1768,8 @@ def api_health():
     except Exception:
         db_ok = False
     code = 200 if db_ok else 503
-    return jsonify({"ok": db_ok, "db": db_ok, "server_time": _now()}), code
+    return jsonify({"ok": db_ok, "db": db_ok, "db_pool": db.pool_stats(),
+                    "server_time": _now()}), code
 
 
 @app.route("/api/v1/weather", methods=["GET"])

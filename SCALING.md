@@ -71,6 +71,36 @@ the before/after ratios are what matter):
    Local Postgres, so the latency gain understates what a networked DB shows
    (each saved commit is a saved round trip).
 
+5. **DB pool exhaustion.** `psycopg2`'s pool raises `PoolError` the instant it is
+   empty, so any burst above the pool size became 500s, and via `/health`
+   (Railway restarts on failure) could restart a healthy process. Now
+   (`cloud/db.py`): the size is configurable (`DB_POOL_MAX`, default 20;
+   `DB_POOL_MIN`), a checkout waits up to `DB_POOL_WAIT_S` (default 10 s) and
+   then raises `PoolTimeout` naming the occupancy, a connection the server has
+   closed is replaced instead of handed out, and `release()` is idempotent so a
+   double release can't over-credit the pool. `/api/v1/health` reports
+   `db_pool` (`in_use`, `peak`, `waited`, `wait_s`, `timeouts`, `replaced`).
+
+   Measured with a deliberately undersized pool (3 connections, 8 request
+   threads, 100 nodes at 5x speed, 45 s):
+
+   | | before | after |
+   |---|---|---|
+   | node request errors | 21.4% (997/4651) | 0% |
+   | `/health` probe failures | 8 of 44 | 0 |
+   | `PoolError` log lines | 3015 | 0 |
+
+   After: 921 checkouts waited, 4.9 s in total (about 5 ms each).
+
+   **Sizing.** Postgres `max_connections` (Railway default about 100) is shared by
+   every process. Budget `DB_POOL_MAX` per service so the sum stays under it:
+   API (`DB_POOL_MAX`, at least gunicorn threads plus background loops, so 20
+   today) + realtime service (its own pool, plus one LISTEN connection) + the
+   API's LISTEN connection + operator sessions. If you add API workers or
+   replicas, multiply. Watch `db_pool.waited` / `wait_s` / `timeouts` on
+   `/health`: steady `waited` growth means raise the pool; any `timeouts` means
+   raise it or look for a connection that is never released.
+
 ## Do before going past ~10 nodes (config, no code)
 
 - Run the gevent realtime service (`railway.realtime.toml`), set
@@ -83,8 +113,6 @@ the before/after ratios are what matter):
 
 ## Remaining (not done)
 
-- **DB pool** is 20 connections and raises (not waits) when exhausted
-  (`cloud/db.py`); size it with threads/workers and Postgres `max_connections`.
 - **Weather prefetch** is serial per site with 15-20 s timeouts and no negative
   caching (`network_planner.py`); prefetch concurrently, cache failures.
 - **On-demand plan generation.** `GET /plan` for a node with no current plan
