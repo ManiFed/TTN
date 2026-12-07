@@ -5059,16 +5059,21 @@ def _do_connect(host: str, port: int, set_as_default: bool = False) -> tuple[dic
                     enabled=True, connected=True, error=None,
                     device_name=tel_device_name, serial=tel_serial,
                 )
+            # Issue #204: save the name whenever one was read — a blank serial
+            # (some Seestars report none) must not leave a stale label behind.
+            obs_patch: dict = {}
             if tel_serial:
+                obs_patch["telescope_serial"] = tel_serial
+            if tel_device_name:
+                obs_patch["telescope_name"] = tel_device_name
+            if obs_patch:
                 try:
                     from src.config_patch import apply_config_patch
-                    obs_patch: dict = {"telescope_serial": tel_serial}
-                    if tel_device_name:
-                        obs_patch["telescope_name"] = tel_device_name
                     apply_config_patch({"observatory": obs_patch})
-                    logger.info("Telescope identified: %s (serial: %s)", tel_device_name, tel_serial)
+                    logger.info("Telescope identified: %s (serial: %s)",
+                                tel_device_name, tel_serial or "(none)")
                 except Exception as exc:
-                    logger.warning("Could not save telescope serial: %s", exc)
+                    logger.warning("Could not save telescope identity: %s", exc)
             if _safety_mgr is not None:
                 _safety_mgr.attach_telescope(_tel)
             # Issue #149: the Seestar forgets its clock/site on power-off.
