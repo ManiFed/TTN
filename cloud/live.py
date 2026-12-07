@@ -70,7 +70,7 @@ def night_key(utc_offset_hours: float | None, now: datetime | None = None) -> st
 
 
 def record_state(node_id: str, state: dict, heartbeat_s: float = _DEFAULT_HEARTBEAT_S,
-                 utc_offset_hours: float | None = None) -> None:
+                 utc_offset_hours: float | None = None, tx=None) -> None:
     """Upsert a node's live phase. Called from the heartbeat handler.
 
     Unknown/garbage phases collapse to 'idle' so a misbehaving node can't inject
@@ -95,13 +95,21 @@ def record_state(node_id: str, state: dict, heartbeat_s: float = _DEFAULT_HEARTB
         detail_json = "{}"
 
     try:
-        _accrue_utilization(node_id, phase, bool(state.get("is_dark")),
-                            float(heartbeat_s or _DEFAULT_HEARTBEAT_S),
-                            utc_offset_hours)
+        if tx is not None:
+            # Inside the heartbeat transaction a failed statement would abort
+            # it; the savepoint keeps accounting strictly best-effort.
+            with tx.savepoint():
+                _accrue_utilization(node_id, phase, bool(state.get("is_dark")),
+                                    float(heartbeat_s or _DEFAULT_HEARTBEAT_S),
+                                    utc_offset_hours, tx=tx)
+        else:
+            _accrue_utilization(node_id, phase, bool(state.get("is_dark")),
+                                float(heartbeat_s or _DEFAULT_HEARTBEAT_S),
+                                utc_offset_hours)
     except Exception as exc:  # accounting must never break the heartbeat
         logger.debug("Utilization accrual failed for %s: %s", node_id, exc)
 
-    db.execute(
+    (tx or db).execute(
         """INSERT INTO node_live_state
                (node_id, phase, target_name, plan_item_idx, exposure_ends_at,
                 sky_clear, is_dark, heartbeat_s, updated_at, detail)
@@ -125,15 +133,19 @@ def record_state(node_id: str, state: dict, heartbeat_s: float = _DEFAULT_HEARTB
 
 def _accrue_utilization(node_id: str, phase: str, is_dark: bool,
                         heartbeat_s: float,
-                        utc_offset_hours: float | None = None) -> None:
+                        utc_offset_hours: float | None = None, tx=None) -> None:
     """Fold the time since the previous heartbeat into per-night dark-time
     accounting. Each increment is clamped to 3× the node's heartbeat cadence so
     an offline gap never accrues phantom dark hours; the categories are only
     accrued while the *previous* report said the sky was dark (the elapsed
     interval belongs to the state we were in, not the one we just entered).
     """
-    prev = db.query_one(
-        "SELECT phase, is_dark, updated_at FROM node_live_state WHERE node_id = %s",
+    # In a transaction, lock the previous row: two overlapping beats from one
+    # node (a retry racing the original) would otherwise both read the same
+    # `updated_at` and accrue the same interval twice.
+    prev = (tx or db).query_one(
+        "SELECT phase, is_dark, updated_at FROM node_live_state WHERE node_id = %s"
+        + (" FOR UPDATE" if tx is not None else ""),
         (node_id,))
     if prev is None or not prev.get("is_dark"):
         return
@@ -153,7 +165,7 @@ def _accrue_utilization(node_id: str, phase: str, is_dark: bool,
     # Keyed by the node's local evening so one night is one row; a UTC date
     # splits a European night in two and merges halves of adjacent US nights.
     night = night_key(utc_offset_hours)
-    db.execute(
+    (tx or db).execute(
         """INSERT INTO node_night_utilization
                (node_id, night, dark_s, observing_s, idle_s, clouded_s, updated_at)
            VALUES (%s,%s,%s,%s,%s,%s,%s)

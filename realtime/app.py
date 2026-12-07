@@ -47,6 +47,43 @@ _subs_lock = threading.Lock()
 # lets the client notice a dead link. Well under typical 60 s proxy timeouts.
 _KEEPALIVE_S = 20.0
 
+# Embedded mode only (see attach_to_api): the API's gunicorn pool is a handful
+# of OS threads and every open stream pins one for as long as the node stays
+# connected. Unbounded, ~8 connected nodes leave no thread for heartbeats,
+# plan fetches or the health check -- verified with scripts/fleet_load.py. The
+# cap keeps most threads for ordinary requests; nodes over it get a 503 and
+# run on polling, which is the designed fallback. The dedicated gevent service
+# (one greenlet per stream) leaves this unset and is uncapped.
+_stream_slots: "threading.BoundedSemaphore | None" = None
+
+
+def set_stream_cap(limit: int | None) -> None:
+    """Cap concurrent streams served by this process. None/0 removes the cap."""
+    global _stream_slots
+    _stream_slots = threading.BoundedSemaphore(int(limit)) if limit else None
+
+
+def _claim_slot(resp: Response):
+    """Reserve a stream slot, tying its release to the response closing.
+
+    Returns None on success, or a ready 503 response when at capacity."""
+    slots = _stream_slots
+    if slots is None:
+        return None
+    if not slots.acquire(blocking=False):
+        busy = jsonify({"error": "realtime stream capacity reached; poll instead"})
+        busy.status_code = 503
+        busy.headers["Retry-After"] = "60"
+        return busy
+    released = []
+
+    def _release():
+        if not released:
+            released.append(True)
+            slots.release()
+    resp.call_on_close(_release)
+    return None
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -195,7 +232,7 @@ def stream_node():
         mimetype="text/event-stream")
     resp.headers["Cache-Control"] = "no-cache"
     resp.headers["X-Accel-Buffering"] = "no"
-    return resp
+    return _claim_slot(resp) or resp
 
 
 @app.route("/api/v1/stream/fleet", methods=["GET"])
@@ -212,7 +249,7 @@ def stream_fleet():
         mimetype="text/event-stream")
     resp.headers["Cache-Control"] = "no-cache"
     resp.headers["X-Accel-Buffering"] = "no"
-    return resp
+    return _claim_slot(resp) or resp
 
 
 @app.route("/api/v1/health", methods=["GET"])
@@ -240,6 +277,13 @@ def attach_to_api(api_app: Flask, config: dict) -> None:
     """Serve the same streams from the API for small, single-service fleets."""
     api_app.add_url_rule("/api/v1/stream", "stream_node", stream_node)
     api_app.add_url_rule("/api/v1/stream/fleet", "stream_fleet", stream_fleet)
+    cap = int(os.environ.get("EMBED_REALTIME_MAX_STREAMS", "4") or 0)
+    set_stream_cap(cap)
+    logger.warning(
+        "Realtime streams embedded in the API worker, capped at %s concurrent "
+        "(EMBED_REALTIME_MAX_STREAMS); nodes beyond that poll. For a larger "
+        "fleet run the gevent realtime service and set EMBED_REALTIME=0.",
+        cap or "unlimited")
     # Same precedence as create_app/db.init (config first, env fallback) --
     # the caller (cloud/main.py) already initialized the main pool with
     # exactly this DSN, and the LISTEN thread must watch that same database.

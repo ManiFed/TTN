@@ -13,6 +13,7 @@ import logging
 import secrets
 import hashlib
 import hmac
+import os
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -38,7 +39,32 @@ _SCRYPT_P = 1
 _SCRYPT_DKLEN = 32
 
 
+_FAST_PREFIX = "sha256$"
+
+
+def _is_hashed(stored) -> bool:
+    return isinstance(stored, str) and stored.startswith(("scrypt$", _FAST_PREFIX))
+
+
 def _hash_api_key(api_key: str) -> str:
+    """Hash a node API key for storage.
+
+    Node keys are always server-generated 256-bit random tokens
+    (``secrets.token_urlsafe(32)``), so a slow KDF buys nothing: there is no
+    low-entropy secret to brute-force. A plain SHA-256 costs microseconds,
+    where scrypt cost ~30 ms of CPU on *every* authenticated request -- the
+    dominant per-request cost once a fleet heartbeats every few seconds.
+    Legacy ``scrypt$`` rows still verify and are upgraded on next success.
+
+    CodeQL reads the key as a password and flags this; do not "autofix" it
+    back to a slow KDF. Never use this function for anything a person chose.
+    """
+    digest = hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()
+    return f"{_FAST_PREFIX}{digest}"
+
+
+def _hash_api_key_scrypt(api_key: str) -> str:
+    """Legacy slow format; kept for tests and for reading old rows."""
     raw = (api_key or "").encode("utf-8")
     salt = secrets.token_bytes(16)
     dk = hashlib.scrypt(
@@ -54,6 +80,10 @@ def _hash_api_key(api_key: str) -> str:
 
 def _verify_api_key(api_key: str, stored_hash: str) -> bool:
     raw = (api_key or "").encode("utf-8")
+    if isinstance(stored_hash, str) and stored_hash.startswith(_FAST_PREFIX):
+        expected = stored_hash[len(_FAST_PREFIX):]
+        actual = hashlib.sha256(raw).hexdigest()
+        return hmac.compare_digest(actual, expected)
     if isinstance(stored_hash, str) and stored_hash.startswith("scrypt$"):
         try:
             _, n_s, r_s, p_s, salt_hex, dk_hex = stored_hash.split("$", 5)
@@ -117,11 +147,9 @@ def register_node(info: dict, lp_api_key: str = "", trusted_relink: bool = False
         if existing and not trusted_relink:
             if not _verify_api_key(info.get("api_key", ""), existing["api_key"]):
                 raise ValueError("node_id already registered with a different API key")
-            if isinstance(existing.get("api_key"), str) and not existing["api_key"].startswith("scrypt$"):
-                db.execute(
-                    "UPDATE nodes SET api_key = %s WHERE node_id = %s",
-                    (_hash_api_key(info.get("api_key", "")), existing["node_id"]),
-                )
+            if not str(existing.get("api_key") or "").startswith(_FAST_PREFIX):
+                # The upsert below writes existing["api_key"] back.
+                existing["api_key"] = _hash_api_key(info.get("api_key", ""))
 
     if existing and trusted_relink:
         node_id = existing["node_id"]
@@ -266,9 +294,13 @@ def authenticate(node_id: str, api_key: str) -> Optional[dict]:
     if row is None:
         return None
     stored = row.get("api_key")
-    if isinstance(stored, str) and stored.startswith("scrypt$"):
+    if _is_hashed(stored):
         if not _verify_api_key(api_key, stored):
             return None
+        if not stored.startswith(_FAST_PREFIX):
+            # Legacy scrypt row: pay the slow verify once, then never again.
+            db.execute("UPDATE nodes SET api_key = %s WHERE node_id = %s",
+                       (_hash_api_key(api_key), node_id))
     else:
         if not isinstance(stored, str) or not secrets.compare_digest(stored, api_key):
             return None
@@ -343,7 +375,50 @@ def reissue_api_key(node_id: str) -> Optional[str]:
     return new_api_key
 
 
-def heartbeat(node_id: str, conditions: Optional[dict] = None) -> None:
+#: A node on the fast (5 s) heartbeat would otherwise rewrite its wide `nodes`
+#: row, including the `last_conditions` JSON blob, twelve times a minute. Every
+#: reader of last_heartbeat/last_conditions works on minute-or-longer scales
+#: (stale cutoff 15 min, readiness and night review windows), so the row is
+#: written at most this often. Live second-scale state lives in
+#: node_live_state, which is still written on every beat.
+HEARTBEAT_WRITE_MIN_S = float(os.environ.get("HEARTBEAT_DB_WRITE_MIN_S", "30"))
+
+#: Clock skew changes smaller than this don't force an early row write.
+_CLOCK_SKEW_FORCE_S = 0.25
+
+
+def heartbeat_write_due(node_row: dict, clock: Optional[tuple] = None,
+                        now: Optional[datetime] = None) -> bool:
+    """Whether this beat must touch the nodes row (vs. only live state).
+
+    Always true for: first contact, a beat after a gap (the node was effectively
+    offline, so status/last_heartbeat must refresh immediately), a change in
+    clock-qualified state or a skew jump. Otherwise true once per
+    HEARTBEAT_WRITE_MIN_S. ``clock`` is (skew_s, qualified) from the beat.
+    """
+    if not node_row.get("first_heartbeat_at"):
+        return True
+    try:
+        last = datetime.fromisoformat(str(node_row.get("last_heartbeat")))
+        if last.tzinfo is None:
+            last = last.replace(tzinfo=timezone.utc)
+        age = ((now or datetime.now(timezone.utc)) - last).total_seconds()
+    except (TypeError, ValueError):
+        return True
+    if age >= HEARTBEAT_WRITE_MIN_S or age < 0:
+        return True
+    if clock is not None:
+        skew, qualified = clock
+        if bool(node_row.get("clock_qualified_at")) != bool(qualified):
+            return True
+        old = node_row.get("clock_skew_s")
+        if old is None or abs(float(old) - skew) >= _CLOCK_SKEW_FORCE_S:
+            return True
+    return False
+
+
+def heartbeat(node_id: str, conditions: Optional[dict] = None, *,
+              clock: Optional[tuple] = None, tx=None) -> None:
     """Record a heartbeat, optionally with current local conditions
     (sky temperature, detected cloud, safety state, utc_offset_hours, ...).
 
@@ -381,9 +456,14 @@ def heartbeat(node_id: str, conditions: Optional[dict] = None) -> None:
         if isinstance(offset, (int, float)) and -14.0 <= offset <= 14.0:
             sql += ", utc_offset_hours = %s"
             params.append(float(offset))
+    if clock is not None:
+        # Folded into this UPDATE rather than a second statement per beat.
+        skew, qualified = clock
+        sql += ", clock_skew_s = %s, clock_qualified_at = %s"
+        params.extend([skew, _now() if qualified else ""])
     sql += " WHERE node_id = %s"
     params.append(node_id)
-    db.execute(sql, tuple(params))
+    (tx or db).execute(sql, tuple(params))
 
 
 def update_characterization(node_id: str, report: dict) -> dict:
