@@ -485,9 +485,16 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
         logger.warning("Target flux non-positive (%.1f) — target may be too faint or saturated",
                        target_flux)
         return None, _rejection("photometry", "nonpositive_target_flux",
-                                "background-subtracted target flux is not positive",
+                                "background-subtracted target flux is not positive"
+                                + ("" if wcs_source != "pointing" else
+                                   " (WCS is pointing-based because the plate "
+                                   "solve failed, so the aperture may be on "
+                                   "blank sky — fix the solve first)"),
                                 fits_path, target_name,
-                                target_flux=round(float(target_flux), 2))
+                                target_flux=round(float(target_flux), 2),
+                                wcs_source=wcs_source,
+                                astap_message=(_LAST_WCS_ENSURE or {}).get("astap_message"),
+                                astap_timed_out=bool((_LAST_WCS_ENSURE or {}).get("astap_timed_out")))
 
     # ── Step 5b: Saturation check ─────────────────────────────────────────────
     # A clipped PSF core biases the aperture sum faint, and the catalog cannot
@@ -1125,6 +1132,7 @@ def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
         logger.info("force_plate_solve enabled — re-solving stack with %s", solver)
 
     astap_msg = None
+    astap_fov = _image_height_fov_deg(fits_path, pixel_scale)
     if solver == "astrometry":
         if _run_astrometry_net(fits_path, ra_deg, dec_deg,
                                solve_field_path, search_radius, pixel_scale):
@@ -1136,7 +1144,8 @@ def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
                 "falling back"
             )
         logger.warning("Astrometry.net solve failed — falling back to ASTAP")
-        astap_res = _run_astap(fits_path, ra_deg, dec_deg, astap_path, search_radius)
+        astap_res = _run_astap(fits_path, ra_deg, dec_deg, astap_path, search_radius,
+                                fov_deg=astap_fov)
         if astap_res and _fits_celestial_wcs_ok(fits_path):
             _LAST_WCS_ENSURE["source"] = "solved_astap"
             return "solved_astap"
@@ -1148,7 +1157,8 @@ def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
         astap_msg = getattr(astap_res, "message", None) or "ASTAP failed"
     else:
         logger.info("Running ASTAP plate solver")
-        astap_res = _run_astap(fits_path, ra_deg, dec_deg, astap_path, search_radius)
+        astap_res = _run_astap(fits_path, ra_deg, dec_deg, astap_path, search_radius,
+                                fov_deg=astap_fov)
         if astap_res and _fits_celestial_wcs_ok(fits_path):
             _LAST_WCS_ENSURE["source"] = "solved_astap"
             return "solved_astap"
@@ -1246,6 +1256,25 @@ def _inject_pointing_wcs(fits_path: str, ra_deg: float, dec_deg: float,
     except Exception as exc:
         logger.error("Could not inject pointing WCS: %s", exc)
         return False
+
+
+def _image_height_fov_deg(fits_path: str, pixel_scale) -> Optional[float]:
+    """Image-height field of view in degrees (ASTAP ``-fov``), or None.
+
+    Needs the plate scale (arcsec/px) and the image height from the FITS
+    header; returns None if either is unavailable so ASTAP keeps its default.
+    """
+    try:
+        scale = float(pixel_scale)
+        if scale <= 0:
+            return None
+        with fits.open(fits_path, memmap=False, ignore_missing_simple=True) as hdul:
+            height = int(hdul[0].header.get("NAXIS2") or 0)
+        if height <= 0:
+            return None
+        return height * scale / 3600.0
+    except (TypeError, ValueError, OSError):
+        return None
 
 
 def _run_astrometry_net(fits_path: str, ra_deg: float, dec_deg: float,
@@ -1510,7 +1539,8 @@ def astap_status() -> dict:
 
 
 def _run_astap(fits_path: str, ra_deg: float, dec_deg: float,
-               astap_path: str, search_radius: float) -> AstapResult:
+               astap_path: str, search_radius: float,
+               fov_deg: Optional[float] = None) -> AstapResult:
     """Call ASTAP CLI to plate-solve and write WCS back into the FITS file.
 
     Returns an ``AstapResult`` — truthy on success, falsy on failure — whose
@@ -1523,11 +1553,13 @@ def _run_astap(fits_path: str, ra_deg: float, dec_deg: float,
     priority = getattr(_astap_tls, "priority", None) or ASTAP_INTERACTIVE
     with _astap_arbiter.slot(priority):
         return _run_astap_unlocked(fits_path, ra_deg, dec_deg,
-                                   astap_path, search_radius)
+                                   astap_path, search_radius,
+                                   fov_deg=fov_deg)
 
 
 def _run_astap_unlocked(fits_path: str, ra_deg: float, dec_deg: float,
-                        astap_path: str, search_radius: float) -> AstapResult:
+                        astap_path: str, search_radius: float,
+                        fov_deg: Optional[float] = None) -> AstapResult:
     """ASTAP CLI call proper; callers go through ``_run_astap``."""
     # ASTAP takes RA in decimal hours, SPD (South Polar Distance) in degrees
     ra_hours = ra_deg / 15.0
@@ -1543,6 +1575,11 @@ def _run_astap_unlocked(fits_path: str, ra_deg: float, dec_deg: float,
         "-r",   f"{float(search_radius):g}",  # int() turned 0.5 into 0
         "-update",              # write WCS into FITS header in-place
     ]
+    # Seestar FITS carries no FOCALLEN/XPIXSZ, so ASTAP's auto field-of-view
+    # (-fov 0) has nothing to work from and can fail or crawl. When the caller
+    # knows the plate scale, pass the image-height FOV explicitly.
+    if fov_deg is not None and 0.05 <= float(fov_deg) <= 30.0:
+        cmd += ["-fov", f"{float(fov_deg):.4f}"]
     try:
         # A hard timeout is essential here: this call runs inside the
         # auto-centering background thread (src/dashboard.py
