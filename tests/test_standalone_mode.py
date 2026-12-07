@@ -126,7 +126,11 @@ class ConnectTelescopeTest(unittest.TestCase):
         return not failed, text
 
     def test_it_discovers_connects_and_verifies(self):
+        # Discovery alone never connects: the member must confirm the address.
         ok, text = self._call("connect_telescope")
+        self.assertIn("needs_confirmation", text)
+        self.assertNotIn("/api/connect", [c[0][0] for c in self.agent.post.call_args_list])
+        ok, text = self._call("connect_telescope", {"host": "192.168.1.44", "port": 11111})
         self.assertTrue(ok, text)
         self.assertIn('"connected": true', text.lower())
         paths = [c[0][0] for c in self.agent.post.call_args_list]
@@ -153,7 +157,7 @@ class ConnectTelescopeTest(unittest.TestCase):
         from unittest.mock import patch
         self.status = {"telescope": {"connected": False}}
         with patch("telescope_mcp.tools.setup.time.sleep"):
-            ok, text = self._call("connect_telescope")
+            ok, text = self._call("connect_telescope", {"host": "192.168.1.44", "port": 11111})
         self.assertIn('"connected": false', text.lower())
         self.assertIn("node_logs", text)
 

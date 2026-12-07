@@ -86,6 +86,13 @@ _SURVEY_QUEUE_MAX_BYTES = 20 * 1024 * 1024
 _OUTBOX_FILE = Path("data") / "node_outbox.db"
 
 
+def _event_time(event: dict) -> datetime:
+    try:
+        return datetime.fromtimestamp(float(event["unix"]), timezone.utc)
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        return datetime.now(timezone.utc)
+
+
 class CloudCommunicator:
     def __init__(
         self,
@@ -1165,6 +1172,8 @@ class CloudCommunicator:
             "idempotency_key": hashlib.sha256(json.dumps(
                 event, sort_keys=True, separators=(",", ":"), default=str
             ).encode()).hexdigest(),
+            # The event's own time, so a queued-then-flushed event keeps it.
+            "occurred_at": _event_time(event).isoformat(),
         }
         if not (self._node_id and self._api_key):
             self._outbox.enqueue("telemetry", payload, priority=20)

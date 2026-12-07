@@ -26,6 +26,7 @@ _ATTRIBUTION_BY_TYPE = {
     "plan_generation_failed": "system",
     "scheduler_error": "system",
     "api_outage": "system",
+    "owner_told_live": "system",  # notification bookkeeping, no trust impact
 }
 
 _SEVERITY_WEIGHT = {
