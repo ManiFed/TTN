@@ -492,11 +492,12 @@ def update_location(node_id: str, site: dict, lp_api_key: str = "") -> dict:
 def _store_sky_brightness(node_id: str, lat: float, lon: float,
                           lp_api_key: str) -> None:
     mpsas, bortle = fetch_light_pollution(lat, lon, lp_api_key)
-    # A session may have started while the lookup ran; its value stays.
+    # While the lookup ran a session may have started or the fixed site moved;
+    # either way this result is stale.
     db.execute("UPDATE nodes SET light_pollution_mpsas = %s, bortle = %s "
-               "WHERE node_id = %s "
+               "WHERE node_id = %s AND latitude = %s AND longitude = %s "
                "AND NOT (portable = 1 AND COALESCE(session_lat, 0) <> 0)",
-               (mpsas, bortle, node_id))
+               (mpsas, bortle, node_id, lat, lon))
 
 
 def update_characterization(node_id: str, report: dict) -> dict:

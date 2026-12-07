@@ -155,3 +155,15 @@ def test_ending_a_session_does_not_wait_for_the_brightness_lookup(monkeypatch):
     assert not stored.is_set()
     release.set()
     assert stored.wait(5)
+
+
+def test_brightness_is_only_saved_for_the_site_it_was_looked_up_for(monkeypatch):
+    from cloud import registry
+    writes = []
+    monkeypatch.setattr(registry.db, "execute",
+                        lambda sql, args=(): writes.append((sql, args)))
+    monkeypatch.setattr(registry, "fetch_light_pollution", lambda *a: (21.0, 3))
+    registry._store_sky_brightness("n", 31.5, -99.3, "")
+    sql, args = writes[0]
+    assert "latitude = %s AND longitude = %s" in sql
+    assert args == (21.0, 3, "n", 31.5, -99.3)
