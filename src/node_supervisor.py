@@ -200,10 +200,9 @@ class NodeSupervisor:
                                 "check power settings / sleep prevention"})
 
     def _adopt_only_telescope(self, now: float) -> None:
-        """First run: connect by ourselves when exactly one telescope answers.
+        """First run: look for telescopes and offer them; never connect.
 
-        With none there is nothing to do, and with several only a person knows
-        which is theirs. `found` is what the setup assistant offers to pick from.
+        `found` is what the setup assistant offers the member to pick from.
         """
         if self._discover_servers is None or now < self._next_reconnect_at:
             return
@@ -214,25 +213,11 @@ class NodeSupervisor:
         except Exception as exc:
             logger.warning("Supervisor: first-run discovery raised: %s", exc)
             return
-        if len(self.found) != 1:
-            return
-        host, port = str(self.found[0]["address"]), int(self.found[0]["port"])
-        # Check identity before touching it: a simulator or another program
-        # answering on the network is for a person to choose, not us.
-        verified, name = self._verify_identity(
-            host, port, str(self.found[0].get("device_name") or ""))
-        if not verified:
-            logger.info("Supervisor: %s:%d identifies as '%s' — waiting to be chosen",
-                        host, port, name or "(unknown)")
-            return
-        logger.info("Supervisor: found one telescope at %s:%d — connecting", host, port)
-        try:
-            ok = self._connect_default(host, port)
-        except Exception as exc:
-            logger.warning("Supervisor: first-run connect raised: %s", exc)
-            return
-        if ok and self._persist_default_server is not None:
-            self._persist_default_server(host, port)
+        # Never connect on our own. Discovery is a LAN broadcast and also finds
+        # other people's telescopes (a neighbour's, a school's), so being the
+        # only one that answered proves nothing about whose it is. A person
+        # picks, via the setup assistant or the setup tools; only that choice
+        # is saved as default_server.
 
     # ── Device connection ──────────────────────────────────────────────────────
 
