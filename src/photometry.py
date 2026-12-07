@@ -496,16 +496,25 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
     comp_flux_errors = flux_errors[1:]
 
     if target_flux <= 0:
-        logger.warning("Target flux non-positive (%.1f) — target may be too faint or saturated",
-                       target_flux)
-        return None, _rejection("photometry", "nonpositive_target_flux",
-                                "background-subtracted target flux is not positive"
-                                + ("" if wcs_source != "pointing" else
-                                   " (WCS is pointing-based because the plate "
-                                   "solve failed, so the aperture may be on "
-                                   "blank sky — fix the solve first)"),
+        n_stars, nearest_offset = _target_field_sources(
+            bkg_sub, bkg_std, fwhm_px, tx, ty,
+        )
+        reason = "nonpositive_target_flux"
+        message = "background-subtracted target flux is not positive"
+        if nearest_offset is not None and nearest_offset > ap_r:
+            reason = "target_not_at_wcs"
+            message = "Stars were detected in the frame, but none inside the target aperture"
+        if wcs_source == "pointing":
+            message += " (using pointing-based WCS because the plate solve failed)"
+        logger.warning("%s (flux %.1f, n_stars=%s, nearest_star_offset_px=%s)",
+                       message, target_flux, n_stars, nearest_offset)
+        return None, _rejection("photometry", reason, message,
                                 fits_path, target_name,
                                 target_flux=round(float(target_flux), 2),
+                                n_stars=n_stars,
+                                nearest_star_offset_px=(
+                                    round(nearest_offset, 2) if nearest_offset is not None else None
+                                ),
                                 wcs_source=wcs_source,
                                 astap_message=(_LAST_WCS_ENSURE or {}).get("astap_message"),
                                 astap_timed_out=bool((_LAST_WCS_ENSURE or {}).get("astap_timed_out")))
@@ -1630,6 +1639,30 @@ def _run_astap_unlocked(fits_path: str, ra_deg: float, dec_deg: float,
 
 
 # ── Step 3 helpers: FWHM estimation ───────────────────────────────────────────
+
+def _target_field_sources(
+    background_subtracted: np.ndarray, bkg_std: float, fwhm_px: float,
+    aperture_x: float, aperture_y: float,
+) -> tuple[int | None, float | None]:
+    """Count detected stars and measure the nearest centroid to the aperture."""
+    if not math.isfinite(bkg_std) or bkg_std <= 0:
+        return None, None
+    try:
+        from photutils.detection import DAOStarFinder
+
+        finder = DAOStarFinder(fwhm=fwhm_px, threshold=5.0 * bkg_std,
+                               exclude_border=True)
+        detections = finder(background_subtracted)
+        if detections is None or len(detections) == 0:
+            return 0, None
+        x_col = "x_centroid" if "x_centroid" in detections.colnames else "xcentroid"
+        y_col = "y_centroid" if "y_centroid" in detections.colnames else "ycentroid"
+        offsets = np.hypot(detections[x_col] - aperture_x, detections[y_col] - aperture_y)
+        return len(detections), float(np.min(offsets))
+    except Exception as exc:
+        logger.debug("Target aperture source diagnostics failed: %s", exc)
+        return None, None
+
 
 def _estimate_fwhm(data: np.ndarray, fallback_px: float = 4.0) -> float:
     """
