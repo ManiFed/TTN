@@ -13,6 +13,22 @@ import cloud.server as server
 _NODE = {"node_id": "node_a1", "api_key": "key_a1"}
 
 
+class VersionsEndpointTest(unittest.TestCase):
+    def test_returns_version_and_release_links(self):
+        checksum = "a" * 64
+        with patch.object(server, "_fetch_latest_version", return_value="1.2.3"), \
+                patch.object(server, "_fetch_update_checksum", return_value=checksum), \
+                patch.object(server, "_fetch_node_update_checksum", return_value=None):
+            response = server.app.test_client().get("/api/v1/versions")
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertEqual(payload["latest"], "1.2.3")
+        self.assertEqual(payload["download_page"], "https://github.com/ManiFed/TTN/releases/latest")
+        self.assertTrue(payload["macos_update_url"].startswith(payload["download_page"] + "/download/"))
+        self.assertEqual(payload["macos_update_sha256"], checksum)
+
+
 class NodeIncidentEndpointTest(unittest.TestCase):
     def setUp(self):
         self.client = server.app.test_client()

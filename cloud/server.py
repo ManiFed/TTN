@@ -124,7 +124,8 @@ def serve_website(filename):
 # GitHub Releases are the canonical source. The endpoint redirects so the URL
 # on the website stays stable even as release tags change.
 
-_GITHUB_LATEST_RELEASE = "https://github.com/ManiFed/TTN/releases/latest/download"
+_GITHUB_RELEASE_PAGE = "https://github.com/ManiFed/TTN/releases/latest"
+_GITHUB_LATEST_RELEASE = f"{_GITHUB_RELEASE_PAGE}/download"
 
 # Stable, version-agnostic asset names: the release workflow uploads assets
 # under these exact names on every tag, so this link never goes stale again
