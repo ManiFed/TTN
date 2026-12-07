@@ -2204,6 +2204,7 @@ def _run_photometry_bg(fits_path: str, target_name: str | None = None,
             else:
                 tgt.pop("ra_deg", None)
                 tgt.pop("dec_deg", None)
+            tgt["_explicit"] = True  # per-frame override beats header OBJECT
             phot["target"] = tgt
             cfg = dict(cfg)
             cfg["photometry"] = phot
@@ -6610,7 +6611,7 @@ def api_stack_start():
     enqueue_phot = bool(data.get("enqueue_photometry", True))
     target_name = (
         data.get("target_name") or data.get("target") or data.get("object")
-        or cfg.get("target_name") or None
+        or None
     )
     if target_name is not None:
         target_name = str(target_name).strip() or None
