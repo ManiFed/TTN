@@ -4541,6 +4541,15 @@ def _setup_state() -> dict:
     with _state_lock:
         telescope = dict(_state.get("telescope") or {})
         server = dict(_state.get("server") or {})
+    if not (server.get("address") and server.get("port")):
+        # A failed connect clears _state["server"], but the page still needs the
+        # saved telescope's endpoint to offer a retry.
+        try:
+            saved = (_load_config().get("alpaca") or {}).get("default_server") or {}
+        except Exception:
+            saved = {}
+        server = {"address": saved.get("address") or "",
+                  "port": int(saved.get("port") or 0)}
     supervisor = _supervisor
     return {
         "connected": bool(telescope.get("connected")),

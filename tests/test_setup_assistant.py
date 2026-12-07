@@ -161,3 +161,14 @@ class SetupStateAndErrorTests(unittest.TestCase):
             "telescope", "172.22.6.32", 32323, ConnectionError("timed out"))
         self.assertIn("Try again", msg)
         self.assertIn("retrying on its own", msg)
+
+    def test_setup_state_falls_back_to_saved_server_after_failed_connect(self):
+        from unittest.mock import patch
+        import src.dashboard as dash
+        with dash._state_lock:
+            dash._state["server"] = None  # what _do_connect leaves after a failure
+        cfg = {"alpaca": {"default_server": {"address": "172.22.6.32", "port": 32323}}}
+        with patch.object(dash, "_load_config", return_value=cfg):
+            state = dash._setup_state()
+        self.assertEqual(state["address"], "172.22.6.32")
+        self.assertEqual(state["port"], 32323)
