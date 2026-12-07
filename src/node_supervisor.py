@@ -288,10 +288,24 @@ class NodeSupervisor:
                     continue
                 device_name = str(entry.get("device_name") or "")
                 got_serial = str(entry.get("serial") or "").strip().lower()
-                if want_serial:
+                # Issue #204: a scope that reports a blank serial can't be
+                # compared, so a stale saved serial must not veto it — fall
+                # back to the name check instead.
+                if want_serial and not got_serial:
+                    logger.warning(
+                        "Supervisor: discovered %s:%d reports no serial (saved "
+                        "serial %s) — falling back to the name check",
+                        alt_host, alt_port, want_serial)
+                    if not is_verified_seestar(device_name):
+                        logger.info(
+                            "Supervisor: skipping discovered %s:%d — not a "
+                            "verified Seestar (identified as '%s')",
+                            alt_host, alt_port, device_name or "(unknown)")
+                        continue
+                elif want_serial:
                     # A known serial (UniqueID) is the strongest identifier —
                     # trust an exact match even if the device name wasn't
-                    # returned, but never trust a mismatch or a missing one.
+                    # returned, but never trust a mismatch.
                     if got_serial != want_serial:
                         logger.info(
                             "Supervisor: skipping discovered %s:%d serial %s "
