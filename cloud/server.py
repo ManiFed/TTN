@@ -1571,6 +1571,7 @@ def api_admin_aavso_batch_mark_submitted(batch_id):
         "UPDATE aavso_batches SET manually_submitted = 1, manually_submitted_at = %s WHERE id = %s",
         (_now(), batch_id),
     )
+    data_pipeline.mark_batch_measurements(batch_id)
     return jsonify({"ok": True})
 
 

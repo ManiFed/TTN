@@ -383,6 +383,33 @@ def store_patrol_alerts(measurement_id: int, node_id: str,
 
 # ── AAVSO batch submission ─────────────────────────────────────────────────────
 
+def mark_batch_measurements(batch_id: int) -> None:
+    """Mark the observations written in a batch file as sent to AAVSO.
+
+    Reads them back from the stored file text, so batches made before this
+    existed are covered too.
+    """
+    batch = db.query_one("SELECT file_text FROM aavso_batches WHERE id = %s",
+                         (batch_id,))
+    sent = []
+    for line in ((batch or {}).get("file_text") or "").splitlines():
+        fields = line.split(",", 14)
+        if line.startswith("#") or len(fields) != 15:
+            continue
+        notes = dict(n.split("=", 1) for n in fields[14].split("|") if "=" in n)
+        if "node" in notes and "bjd_tdb" in notes:
+            sent.append((notes["node"], fields[0], fields[4],
+                         float(notes["bjd_tdb"])))
+    if sent:
+        db.executemany(
+            """UPDATE measurements SET aavso_submitted = 1
+                WHERE node_id = %s AND REPLACE(target_name, ',', ' ') = %s
+                  AND COALESCE(NULLIF(filter, ''), 'CV') = %s
+                  AND ABS(bjd - %s) < 0.000001""", sent)
+    db.execute("UPDATE aavso_batches SET reconciled = 1 WHERE id = %s",
+               (batch_id,))
+
+
 def submit_pending_batch(config: dict) -> dict:
     """
     Collect every quality-filtered, validated, not-yet-submitted measurement,
@@ -396,6 +423,11 @@ def submit_pending_batch(config: dict) -> dict:
     observer_code = (aavso_cfg.get("observer_code") or "").upper().strip()
     if not observer_code:
         return {"status": "skipped", "message": "aavso.observer_code not configured"}
+
+    # Batches emailed by hand before their rows were marked.
+    for b in db.query("SELECT id FROM aavso_batches "
+                      "WHERE manually_submitted = 1 AND reconciled = 0"):
+        mark_batch_measurements(b["id"])
 
     holdback_h = float(aavso_cfg.get("single_node_holdback_hours", 6.0))
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=holdback_h)).isoformat()
