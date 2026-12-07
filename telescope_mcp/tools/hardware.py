@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from ..client import AgentClient
 from ..guard import require_confirmation, require_non_production, untrusted
+from ..redact import redact
 
 
 def register(server, agent: AgentClient) -> None:
@@ -147,10 +148,11 @@ def register(server, agent: AgentClient) -> None:
     def node_config() -> dict:
         """This node's parsed config.yaml.
 
-        Secrets are the agent's to redact; never repeat credential-looking
-        values from this back to anyone.
+        Secrets show as "***set***". Never repeat credential-looking values
+        from this back to anyone.
         """
-        return agent.get("/api/config/parsed")
+        # Masked here too: an older agent may still send them in the clear.
+        return redact(agent.get("/api/config/parsed"))
 
     @server.tool()
     def node_filter_get() -> dict:
@@ -306,6 +308,10 @@ def register(server, agent: AgentClient) -> None:
 
         Optional ``target_name`` / ``auid`` writes a real OBJECT (not
         ``Manual RA …``) so photometry/VSP can resolve comparison stars (#89).
+
+        This returns as soon as the exposure starts. Afterwards check
+        ``node_status`` → ``camera.blank_frame``: if set, no light is reaching
+        the sensor (cap, arm, dew, filter, cloud), so stop and tell the owner.
         """
         require_non_production("expose the camera")
         body: dict = {"seconds": seconds, "count": int(count)}

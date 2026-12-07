@@ -44,12 +44,15 @@ from alpaca.focuser import Focuser
 from alpaca.filterwheel import FilterWheel
 from alpaca.autofocus import autofocus_device, AutofocusCancelled, AutofocusError
 from alpaca.covercalibrator import CoverCalibrator
+from src.blank_frame import inspect_frame
 from src.image_watcher import ImageWatcher
 from src.photometry import run_pipeline as _run_photometry
 from src.photometry import run_survey_pipeline as _run_survey_pipeline
 from src.aavso_submission import submit as _aavso_submit, preflight as _aavso_preflight
 from src.fits_export import export_enhanced_fits as _export_fits
 from src.geolocation import enrich_config_with_location
+from src.config_secrets import redact_text, restore, restore_text
+from telescope_mcp.redact import redact
 from src.telescope_specs import enrich_config_with_telescope
 from src.stacking import LiveStacker
 from src.cloud_communicator import CloudCommunicator
@@ -121,6 +124,7 @@ _state: dict[str, Any] = {
         "state":            None,
         "state_name":       None,
         "image_ready":      None,
+        "blank_frame":      None,  # set when the last frame got no light (#202)
         "exposing":         False,
         "exposure_start_ts": None,
         "exposure_duration": None,
@@ -1406,6 +1410,25 @@ class FitsWriteError(RuntimeError):
     """The camera readout succeeded, but its science FITS could not be saved."""
 
 
+def _record_blank_frame(report: Optional[dict], fits_path: str = "",
+                        filter_name: str = "") -> None:
+    """Publish (or clear) the no-light flag in /api/status (issue #202)."""
+    with _state_lock:
+        if report:
+            report = dict(
+                report,
+                fits_file=os.path.basename(fits_path) if fits_path else "",
+                arm_state=_state["telescope"].get("arm_state"),
+                filter=filter_name or None,
+                at=time.time(),
+            )
+        _state["camera"]["blank_frame"] = report
+    if report:
+        logger.error("%s (median %s, p99.9 %s, %d stars)", report["message"],
+                     report["median"], report["p999"], report["star_count"])
+        _telemetry.event("blank_frame", severity="warning", detail=report)
+
+
 def _capture_image(fits_path: Optional[str] = None,
                    exp_dur: Optional[float] = None,
                    target: Optional[str] = None) -> Optional[str]:
@@ -1515,6 +1538,15 @@ def _capture_image(fits_path: Optional[str] = None,
                 message = f"FITS save failed at '{fits_path}': {exc}"
                 logger.error(message)
                 raise FitsWriteError(message) from exc
+
+        with _sched_lock:
+            filter_name = (str(_sched_state.get("current_filter") or "")
+                           if _sched_state.get("running") else "")
+        from src.telescope_specs import camera_number
+        _record_blank_frame(
+            inspect_frame(arr_raw, exposure_s=exp_dur,
+                          full_scale=camera_number(_cam, "maxadu")),
+            fits_path or "", filter_name)
 
         # ── Display PNG (stretched for viewing) ───────────────────────────
         mn, mx = float(arr_display.min()), float(arr_display.max())
@@ -3042,7 +3074,10 @@ def _run_centering_bg(
     settle_s: float,
 ) -> None:
     """Background thread: slew → plate-solve → correct until target is centered."""
-    from alpaca.platesolve import center_on_target_device, CenteringCancelled, CenteringError
+    from alpaca.platesolve import (
+        BlankFrameError, CenteringCancelled, CenteringError,
+        center_on_target_device,
+    )
 
     cfg      = _load_config()
     phot     = cfg.get("photometry", {}) or {}
@@ -3114,6 +3149,11 @@ def _run_centering_bg(
             with _center_lock:
                 _center_state["error"] = "cancelled"
             logger.warning("Auto-centering cancelled by user")
+        except BlankFrameError as exc:
+            _record_blank_frame(exc.report)
+            with _center_lock:
+                _center_state["error"] = str(exc)
+            logger.error("Auto-centering stopped: %s", exc)
         except CenteringError as exc:
             # A clean, reportable failure — includes real ASTAP solve
             # failures like "No solution found!" (issue #79), not just the
@@ -6376,9 +6416,23 @@ def api_aavso():
 def api_config_get():
     try:
         with open("config.yaml") as fh:
-            return fh.read(), 200, {"Content-Type": "text/plain; charset=utf-8"}
+            text = redact_text(fh.read())
     except FileNotFoundError:
-        return "", 200, {"Content-Type": "text/plain; charset=utf-8"}
+        text = ""
+    except yaml.YAMLError:
+        # Secrets can't be located in a broken file, so don't return any of it.
+        return jsonify({"error": "config.yaml is not valid YAML"}), 500
+    return text, 200, {"Content-Type": "text/plain; charset=utf-8"}
+
+
+def _stored_config() -> dict:
+    """config.yaml exactly as saved, without _load_config()'s enrichment."""
+    try:
+        with open("config.yaml") as fh:
+            cfg = yaml.safe_load(fh)
+    except FileNotFoundError:
+        return {}
+    return cfg if isinstance(cfg, dict) else {}
 
 
 @app.route("/api/config", methods=["POST"])
@@ -6432,8 +6486,8 @@ def api_config_post():
                      "with Content-Type: application/json?)" % missing
         }), 400
     try:
-        atomic_write_text("config.yaml", raw)
-    except OSError as exc:
+        atomic_write_text("config.yaml", restore_text(raw, _stored_config()))
+    except (OSError, yaml.YAMLError):
         logger.exception("Writing config.yaml failed")
         return jsonify({"error": "Could not save configuration"}), 500
     logger.info("config.yaml updated via dashboard")
@@ -6442,7 +6496,7 @@ def api_config_post():
 
 @app.route("/api/config/parsed", methods=["GET"])
 def api_config_parsed_get():
-    return jsonify(_load_config())
+    return jsonify(redact(_load_config()))
 
 
 @app.route("/api/config/parsed", methods=["POST"])
@@ -6451,6 +6505,7 @@ def api_config_parsed_post():
     if data is None:
         return jsonify({"error": "Invalid JSON"}), 400
     try:
+        data = restore(data, _stored_config())
         raw = yaml.dump(data, default_flow_style=False, allow_unicode=True, sort_keys=False)
         atomic_write_text("config.yaml", raw)
     except Exception as exc:

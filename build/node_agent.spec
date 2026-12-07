@@ -40,6 +40,7 @@ hidden_imports = [
     "telescope_mcp.doctor",
     "telescope_mcp.client",
     "telescope_mcp.guard",
+    "telescope_mcp.redact",
     "telescope_mcp.tools",
     "telescope_mcp.tools.hardware",
     "telescope_mcp.tools.images",
