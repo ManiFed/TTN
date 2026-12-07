@@ -67,6 +67,7 @@ class EndToEndMcpTest(unittest.TestCase):
             return_value={"times": [datetime.now(timezone.utc)],
                           "cloud_cover": [5], "precip_type": ["none"]})
         cls._weather.start()
+        cls.enterClassContext(patch("cloud.conditions.fetch_weather", return_value=None))
 
         cls._server = make_server("127.0.0.1", 0, app, threaded=True)
         cls.base = f"http://127.0.0.1:{cls._server.server_port}"

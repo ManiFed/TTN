@@ -20,7 +20,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
-from cloud import nightly
+from cloud import conditions, nightly
 
 
 class _FakeDb:
@@ -122,6 +122,7 @@ OVERCAST = _forecast(95)
 class _Base(unittest.TestCase):
     def setUp(self):
         self.db = _FakeDb()
+        self.open_meteo = self.enterContext(patch.object(conditions, "fetch_weather", return_value=None))
         self._db_patch = patch.object(nightly, "db", self.db)
         self._db_patch.start()
         self.addCleanup(self._db_patch.stop)
@@ -222,6 +223,41 @@ class MemberDecisionTest(_Base):
 
 
 class WeatherTest(_Base):
+
+    def test_missing_7timer_cloud_slot_is_unknown(self):
+        payload = {"init": "2026120700", "dataseries": [
+            {"timepoint": 3}, {"timepoint": 6, "cloudcover": None},
+            {"timepoint": 9, "cloudcover": 9},
+        ]}
+        with patch.object(conditions, "_astro_wx_cache", {}), patch("requests.get") as get:
+            get.return_value.status_code = 200
+            get.return_value.json.return_value = payload
+            forecast = conditions.fetch_astronomy_weather(30, -99)
+        self.assertEqual(forecast["cloud_cover"], [None, None, 97])
+
+    def test_cloud_models_disagree_without_holding(self):
+        slot = OVERCAST["times"][0]
+        self.open_meteo.return_value = {"times": [slot.isoformat()], "cloud_cover": [3]}
+        verdict = nightly.weather_verdict(NODE, OVERCAST)
+        self.assertTrue(verdict["observable"])
+        self.assertIn("7timer 95%", verdict["reason"])
+        self.assertIn("Open-Meteo 3%", verdict["reason"])
+        self.assertIn(slot.isoformat(), verdict["reason"])
+
+    def test_both_models_overcast_holds(self):
+        self.open_meteo.return_value = {
+            "times": [OVERCAST["times"][0].isoformat()], "cloud_cover": [96],
+        }
+        self.assertFalse(nightly.weather_verdict(NODE, OVERCAST)["observable"])
+
+    def test_open_meteo_supplies_missing_7timer_cloud_value(self):
+        forecast = _forecast(None)
+        self.open_meteo.return_value = {
+            "times": [forecast["times"][0].isoformat()], "cloud_cover": [98],
+        }
+        verdict = nightly.weather_verdict(NODE, forecast)
+        self.assertFalse(verdict["observable"])
+        self.assertEqual(verdict["source"], "Open-Meteo")
 
     def test_rain_holds_the_night(self):
         nightly.respond(NODE, "accept")

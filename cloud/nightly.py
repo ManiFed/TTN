@@ -155,40 +155,52 @@ def weather_verdict(node: dict, forecast: Optional[dict] = None) -> dict:
     because the node's own SafetyManager is the real authority on local
     conditions and it can see the sky.
     """
-    if forecast is None:
+    from .conditions import (
+        astro_cloud_sample, astro_precip_at, fetch_astronomy_weather,
+        fetch_weather, hourly_cloud_sample,
+    )
+
+    try:
+        coords = (float(node.get("latitude") or 0.0), float(node.get("longitude") or 0.0))
+    except (TypeError, ValueError):
+        coords = None
+
+    if forecast is None and coords is not None:
         try:
-            from .conditions import fetch_astronomy_weather
-            forecast = fetch_astronomy_weather(
-                float(node.get("latitude") or 0.0),
-                float(node.get("longitude") or 0.0),
-            )
+            forecast = fetch_astronomy_weather(*coords)
         except Exception as exc:
-            logger.debug("Weather lookup failed for %s: %s", node.get("node_id"), exc)
-            forecast = None
+            logger.debug("7timer lookup failed for %s: %s", node.get("node_id"), exc)
 
-    if not forecast:
-        return {"observable": True, "reason": "No forecast available; "
-                "deferring to the node's own safety checks.", "source": "none"}
-
-    # cloud_cover and precip_type are hourly series, not single values --
-    # take the slot nearest now, same as scoring.py and network_planner.py do.
-    from .conditions import astro_cloud_cover_at, astro_precip_at
-    cloud = astro_cloud_cover_at(forecast, _now())
-    precip = astro_precip_at(forecast, _now())
-
+    now = _now()
+    precip = astro_precip_at(forecast, now)
     if precip is not None and precip != "none":
         return {"observable": False,
-                "reason": f"Precipitation forecast ({precip}). Staying closed.",
-                "source": "forecast"}
+                "reason": f"7timer precipitation forecast ({precip}). Staying closed.",
+                "source": "7timer"}
 
-    if cloud is not None and float(cloud) > CLOUD_COVER_HOLD:
-        return {"observable": False,
-                "reason": f"Cloud cover forecast at {float(cloud) * 100:.0f}%. "
-                          f"Nothing to measure.",
-                "source": "forecast"}
+    hourly = fetch_weather(*coords) if coords is not None else None
+    samples = {
+        name: sample for name, sample in (
+            ("7timer", astro_cloud_sample(forecast, now)),
+            ("Open-Meteo", hourly_cloud_sample(hourly, now)),
+        ) if sample is not None
+    }
+    if not samples:
+        return {"observable": True, "reason": "No cloud forecast available; "
+                "deferring to the node's own safety checks.", "source": "none"}
 
-    return {"observable": True, "reason": "Forecast is workable.",
-            "source": "forecast"}
+    source = " and ".join(samples)
+    readings = ", ".join(f"{name} {cover:.0%} at {slot.isoformat()}"
+                         for name, (slot, cover) in samples.items())
+    hold = all(cover > CLOUD_COVER_HOLD for _, cover in samples.values())
+    logger.info("Cloud verdict for %s: %s; hold=%s", node.get("node_id"), readings, hold)
+    if hold:
+        reason = f"Cloud cover above {CLOUD_COVER_HOLD:.0%} ({readings}). Nothing to measure."
+    elif any(cover > CLOUD_COVER_HOLD for _, cover in samples.values()):
+        reason = f"Cloud forecasts disagree ({readings}). Deferring to node safety checks."
+    else:
+        reason = f"Cloud forecast is workable ({readings})."
+    return {"observable": not hold, "reason": reason, "source": source}
 
 
 # ── persistence ──────────────────────────────────────────────────────────────
