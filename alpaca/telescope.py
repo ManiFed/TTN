@@ -21,6 +21,11 @@ logger = logging.getLogger(__name__)
 _POSITION_RETRY_DELAYS_S = (0.25, 0.75)
 
 
+# Results of Telescope.park() (issue #203).
+PARK_PARKED = "parked"
+PARK_TRACKING_STOPPED = "tracking_stopped"
+
+
 def is_transient_position_error(exc: BaseException) -> bool:
     """True for the Seestar 1279 missing-key position read (see above)."""
     if not isinstance(exc, AlpacaError):
@@ -314,11 +319,33 @@ class Telescope:
         self._c._put("moveaxis", Axis=axis, Rate=rate)
         logger.debug("MoveAxis axis=%d rate=%.4f deg/s", axis, rate)
 
-    def park(self) -> None:
+    def park(self) -> str:
+        """Park the mount, falling back to stopping tracking where unsupported.
+
+        Some drivers (the Seestar's Alpaca driver) answer Park with ALPACA
+        error 1024 "not implemented". Leaving such a mount tracking through
+        dawn is the worst outcome, so the closest safe equivalent is applied
+        here, for every caller: tracking is stopped.
+
+        Returns ``"parked"`` when the mount really parked, or
+        ``"tracking_stopped"`` when Park is unsupported and tracking was
+        stopped instead. Raises if Park fails for any other reason, or if the
+        fallback itself fails.
+        """
         logger.info("Parking telescope…")
-        self._c._put("park", timeout=180)
+        try:
+            self._c._put("park", timeout=180)
+        except AlpacaError as exc:
+            if getattr(exc, "code", None) != NOT_IMPLEMENTED:
+                raise
+            logger.warning(
+                "Park unsupported by this driver — stopping tracking instead"
+            )
+            self.set_tracking(False)
+            return PARK_TRACKING_STOPPED
         self._c.wait_for(self.is_parked, timeout=180, label="park complete")
         logger.info("Telescope parked")
+        return PARK_PARKED
 
     def unpark(self) -> None:
         self._c._put("unpark")

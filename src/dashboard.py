@@ -5251,22 +5251,40 @@ def api_park():
     if _tel is None:
         return jsonify({"error": "Telescope not connected"}), 400
 
+    outcome: dict = {}
+
     def _do():
         with _state_lock:
             _state["telescope"]["busy"] = True
         try:
             with _device_lock:
-                _tel.park()
-            logger.info("Park complete — mount stowed")
+                result = _tel.park()
+            outcome["result"] = result if isinstance(result, str) else "parked"
+            if outcome["result"] == "tracking_stopped":
+                logger.info("Park unsupported by driver — tracking stopped instead")
+            else:
+                logger.info("Park complete — mount stowed")
         except Exception as exc:
+            outcome["result"] = "failed"
+            outcome["error"] = str(exc)
             logger.error("Park failed: %s", exc)
         finally:
             with _state_lock:
                 _state["telescope"]["busy"] = False
 
-    threading.Thread(target=_do, daemon=True, name="tel-park").start()
+    t = threading.Thread(target=_do, daemon=True, name="tel-park")
+    t.start()
     logger.info("Park commanded")
-    return jsonify({"ok": True})
+    # Park can take minutes on real hardware; wait briefly so a fast outcome
+    # (including the tracking-stopped fallback or a failure) is reported
+    # truthfully instead of always claiming ok (issue #203).
+    t.join(timeout=5)
+    if "result" not in outcome:
+        return jsonify({"ok": True, "result": "pending"})
+    if outcome["result"] == "failed":
+        return jsonify({"ok": False, "result": "failed",
+                        "error": outcome.get("error", "")}), 500
+    return jsonify({"ok": True, "result": outcome["result"]})
 
 
 def _command_arm(action: str):
