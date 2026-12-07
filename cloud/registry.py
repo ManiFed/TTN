@@ -39,7 +39,7 @@ _SCRYPT_P = 1
 _SCRYPT_DKLEN = 32
 
 
-_FAST_PREFIX = "scrypt2$"
+_FAST_PREFIX = "sha256$"
 
 
 def _is_hashed(stored) -> bool:
@@ -49,21 +49,18 @@ def _is_hashed(stored) -> bool:
 def _hash_api_key(api_key: str) -> str:
     """Hash a node API key for storage.
 
-    New rows use salted scrypt for strong credential hashing. Legacy
-    ``sha256$`` and ``scrypt$`` rows still verify and are upgraded on next
-    successful authentication.
+    Node keys are always server-generated 256-bit random tokens
+    (``secrets.token_urlsafe(32)``), so a slow KDF buys nothing: there is no
+    low-entropy secret to brute-force. A plain SHA-256 costs microseconds,
+    where scrypt cost ~30 ms of CPU on *every* authenticated request -- the
+    dominant per-request cost once a fleet heartbeats every few seconds.
+    Legacy ``scrypt$`` rows still verify and are upgraded on next success.
+
+    CodeQL reads the key as a password and flags this; do not "autofix" it
+    back to a slow KDF. Never use this function for anything a person chose.
     """
-    raw = (api_key or "").encode("utf-8")
-    salt = secrets.token_bytes(16)
-    dk = hashlib.scrypt(
-        raw,
-        salt=salt,
-        n=_SCRYPT_N,
-        r=_SCRYPT_R,
-        p=_SCRYPT_P,
-        dklen=_SCRYPT_DKLEN,
-    )
-    return f"{_FAST_PREFIX}{_SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}${salt.hex()}${dk.hex()}"
+    digest = hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()
+    return f"{_FAST_PREFIX}{digest}"
 
 
 def _hash_api_key_scrypt(api_key: str) -> str:
@@ -84,25 +81,9 @@ def _hash_api_key_scrypt(api_key: str) -> str:
 def _verify_api_key(api_key: str, stored_hash: str) -> bool:
     raw = (api_key or "").encode("utf-8")
     if isinstance(stored_hash, str) and stored_hash.startswith(_FAST_PREFIX):
-        try:
-            params = stored_hash[len(_FAST_PREFIX):]
-            n_s, r_s, p_s, salt_hex, dk_hex = params.split("$", 4)
-            n = int(n_s)
-            r = int(r_s)
-            p = int(p_s)
-            salt = bytes.fromhex(salt_hex)
-            expected = bytes.fromhex(dk_hex)
-            actual = hashlib.scrypt(raw, salt=salt, n=n, r=r, p=p, dklen=len(expected))
-            return hmac.compare_digest(actual, expected)
-        except Exception:
-            return False
-    if isinstance(stored_hash, str) and stored_hash.startswith("sha256$"):
-        try:
-            expected = stored_hash[len("sha256$"):]
-            actual = hashlib.sha256(raw).hexdigest()
-            return hmac.compare_digest(actual, expected)
-        except Exception:
-            return False
+        expected = stored_hash[len(_FAST_PREFIX):]
+        actual = hashlib.sha256(raw).hexdigest()
+        return hmac.compare_digest(actual, expected)
     if isinstance(stored_hash, str) and stored_hash.startswith("scrypt$"):
         try:
             _, n_s, r_s, p_s, salt_hex, dk_hex = stored_hash.split("$", 5)
@@ -167,10 +148,8 @@ def register_node(info: dict, lp_api_key: str = "", trusted_relink: bool = False
             if not _verify_api_key(info.get("api_key", ""), existing["api_key"]):
                 raise ValueError("node_id already registered with a different API key")
             if not str(existing.get("api_key") or "").startswith(_FAST_PREFIX):
-                db.execute(
-                    "UPDATE nodes SET api_key = %s WHERE node_id = %s",
-                    (_hash_api_key(info.get("api_key", "")), existing["node_id"]),
-                )
+                # The upsert below writes existing["api_key"] back.
+                existing["api_key"] = _hash_api_key(info.get("api_key", ""))
 
     if existing and trusted_relink:
         node_id = existing["node_id"]

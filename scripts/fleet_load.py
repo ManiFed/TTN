@@ -87,12 +87,40 @@ class Stats:
         self.err = defaultdict(int)
         self.sse_ok = 0
         self.sse_fail = 0
+        self._pending = {}                  # token -> (label, start time)
+        self._closed = False
 
-    def record(self, label: str, ms: float, ok: bool) -> None:
+    def begin(self, label: str):
+        token = object()
         with self._lock:
-            self.lat[label].append(ms)
-            if not ok:
-                self.err[label] += 1
+            self._pending[token] = (label, time.perf_counter())
+        return token
+
+    def end(self, token, ok: bool) -> None:
+        with self._lock:
+            if not self._closed:
+                label, t0 = self._pending.pop(token)
+                self._add(label, (time.perf_counter() - t0) * 1000.0, ok)
+
+    def _add(self, label: str, ms: float, ok: bool) -> None:
+        if label == "sse":                  # connect attempts are only tallied
+            self.sse_ok += ok
+            self.sse_fail += not ok
+            return
+        self.lat[label].append(ms)
+        if not ok:
+            self.err[label] += 1
+
+    def close(self, grace_s: float) -> None:
+        """Wait up to grace_s for attempts in flight; the rest count as failed."""
+        deadline = time.perf_counter() + grace_s
+        while self._pending and time.perf_counter() < deadline:
+            time.sleep(0.05)
+        with self._lock:
+            self._closed = True             # results are frozen from here on
+            for label, t0 in self._pending.values():
+                self._add(label, (time.perf_counter() - t0) * 1000.0, False)
+            self._pending.clear()
 
 
 def _pct(vals, q):
@@ -108,14 +136,14 @@ def run_node(cred, base, stats, stop, fast, speed, use_sse, timeout, sse_base=""
     hdr = {"X-Node-Id": cred["node_id"], "X-Api-Key": cred["api_key"]}
 
     def call(label, method, path, **kw):
-        t0 = time.perf_counter()
+        token = stats.begin(label)
         ok = False
         try:
             r = sess.request(method, base + path, headers=hdr, timeout=timeout, **kw)
             ok = r.status_code < 400
         except Exception:
             pass
-        stats.record(label, (time.perf_counter() - t0) * 1000.0, ok)
+        stats.end(token, ok)
 
     def heartbeat_loop():
         # Desynchronise starts across one of this node's own intervals, so
@@ -126,7 +154,7 @@ def run_node(cred, base, stats, stop, fast, speed, use_sse, timeout, sse_base=""
             interval = (HEARTBEAT_FAST_S if fast else HEARTBEAT_IDLE_S) / speed
             body = {"conditions": {"utc_offset_hours": 0.0, "sky_temp_c": -20.0},
                     "heartbeat_s": interval,
-                    "state": {"phase": "observing" if fast else "idle",
+                    "state": {"phase": "exposing" if fast else "idle",
                               "is_dark": bool(fast), "sky_clear": 0.9,
                               "target_name": "T CrB" if fast else ""}}
             call("heartbeat", "POST", "/api/v1/nodes/heartbeat", json=body)
@@ -135,26 +163,35 @@ def run_node(cred, base, stats, stop, fast, speed, use_sse, timeout, sse_base=""
     def poll_loop():
         stop.wait(random.uniform(0, PLAN_POLL_S / speed))
         while not stop.is_set():
-            call("plan", "GET", "/api/v1/plan")
-            call("interrupts", "GET", "/api/v1/interrupts")
-            call("tonight", "GET", "/api/v1/nodes/tonight")
+            for label, path in (("plan", "/api/v1/plan"),
+                                ("interrupts", "/api/v1/interrupts"),
+                                ("tonight", "/api/v1/nodes/tonight")):
+                if stop.is_set():
+                    return
+                call(label, "GET", path)
             stop.wait(PLAN_POLL_S / speed)
 
     def sse_loop():
         import requests as rq
+        token = stats.begin("sse")
+        connected = False
         try:
             with rq.get((sse_base or base) + "/api/v1/stream",
                         params={"node_id": cred["node_id"], "api_key": cred["api_key"]},
                         stream=True, timeout=(10, 65)) as r:
                 if r.status_code != 200:
-                    stats.sse_fail += 1
+                    stats.end(token, False)
                     return
-                stats.sse_ok += 1
+                connected = True
+                stats.end(token, True)
                 for _ in r.iter_lines():          # hold the stream open
                     if stop.is_set():
                         return
         except Exception:
-            stats.sse_fail += 1
+            if connected:
+                stats.sse_fail += 1         # dropped after connecting
+            else:
+                stats.end(token, False)
 
     loops = [heartbeat_loop, poll_loop] + ([sse_loop] if use_sse else [])
     return [threading.Thread(target=fn, daemon=True) for fn in loops]
@@ -163,13 +200,13 @@ def run_node(cred, base, stats, stop, fast, speed, use_sse, timeout, sse_base=""
 def probe_loop(base, stats, stop, timeout):
     import requests
     while not stop.is_set():
-        t0 = time.perf_counter()
+        token = stats.begin("PROBE /health")
         ok = False
         try:
             ok = requests.get(base + "/api/v1/health", timeout=timeout).status_code < 400
         except Exception:
             pass
-        stats.record("PROBE /health", (time.perf_counter() - t0) * 1000.0, ok)
+        stats.end(token, ok)
         stop.wait(1.0)
 
 
@@ -193,7 +230,7 @@ def cmd_run(args) -> int:
     probe.start()
     time.sleep(args.duration)
     stop.set()
-    time.sleep(1.0)
+    stats.close(args.timeout + 1.0)
 
     print(f"\n{'endpoint':<16}{'n':>7}{'err':>6}{'p50':>9}{'p95':>9}{'p99':>9}   (ms)")
     total = bad = 0
