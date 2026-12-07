@@ -5246,6 +5246,10 @@ def api_unpark():
     return jsonify({"ok": True})
 
 
+# How long the park route waits for an outcome before replying "pending".
+_PARK_REPLY_WAIT_S = 5
+
+
 @app.route("/api/telescope/park", methods=["POST"])
 def api_park():
     if _tel is None:
@@ -5278,7 +5282,7 @@ def api_park():
     # Park can take minutes on real hardware; wait briefly so a fast outcome
     # (including the tracking-stopped fallback or a failure) is reported
     # truthfully instead of always claiming ok (issue #203).
-    t.join(timeout=5)
+    t.join(timeout=_PARK_REPLY_WAIT_S)
     if "result" not in outcome:
         return jsonify({"ok": True, "result": "pending"})
     if outcome["result"] == "failed":
