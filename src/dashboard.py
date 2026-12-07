@@ -1432,6 +1432,17 @@ def _record_blank_frame(report: Optional[dict], fits_path: str = "",
         _telemetry.event("blank_frame", severity="warning", detail=report)
 
 
+def _selected_filter_name() -> str:
+    """Physical filter in the beam: the running schedule item's, else the wheel's."""
+    with _sched_lock:
+        if _sched_state.get("running"):
+            name = str(_sched_state.get("current_filter") or "")
+            if name:
+                return name
+    with _state_lock:
+        return str(_state["filterwheel"].get("name") or "")
+
+
 def _capture_image(fits_path: Optional[str] = None,
                    exp_dur: Optional[float] = None,
                    target: Optional[str] = None) -> Optional[str]:
@@ -1529,6 +1540,7 @@ def _capture_image(fits_path: Optional[str] = None,
                 object_name = (target or sched_target or "").strip()
                 if object_name:
                     hdr["OBJECT"] = object_name[:68]
+                filt = filt or _selected_filter_name()
                 if filt:
                     hdr["FILTER"] = filt[:8]
                 if item_id:
@@ -1542,12 +1554,7 @@ def _capture_image(fits_path: Optional[str] = None,
                 logger.error(message)
                 raise FitsWriteError(message) from exc
 
-        with _sched_lock:
-            filter_name = (str(_sched_state.get("current_filter") or "")
-                           if _sched_state.get("running") else "")
-        if not filter_name:
-            with _state_lock:
-                filter_name = str(_state["filterwheel"].get("name") or "")
+        filter_name = _selected_filter_name()
         from src.telescope_specs import camera_number
         _record_blank_frame(
             inspect_frame(arr_raw, exposure_s=exp_dur,
@@ -6993,6 +7000,9 @@ def _export_live_stack_science(
         logger.error("Coadd export path escaped fits_export dir: %s", out_path)
         return None
     cards = dict(header_cards or {})
+    _flt = _selected_filter_name()
+    if _flt:
+        cards.setdefault("FILTER", _flt[:8])
     from src.telescope_specs import camera_number
     full_scale = camera_number(_cam, "maxadu")
     if full_scale:

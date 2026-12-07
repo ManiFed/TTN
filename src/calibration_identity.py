@@ -6,15 +6,41 @@ import hashlib
 import json
 
 
+def resolve_band(phot: dict, frame_filter: str | None) -> tuple[str, str] | None:
+    """Map a frame's FILTER to ``(reporting_band, physical_filter)``.
+
+    Comparison magnitudes are catalogued in the configured band, so a frame
+    may only be reported under a band they actually support: the configured
+    ``filter_name`` itself, or a wheel slot listed in ``photometry.filter_bands``
+    (``{"LP": "CV"}``). Anything else returns ``None`` (unsupported).
+    """
+    configured = str(phot.get("filter_name") or "CV")
+    name = str(frame_filter or "").strip()
+    if not name or name.lower() == configured.lower():
+        # Same band as configured: keep the configured physical identity.
+        return configured, str(phot.get("filter_id") or configured)
+    mapping = {str(k).lower(): str(v)
+               for k, v in (phot.get("filter_bands") or {}).items()}
+    band = mapping.get(name.lower())
+    if band is None:
+        return None
+    return band, name  # mapped slot: its own physical identity
+
+
 def with_filter(config: dict, filter_name: str | None) -> dict:
-    """Copy of ``config`` whose photometry block names the filter a frame was
-    actually shot through (its FITS ``FILTER``), not the node-wide default."""
+    """Copy of ``config`` whose photometry block names the band and physical
+    filter a frame was actually shot through (its FITS ``FILTER``)."""
     name = str(filter_name or "").strip()
     if not name:
         return config
     phot = dict(config.get("photometry") or {})
-    phot["filter_name"] = name
-    phot["filter_id"] = name
+    resolved = resolve_band(phot, name)
+    if resolved is None:
+        band, physical = name, name
+    else:
+        band, physical = resolved
+    phot["filter_name"] = band
+    phot["filter_id"] = physical
     return {**config, "photometry": phot}
 
 

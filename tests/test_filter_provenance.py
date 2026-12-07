@@ -1,6 +1,7 @@
 import unittest
 
-from src.calibration_identity import response_fingerprint, with_filter
+from src.calibration_identity import (
+    resolve_band, response_fingerprint, with_filter)
 
 
 class FilterProvenanceTests(unittest.TestCase):
@@ -11,6 +12,18 @@ class FilterProvenanceTests(unittest.TestCase):
         self.assertEqual(out["photometry"]["filter_name"], "LP")
         self.assertEqual(out["photometry"]["filter_id"], "LP")
         self.assertEqual(self.CFG["photometry"]["filter_name"], "CV")  # not mutated
+
+    def test_configured_band_keeps_physical_filter_id(self):
+        cfg = {"photometry": {"filter_name": "CV", "filter_id": "Baader-UV/IR"}}
+        out = with_filter(cfg, "CV")
+        self.assertEqual(out["photometry"]["filter_id"], "Baader-UV/IR")
+        self.assertEqual(response_fingerprint(cfg), response_fingerprint(out))
+
+    def test_resolve_band(self):
+        phot = {"filter_name": "CV", "filter_bands": {"LP": "CV"}}
+        self.assertEqual(resolve_band(phot, "LP"), ("CV", "LP"))
+        self.assertEqual(resolve_band(phot, "cv"), ("CV", "CV"))
+        self.assertIsNone(resolve_band(phot, "R"))
 
     def test_fingerprint_differs_by_filter(self):
         self.assertNotEqual(response_fingerprint(self.CFG),
