@@ -5154,8 +5154,6 @@ def _slew_busy_response(exc: Exception):
     if not isinstance(exc, _MountAlreadySlewing) and "equipment is moving" not in driver_message.lower():
         return None
     message = "Mount is already slewing. Wait for it to stop, then retry."
-    if driver_message:
-        message += f" Driver reported: {driver_message}"
     return jsonify({"error": message, "slewing": True, "retryable": True}), 409
 
 
