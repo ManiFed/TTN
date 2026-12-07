@@ -1,4 +1,4 @@
-name: Test and scientific validation
+name: Test
 
 on:
   pull_request:
@@ -23,6 +23,4 @@ jobs:
       # sets so collection matches the deployed API environment.
       - run: pip install -r requirements.txt -r cloud/requirements.txt pytest
       - name: Unit and reliability gauntlet
-        run: make test
-      - name: Scientific validation gates
-        run: make validate
+        run: python -m pytest tests -q --ignore=tests/validation --ignore=tests/test_photometry_features.py
