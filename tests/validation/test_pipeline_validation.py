@@ -16,7 +16,9 @@ import warnings
 
 import numpy as np
 import pytest
+from astropy.io import fits
 
+import src.photometry as photometry
 from src.photometry import run_pipeline_ex
 from tests.validation.synthimg import make_scene
 
@@ -89,7 +91,7 @@ def test_faint_target_not_flagged_good(tmp_path):
     scene = make_scene(str(tmp_path), seed=5, target_mag=14.3)
     res, rej = run_pipeline_ex(scene.fits_path, scene.config())
     if res is None:
-        assert rej["reason_code"] in ("nonpositive_target_flux",)
+        assert rej["reason_code"] in ("nonpositive_target_flux", "target_not_at_wcs")
         return
     assert res["quality_flag"] != "good"
     assert any(r["check"] in ("snr", "uncertainty") for r in res["quality_reasons"])
@@ -119,8 +121,38 @@ def test_gross_wcs_error_rejected_not_mismeasured(tmp_path):
         # to withhold the 'good' flag.
         assert res["quality_flag"] != "good"
         return
-    assert rej["reason_code"] in ("nonpositive_target_flux", "no_zero_point")
+    assert rej["reason_code"] in ("nonpositive_target_flux", "target_not_at_wcs", "no_zero_point")
     assert rej["stage"] in ("photometry", "zero_point")
+
+
+@pytest.mark.parametrize("blank", [False, True])
+def test_nonpositive_flux_reports_field_sources(tmp_path, monkeypatch, blank):
+    scene = make_scene(str(tmp_path), seed=7, wcs_offset_px=(60.0, 45.0))
+    if blank:
+        with fits.open(scene.fits_path, mode="update") as hdus:
+            hdus[0].data = np.random.default_rng(8).normal(
+                500, 5, size=hdus[0].data.shape,
+            ).astype(np.float32)
+    # Keep the rejection deterministic across aperture-library versions.
+    monkeypatch.setattr(
+        photometry, "_aperture_photometry",
+        lambda data, positions, *args: (-np.ones(len(positions)), np.ones(len(positions))),
+    )
+
+    result, rejection = run_pipeline_ex(scene.fits_path, scene.config())
+
+    assert result is None
+    detail = rejection["detail"]
+    assert detail["wcs_source"]
+    assert "astap_message" in detail
+    if blank:
+        assert rejection["reason_code"] == "nonpositive_target_flux"
+        assert detail["n_stars"] == 0
+        assert detail["nearest_star_offset_px"] is None
+    else:
+        assert rejection["reason_code"] == "target_not_at_wcs"
+        assert detail["n_stars"] >= 2
+        assert detail["nearest_star_offset_px"] > 15
 
 
 def test_edge_target_rejected(tmp_path):
@@ -233,7 +265,7 @@ def test_bright_sky_not_flagged_good(tmp_path):
     scene = make_scene(str(tmp_path), seed=17, sky_adu=5000.0)
     res, rej = run_pipeline_ex(scene.fits_path, scene.config())
     if res is None:
-        assert rej["reason_code"] in ("nonpositive_target_flux", "no_zero_point")
+        assert rej["reason_code"] in ("nonpositive_target_flux", "target_not_at_wcs", "no_zero_point")
         return
     assert res["quality_flag"] != "good"
     _assert_recovered(res, scene, k_sigma=4.0)
