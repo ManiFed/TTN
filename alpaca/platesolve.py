@@ -37,6 +37,14 @@ class CenteringError(Exception):
     """Raised when auto-centering cannot solve any frame."""
 
 
+class BlankFrameError(CenteringError):
+    """No light reached the sensor, so plate solving would be pointless (#202)."""
+
+    def __init__(self, report: dict):
+        super().__init__(f"{report['reason_code']}: {report['message']}")
+        self.report = report
+
+
 class CenteringCancelled(Exception):
     """Raised when auto-centering is aborted via its cancel_check callback."""
 
@@ -479,7 +487,12 @@ def center_on_target_device(
 
     def capture_fn():
         camera.expose(exposure_s, readout_timeout=readout_timeout, cancel_check=cancel_check)
-        return camera.image_array()
+        image = camera.image_array()
+        from src.blank_frame import inspect_frame
+        blank = inspect_frame(image, exposure_s=exposure_s)
+        if blank:
+            raise BlankFrameError(blank)
+        return image
 
     def solve_fn(image, ra_deg, dec_deg):
         solved = solve_image_array(image, ra_deg, dec_deg,

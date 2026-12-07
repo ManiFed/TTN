@@ -143,13 +143,13 @@ def test_nonpositive_flux_reports_field_sources(tmp_path, monkeypatch, blank):
 
     assert result is None
     detail = rejection["detail"]
-    assert detail["wcs_source"]
-    assert "astap_message" in detail
     if blank:
-        assert rejection["reason_code"] == "nonpositive_target_flux"
-        assert detail["n_stars"] == 0
-        assert detail["nearest_star_offset_px"] is None
+        # Issue #202: reported as blank before any plate solve or photometry.
+        assert rejection["reason_code"] == "no_light_reaching_sensor"
+        assert detail["star_count"] == 0
     else:
+        assert detail["wcs_source"]
+        assert "astap_message" in detail
         assert rejection["reason_code"] == "target_not_at_wcs"
         assert detail["n_stars"] >= 2
         assert detail["nearest_star_offset_px"] > 15
