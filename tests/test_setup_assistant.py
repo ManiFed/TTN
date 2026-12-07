@@ -1,4 +1,4 @@
-"""Auto-connect on first run, and the setup assistant's endpoints."""
+"""First-run discovery (offer, never auto-connect), and the setup assistant's endpoints."""
 
 import unittest
 from unittest.mock import MagicMock
@@ -28,11 +28,13 @@ class FirstRunConnect(unittest.TestCase):
         s._check_device_connection(1.0)
         self.connect.assert_not_called()
 
-    def test_one_telescope_connects_and_is_remembered(self):
+    def test_one_telescope_is_offered_not_connected(self):
+        """It could be a neighbour's; only the member's choice is saved."""
         s = self.supervisor([SCOPE])
         s._check_device_connection(1.0)
-        self.connect.assert_called_once_with("192.168.1.9", 32323)
-        self.persist.assert_called_once_with("192.168.1.9", 32323)
+        self.connect.assert_not_called()
+        self.persist.assert_not_called()
+        self.assertEqual(len(s.found), 1)
 
     def test_several_are_left_for_the_member(self):
         s = self.supervisor([SCOPE, dict(SCOPE, address="192.168.1.10")])

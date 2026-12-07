@@ -90,10 +90,34 @@ def build():
     return img.resize((1024, 1024), Image.LANCZOS)
 
 
-def main():
-    icon = build()
-    icon.save(OUT / "icon.png")
-    icon.save(OUT / "icon.ico", sizes=[(s, s) for s in (16, 32, 48, 64, 128, 256)])
+def with_setup_label(icon):
+    """The app icon with a SETUP banner across the bottom, for the installer."""
+    from PIL import ImageFont
+    img = icon.copy()
+    W = img.width
+    band_h = int(W * 0.17)
+    y0 = int(W * 0.95) - band_h
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([int(W * 0.14), y0, int(W * 0.86), y0 + band_h],
+                        radius=band_h // 2, fill=(70, 120, 235, 255))
+    font = None
+    for path in ("/System/Library/Fonts/Helvetica.ttc",
+                 "/System/Library/Fonts/SFNS.ttf",
+                 "C:/Windows/Fonts/arialbd.ttf",
+                 "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"):
+        try:
+            font = ImageFont.truetype(path, int(band_h * 0.62))
+            break
+        except OSError:
+            continue
+    font = font or ImageFont.load_default()
+    d.text((W // 2, y0 + band_h // 2), "SETUP", font=font, fill=(255, 255, 255, 255), anchor="mm")
+    return img
+
+
+def write_set(icon, stem):
+    icon.save(OUT / f"{stem}.png")
+    icon.save(OUT / f"{stem}.ico", sizes=[(s, s) for s in (16, 32, 48, 64, 128, 256)])
     if shutil.which("iconutil"):
         with tempfile.TemporaryDirectory() as t:
             iset = Path(t) / "AppIcon.iconset"
@@ -101,8 +125,14 @@ def main():
             for s in (16, 32, 128, 256, 512):
                 icon.resize((s, s), Image.LANCZOS).save(iset / f"icon_{s}x{s}.png")
                 icon.resize((s * 2, s * 2), Image.LANCZOS).save(iset / f"icon_{s}x{s}@2x.png")
-            subprocess.run(["iconutil", "-c", "icns", str(iset), "-o", str(OUT / "icon.icns")], check=True)
-    print("wrote", [p.name for p in OUT.glob("icon.*")])
+            subprocess.run(["iconutil", "-c", "icns", str(iset), "-o", str(OUT / f"{stem}.icns")], check=True)
+
+
+def main():
+    icon = build()
+    write_set(icon, "icon")
+    write_set(with_setup_label(icon), "icon-setup")
+    print("wrote", sorted(p.name for p in OUT.glob("icon*.*")))
 
 
 if __name__ == "__main__":
