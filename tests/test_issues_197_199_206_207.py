@@ -90,3 +90,27 @@ def test_set_site_rejects_missing_elevation(site_config):
     reply = dashboard.app.test_client().post(
         "/api/site", json={"latitude": 31.55, "longitude": -99.38})
     assert reply.status_code == 400
+
+
+def test_session_site_is_what_every_reader_sees_then_manual_returns(site_config):
+    client = dashboard.app.test_client()
+    client.post("/api/site", json={
+        "latitude": 31.55, "longitude": -99.38, "elevation": 500})
+    dashboard._on_cloud_location(40.0, -100.0, session=True)
+    assert dashboard._load_config()["safety"]["observer"]["latitude"] == 40.0
+    assert dashboard._observer_lat_lon_from_disk()[0] == 40.0
+    dashboard._on_cloud_location(31.742, -99.3217)  # session over
+    assert dashboard._load_config()["safety"]["observer"]["latitude"] == 31.55
+    assert dashboard._observer_lat_lon_from_disk()[0] == 31.55
+
+
+def test_moving_the_site_flags_the_old_horizon_mask(site_config):
+    cfg = yaml.safe_load(site_config.read_text())
+    cfg["safety"]["horizon_mask"] = [[10, 0], [10, 120], [10, 240]]
+    site_config.write_text(yaml.dump(cfg))
+    client = dashboard.app.test_client()
+    reply = client.post("/api/site", json={
+        "latitude": 31.55, "longitude": -99.38, "elevation": 500}).get_json()
+    assert reply["horizon_scan_needed"] is True
+    client.post("/api/safety/horizon-mask", json={"polygon": []})
+    assert client.get("/api/site").get_json()["horizon_scan_needed"] is False

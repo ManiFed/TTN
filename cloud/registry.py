@@ -466,7 +466,7 @@ def heartbeat(node_id: str, conditions: Optional[dict] = None, *,
     (tx or db).execute(sql, tuple(params))
 
 
-def update_location(node_id: str, site: dict) -> dict:
+def update_location(node_id: str, site: dict, lp_api_key: str = "") -> dict:
     """Replace a node's fixed coordinates, leaving everything else alone."""
     try:
         lat = float(site["latitude"])
@@ -477,8 +477,10 @@ def update_location(node_id: str, site: dict) -> dict:
     if not (-90 <= lat <= 90 and -180 <= lon <= 180 and -430 <= elev <= 9000) \
             or (lat == 0 and lon == 0):
         return {"ok": False, "error": "coordinates out of range"}
-    db.execute("UPDATE nodes SET latitude = %s, longitude = %s, elevation = %s "
-               "WHERE node_id = %s", (lat, lon, elev, node_id))
+    mpsas, bortle = fetch_light_pollution(lat, lon, lp_api_key)
+    db.execute("UPDATE nodes SET latitude = %s, longitude = %s, elevation = %s, "
+               "light_pollution_mpsas = %s, bortle = %s WHERE node_id = %s",
+               (lat, lon, elev, mpsas, bortle, node_id))
     return {"ok": True}
 
 

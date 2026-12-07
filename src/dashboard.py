@@ -3840,8 +3840,11 @@ def _on_cloud_location(lat: float, lon: float, session: bool = False) -> None:
         if "safety" not in cfg or cfg["safety"] is None:
             cfg["safety"] = {}
         obs_cfg = cfg.get("observatory") or {}
-        if obs_cfg.get("site_source") == "manual" and not session:
-            return  # the owner's explicit site outranks the registered one
+        manual = obs_cfg.get("manual_site")
+        if manual and not session:
+            # The owner's explicit site outranks the registered one, including
+            # when a session elsewhere has just ended.
+            lat, lon = float(manual["latitude"]), float(manual["longitude"])
         observer = cfg["safety"].get("observer") or {}
         old_lat, old_lon = observer.get("latitude"), observer.get("longitude")
         moved = (
@@ -3850,9 +3853,13 @@ def _on_cloud_location(lat: float, lon: float, session: bool = False) -> None:
             or abs(float(old_lon) - lon) > 0.01
         )
         cfg["safety"]["observer"] = {**observer, "latitude": lat, "longitude": lon}
-        if moved:
-            cfg["observatory"] = {**obs_cfg,
-                                  "site_source": "cloud_session" if session else "cloud"}
+        if session:
+            cfg["observatory"] = {**obs_cfg, "site_source": "cloud_session"}
+        elif manual:
+            cfg["observatory"] = {**obs_cfg, "latitude": lat, "longitude": lon,
+                                  "site_source": "manual"}
+        elif moved:
+            cfg["observatory"] = {**obs_cfg, "site_source": "cloud"}
         atomic_write_text("config.yaml", yaml.dump(
             cfg, default_flow_style=False, sort_keys=False, allow_unicode=True))
         if _safety_mgr is not None:
@@ -4252,6 +4259,7 @@ def _auto_horizon_scan() -> None:
         if "safety" not in cfg or cfg["safety"] is None:
             cfg["safety"] = {}
         cfg["safety"]["horizon_mask"] = result
+        (cfg.get("observatory") or {}).pop("horizon_scan_needed", None)
         atomic_write_text("config.yaml", yaml.dump(
             cfg, default_flow_style=False, sort_keys=False, allow_unicode=True))
         if _safety_mgr is not None:
@@ -5496,7 +5504,13 @@ def _site_report() -> dict:
                         "address. Set the real one with node_set_site.")
     if not elev:
         warnings.append("Elevation is not set.")
+    scan_needed = bool((_load_config().get("observatory") or {})
+                       .get("horizon_scan_needed"))
+    if scan_needed:
+        warnings.append("The horizon mask is from the previous site. Run "
+                        "node_horizon_scan_start when it is safe to move.")
     return {"latitude": lat, "longitude": lon, "elevation": elev,
+            "horizon_scan_needed": scan_needed,
             "source": source, "warnings": warnings}
 
 
@@ -5519,8 +5533,15 @@ def api_site_post():
             or (lat == 0 and lon == 0):
         return jsonify({"error": "latitude, longitude or elevation out of range"}), 400
     site = {"latitude": lat, "longitude": lon, "elevation": elev}
+    old_lat, old_lon = _observer_lat_lon_from_disk()
+    observatory = {**site, "site_source": "manual", "manual_site": site}
+    # The horizon mask describes the old site's obstructions. A scan moves the
+    # mount, so ask for one instead of starting it.
+    if ((abs(old_lat - lat) > 0.01 or abs(old_lon - lon) > 0.01)
+            and (_load_config().get("safety") or {}).get("horizon_mask")):
+        observatory["horizon_scan_needed"] = True
     try:
-        apply_config_patch({"observatory": {**site, "site_source": "manual"},
+        apply_config_patch({"observatory": observatory,
                             "safety": {"observer": site}})
     except Exception:
         logger.exception("Saving the observatory site failed")
@@ -6889,6 +6910,7 @@ def api_horizon_mask_post():
         cfg["safety"]["horizon_mask"] = [[float(p[0]), float(p[1])] for p in polygon]
     else:
         cfg["safety"].pop("horizon_mask", None)
+    (cfg.get("observatory") or {}).pop("horizon_scan_needed", None)
     try:
         atomic_write_text("config.yaml", yaml.dump(
             cfg, default_flow_style=False, sort_keys=False, allow_unicode=True))

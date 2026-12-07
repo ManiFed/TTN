@@ -489,6 +489,13 @@ def center_on_target_device(
         telescope.slew_to_coordinates(ra_hours, dec_deg)
 
     def capture_fn():
+        # A manual exposure leaves its binning on the camera; the -fov hint
+        # assumes the unbinned plate scale.
+        if hasattr(camera, "set_binning"):
+            try:
+                camera.set_binning(1)
+            except Exception as exc:
+                logger.warning("Could not reset binning for centering: %s", exc)
         camera.expose(exposure_s, readout_timeout=readout_timeout, cancel_check=cancel_check)
         image = camera.image_array()
         from src.blank_frame import inspect_frame

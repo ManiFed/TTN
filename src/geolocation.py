@@ -64,8 +64,13 @@ def enrich_config_with_location(config: Dict[str, Any]) -> Dict[str, Any]:
     safety_obs = config.get("safety", {}).get("observer", {})
 
     # Check if location is already configured (either path wins)
-    lat = obs_cfg.get("latitude") or safety_obs.get("latitude")
-    lon = obs_cfg.get("longitude") or safety_obs.get("longitude")
+    # During a portable session safety.observer holds where the telescope is
+    # now, while observatory still holds the home site.
+    first, second = ((safety_obs, obs_cfg)
+                     if obs_cfg.get("site_source") == "cloud_session"
+                     else (obs_cfg, safety_obs))
+    lat = first.get("latitude") or second.get("latitude")
+    lon = first.get("longitude") or second.get("longitude")
     has_lat = lat is not None and lat != 0.0
     has_lon = lon is not None and lon != 0.0
 

@@ -662,7 +662,9 @@ def api_characterization(node):
 @require_node
 def api_node_location(node):
     """The owner corrected the node's fixed site."""
-    result = registry.update_location(node["node_id"], _json_body())
+    result = registry.update_location(
+        node["node_id"], _json_body(),
+        _config.get("light_pollution", {}).get("api_key", ""))
     return (jsonify(result), 200) if result.get("ok") else (jsonify(result), 400)
 
 
