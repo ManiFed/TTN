@@ -1521,8 +1521,10 @@ def _capture_image(fits_path: Optional[str] = None,
         with _sched_lock:
             filter_name = (str(_sched_state.get("current_filter") or "")
                            if _sched_state.get("running") else "")
+        from src.telescope_specs import camera_number
         _record_blank_frame(
-            inspect_frame(arr_raw, exposure_s=exp_dur),
+            inspect_frame(arr_raw, exposure_s=exp_dur,
+                          full_scale=camera_number(_cam, "maxadu")),
             fits_path or "", filter_name)
 
         # ── Display PNG (stretched for viewing) ───────────────────────────

@@ -489,7 +489,9 @@ def center_on_target_device(
         camera.expose(exposure_s, readout_timeout=readout_timeout, cancel_check=cancel_check)
         image = camera.image_array()
         from src.blank_frame import inspect_frame
-        blank = inspect_frame(image, exposure_s=exposure_s)
+        from src.telescope_specs import camera_number
+        blank = inspect_frame(image, exposure_s=exposure_s,
+                              full_scale=camera_number(camera, "maxadu"))
         if blank:
             raise BlankFrameError(blank)
         return image

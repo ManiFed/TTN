@@ -115,3 +115,37 @@ def test_capture_sets_and_clears_the_status_flag(tmp_path, monkeypatch):
 
     dashboard._capture_image(str(tmp_path / "b.fits"), exp_dur=10, target="SU Per")
     assert dashboard._state["camera"]["blank_frame"] is None
+
+
+@pytest.mark.parametrize("path", ["capture", "centering"])
+def test_saturated_frame_is_not_called_blank(path, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from src import dashboard
+
+    class Camera:
+        _c = SimpleNamespace(_get={"maxadu": 65535}.__getitem__)
+
+        def expose(self, *a, **k):
+            pass
+
+        def image_array(self):
+            return np.full((256, 256), 65535.0)
+
+        def ccd_temperature(self):
+            return 10.0
+
+    if path == "capture":
+        monkeypatch.setattr(dashboard, "_cam", Camera())
+        monkeypatch.setitem(dashboard._state["camera"], "blank_frame", None)
+        dashboard._capture_image(str(tmp_path / "s.fits"), exp_dur=10)
+        assert dashboard._state["camera"]["blank_frame"] is None
+        return
+
+    solved = []
+    monkeypatch.setattr("alpaca.platesolve.solve_image_array",
+                        lambda *a, **k: solved.append(1) or (35.5, 56.6))
+    scope = SimpleNamespace(slew_to_coordinates=lambda ra, dec: None)
+    center_on_target_device(scope, Camera(), 35.5, 56.6, exposure_s=3,
+                            settle_s=0, solver_path=sys.executable)
+    assert solved
