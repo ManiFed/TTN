@@ -11,6 +11,7 @@ from pathlib import Path
 import yaml
 
 from src.atomic_write import atomic_write_text
+from src.config_secrets import restore
 
 logger = logging.getLogger("config_patch")
 
@@ -40,7 +41,7 @@ def apply_config_patch(patch: dict, path: Path = CONFIG_PATH) -> None:
     if not isinstance(current, dict):
         raise ValueError("config.yaml root must be a mapping")
 
-    merged = _deep_merge(current, patch)
+    merged = _deep_merge(current, restore(patch, current))
     raw = yaml.dump(
         merged,
         default_flow_style=False,
