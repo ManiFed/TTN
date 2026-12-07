@@ -11,6 +11,7 @@ the node's location.
 import json
 import logging
 import secrets
+import threading
 import hashlib
 import hmac
 import os
@@ -491,8 +492,11 @@ def update_location(node_id: str, site: dict, lp_api_key: str = "") -> dict:
 def _store_sky_brightness(node_id: str, lat: float, lon: float,
                           lp_api_key: str) -> None:
     mpsas, bortle = fetch_light_pollution(lat, lon, lp_api_key)
+    # A session may have started while the lookup ran; its value stays.
     db.execute("UPDATE nodes SET light_pollution_mpsas = %s, bortle = %s "
-               "WHERE node_id = %s", (mpsas, bortle, node_id))
+               "WHERE node_id = %s "
+               "AND NOT (portable = 1 AND COALESCE(session_lat, 0) <> 0)",
+               (mpsas, bortle, node_id))
 
 
 def update_characterization(node_id: str, report: dict) -> dict:
@@ -967,7 +971,11 @@ def end_session(node_id: str, lp_api_key: str = "") -> None:
     node = db.query_one("SELECT portable, latitude, longitude FROM nodes "
                         "WHERE node_id = %s", (node_id,))
     if node and node.get("portable") and (node.get("latitude") or node.get("longitude")):
-        _store_sky_brightness(node_id, node["latitude"], node["longitude"], lp_api_key)
+        # The lookup can outlast the caller's timeout, so don't make it wait.
+        threading.Thread(
+            target=_store_sky_brightness,
+            args=(node_id, node["latitude"], node["longitude"], lp_api_key),
+            daemon=True, name="lp-refresh").start()
     logger.info("Session ended: node %s → sleeping", node_id)
 
 

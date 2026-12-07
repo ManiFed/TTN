@@ -135,3 +135,23 @@ def test_site_update_leaves_session_sky_brightness(monkeypatch, session_lat, upd
     assert registry.update_location(
         "n", {"latitude": 31.55, "longitude": -99.38, "elevation": 500})["ok"]
     assert sum("light_pollution_mpsas" in s for s in statements) == updates
+
+
+def test_ending_a_session_does_not_wait_for_the_brightness_lookup(monkeypatch):
+    import threading
+    from cloud import registry
+    release, stored = threading.Event(), threading.Event()
+    monkeypatch.setattr(registry.db, "query_one",
+                        lambda *a: {"portable": 1, "latitude": 31.5, "longitude": -99.3})
+    monkeypatch.setattr(registry.db, "execute",
+                        lambda sql, args=(): "bortle" in sql and stored.set())
+
+    def slow_lookup(*args):
+        release.wait(5)
+        return 21.0, 3
+
+    monkeypatch.setattr(registry, "fetch_light_pollution", slow_lookup)
+    registry.end_session("n")
+    assert not stored.is_set()
+    release.set()
+    assert stored.wait(5)
