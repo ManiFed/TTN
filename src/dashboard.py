@@ -5159,8 +5159,6 @@ def _slew_busy_response(exc: Exception):
 
 def _slew_failed_response(exc: Exception):
     message = "Telescope slew failed"
-    if isinstance(exc, AlpacaError) and exc.code:
-        message += f": {exc}"
     return jsonify({"error": message}), 500
 
 
