@@ -281,6 +281,35 @@ class DashboardWiringTest(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.tel.begin_slew.assert_called_once()
 
+    def test_live_slew_blocks_both_coordinate_modes(self):
+        self.tel.is_slewing.return_value = True
+        with patch.object(dash, "_tel", self.tel), \
+             patch.object(dash, "_science_capture_active", return_value=False), \
+             patch.object(dash, "_stand_down_latched", return_value=False), \
+             patch.object(dash, "_slew_rejection", return_value=None), \
+             patch.object(dash, "_safety_mgr", None):
+            for coordinates in ({"ra": 21.7, "dec": 43.6},
+                                {"mode": "altaz", "alt": 60, "az": 90}):
+                with self.subTest(coordinates=coordinates):
+                    response = self.client.post("/api/slew", json=coordinates)
+                    self.assertEqual(response.status_code, 409)
+                    self.assertTrue(response.get_json()["retryable"])
+        self.tel.begin_slew.assert_not_called()
+        self.tel.begin_slew_altaz.assert_not_called()
+        self.tel.sync_site_and_time.assert_not_called()
+
+    def test_altaz_driver_busy_does_not_fall_back(self):
+        self.tel.is_slewing.return_value = False
+        self.tel.begin_slew_altaz.side_effect = AlpacaError("equipment is moving", code=1279)
+        with patch.object(dash, "_tel", self.tel), \
+             patch.object(dash, "_science_capture_active", return_value=False), \
+             patch.object(dash, "_stand_down_latched", return_value=False), \
+             patch.object(dash, "_safety_mgr", None):
+            response = self.client.post("/api/slew", json={"mode": "altaz", "alt": 60, "az": 90})
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("equipment is moving", response.get_json()["error"])
+        self.tel.begin_slew.assert_not_called()
+
     def test_sync_after_tracking_on_only(self):
         with patch.object(dash, "_tel", self.tel):
             self.client.post("/api/telescope/tracking", json={"enabled": False})

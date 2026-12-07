@@ -35,6 +35,7 @@ from flask import Flask, Response, jsonify, request, send_from_directory, stream
 from werkzeug.utils import safe_join
 
 from pyongc.ongc import listObjects as _ongc_list
+from alpaca.client import AlpacaError
 from alpaca.discovery import discover_servers
 from alpaca.safety_manager import SafetyManager
 from alpaca.telescope import Telescope
@@ -5132,6 +5133,39 @@ def api_tracking():
     return jsonify({"ok": True})
 
 
+class _MountAlreadySlewing(Exception):
+    pass
+
+
+def _check_mount_idle_for_slew() -> None:
+    """Check live motion while the caller holds the device lock."""
+    try:
+        slewing = _tel.is_slewing()
+    except Exception as exc:
+        logger.debug("Could not read mount motion before slew: %s", exc)
+        return
+    if slewing is True:
+        raise _MountAlreadySlewing()
+
+
+def _slew_busy_response(exc: Exception):
+    # The driver may detect motion before its Slewing property reflects it.
+    driver_message = str(exc)
+    if not isinstance(exc, _MountAlreadySlewing) and "equipment is moving" not in driver_message.lower():
+        return None
+    message = "Mount is already slewing. Wait for it to stop, then retry."
+    if driver_message:
+        message += f" Driver reported: {driver_message}"
+    return jsonify({"error": message, "slewing": True, "retryable": True}), 409
+
+
+def _slew_failed_response(exc: Exception):
+    message = "Telescope slew failed"
+    if isinstance(exc, AlpacaError) and exc.code:
+        message += f": {exc}"
+    return jsonify({"error": message}), 500
+
+
 @app.route("/api/slew", methods=["POST"])
 def api_slew():
     if _tel is None:
@@ -5189,11 +5223,14 @@ def api_slew():
             logger.warning("FORCED slew past horizon mask: %s", msg)
 
         logger.info("Slewing: Alt=%.1f°  Az=%.1f°", alt, az)
-        _sync_mount_site_time("slew")
         try:
             with _device_lock:
+                _check_mount_idle_for_slew()
+                _sync_mount_site_time("slew")
                 _tel.begin_slew_altaz(alt, az)
         except Exception as exc:
+            if (busy := _slew_busy_response(exc)) is not None:
+                return busy
             logger.warning("Alt-Az slew not supported by driver (%s) — converting to RA/Dec", exc)
             cfg = _load_config()
             obs = cfg.get("safety", {}).get("observer", {})
@@ -5211,12 +5248,15 @@ def api_slew():
                 ra_h = float(eq.ra.deg) / 15.0
                 dec_d = float(eq.dec.deg)
                 with _device_lock:
+                    _check_mount_idle_for_slew()
                     _tel.begin_slew(ra_h, dec_d)
                 logger.info("Alt-Az fallback slew: RA=%.4f h  Dec=%.4f °", ra_h, dec_d)
             except Exception as exc2:
+                if (busy := _slew_busy_response(exc2)) is not None:
+                    return busy
                 logger.error("Alt-Az fallback slew failed: %s", exc2)
                 logger.exception("Alt-Az coordinate conversion failed")
-                return jsonify({"error": "Unable to slew to the requested position"}), 500
+                return _slew_failed_response(exc2)
     else:
         try:
             ra  = float(data["ra"])
@@ -5240,15 +5280,18 @@ def api_slew():
             logger.warning("FORCED slew despite rejection: %s", rejection)
 
         logger.info("Slewing: RA=%.4f h  Dec=%.4f°", ra, dec)
-        _sync_mount_site_time("slew")
         try:
             with _device_lock:
+                _check_mount_idle_for_slew()
+                _sync_mount_site_time("slew")
                 _tel.begin_slew(ra, dec)
             _remember_commanded_slew(ra, dec, label="api_slew")
         except Exception as exc:
+            if (busy := _slew_busy_response(exc)) is not None:
+                return busy
             logger.error("Slew failed: %s", exc)
             logger.exception("Telescope slew failed")
-            return jsonify({"error": "Telescope slew failed"}), 500
+            return _slew_failed_response(exc)
 
     return jsonify({"ok": True})
 
