@@ -152,7 +152,6 @@ h1:focus-visible{outline:none}
         <div id="g2words"></div>
         <div class="dots" id="g2dots"></div>
         <div class="nav"><button class="quiet" id="g2back">Back</button><button id="g2next">Next</button></div>
-        <div class="picks" id="switch" style="grid-auto-flow:column;justify-content:start" hidden></div>
         <div class="status" id="claude" role="status" style="margin-top:18px"><i></i><span></span></div>
       </div>
       <div class="stage" id="g2stage" aria-hidden="true"></div>
@@ -215,19 +214,24 @@ h1:focus-visible{outline:none}
   function claudeFrames(){
     var a=AS[current()||'claude'];
     var all=[
-    {t:'Get Claude or ChatGPT.',d:'Either one works, and both are free to download. Open it and sign in. This page notices when it’s there.',
-     m:win('<b>Pick one</b>Claude · ChatGPT<br><span class="fake go">Download'+R+'</span>'),
-     act:'<a class="button" href="'+AS.claude.url+'" target="_blank" rel="noopener">Download Claude</a> <a class="button quietlink" href="'+AS.chatgpt.url+'" target="_blank" rel="noopener">Download ChatGPT</a>'},
-    {t:'Restart '+a.name+'.',d:'So it notices your telescope.',
+    {t:'Pick an assistant to install.',d:'You talk to your telescope through an assistant app on this Mac. We recommend Claude. Either one works, and both are free to download. Open it and sign in. This page notices when it’s there.',
+     m:win('<b>Pick one</b>Claude (recommended) · ChatGPT<br><span class="fake go">Download'+R+'</span>'),
+     act:'<a class="button" href="'+AS.claude.url+'" target="_blank" rel="noopener">Download Claude (recommended)</a> <a class="button quietlink" href="'+AS.chatgpt.url+'" target="_blank" rel="noopener">Download ChatGPT</a>'},
+    {t:'Restart '+a.name+'.',d:a.name+' only looks for new tools when it starts. Your telescope was just added, so '+a.name+' doesn’t know about it yet. Quitting and reopening makes it look again.',
      m:win('<b>'+a.name+'</b><div class="menu"><div>About '+a.name+'</div><div>Settings…</div><div>Quit '+a.name+'  ⌘Q'+R+'</div></div>'),
      act:'<button id="restart">Restart '+a.name+' for me</button><span id="byHand" hidden>Press ⌘Q in '+a.name+', then open it again.</span>'},
     {t:'Allow telescope-net.',d:a.name+' will ask before it uses your telescope. Read the request, then press Allow.',
      m:win('<b>Allow telescope-net?</b>'+a.name+' wants to use your telescope.<br><span class="fake">Deny</span> <span class="fake go">Allow'+R+'</span>')}
     ];
-    // Already installed: don't make them step past a download screen.
+    var choose={t:'Which assistant do you want to use?',d:'You have both on this Mac. Pick the one you’ll talk to your telescope with. You can change this later.',
+     m:win('<b>Pick one</b>Claude · ChatGPT<br><span class="fake go">Use '+AS[chosen||'claude'].name+R+'</span>'),
+     act:'<span class="picks" style="grid-auto-flow:column;justify-content:start">'+['claude','chatgpt'].map(function(k){return '<button type="button" class="quiet" data-pick="'+k+'">'+(chosen===k?'✓ ':'')+AS[k].name+(k==='claude'?' (recommended)':'')+'</button>'}).join('')+'</span>'};
+    if(both()) return [choose].concat(all.slice(1));
     return current()?all.slice(1):all;
   }
-  function restartIndex(){return current()?0:1}
+  function both(){return have.claude&&have.chatgpt}
+  function onChoose(){return both()&&guides[2].i===0&&step===2}
+  function restartIndex(){return both()?1:current()?0:1}
   var guides={0:{frames:SCOPE_FRAMES,i:0,pre:'g0'},2:{frames:null,i:0,pre:'g2'}};
 
   function render(n){
@@ -243,7 +247,10 @@ h1:focus-visible{outline:none}
     $(p+'back').hidden=g.i===0;
     $(p+'next').hidden=g.i===g.frames.length-1&&n===0;
     $(p+'next').textContent=g.i===g.frames.length-1?'Done':'Next';
-    if(n===2) bindClaude();
+    if(n===2){
+      bindClaude();
+      document.querySelectorAll('[data-pick]').forEach(function(b){b.onclick=function(){chosen=b.dataset.pick; render(2); go(2,1)}});
+    }
     document.querySelectorAll('.aName').forEach(function(e){e.textContent=who()});
     if(last) paint(last);
   }
@@ -320,21 +327,10 @@ h1:focus-visible{outline:none}
     var changed=as.claude!==have.claude||as.chatgpt!==have.chatgpt;
     have=as;
     var cur=current();
-    status($('claude'), cur?'ok':'', cur?'Found '+AS[cur].name+' on this Mac.':'Looking for Claude or ChatGPT on this Mac…');
-    var sw=$('switch'), both=as.claude&&as.chatgpt;
-    sw.hidden=!both;
-    if(both&&sw.dataset.cur!==cur){
-      sw.dataset.cur=cur; sw.textContent='';
-      ['claude','chatgpt'].forEach(function(k){
-        var b=document.createElement('button'); b.type='button'; b.className='quiet'; b.style.margin='0';
-        b.textContent=(k===cur?'✓ Use ':'Use ')+AS[k].name;
-        b.onclick=function(){chosen=k; paint(last); render(2)};
-        sw.appendChild(b);
-      });
-    }
+    status($('claude'), cur?'ok':'', cur?(have.claude&&have.chatgpt?'Found Claude and ChatGPT on this Mac.':'Found '+AS[cur].name+' on this Mac.'):'Looking for Claude or ChatGPT on this Mac…');
     var r=$('restart'); if(r) r.disabled=!cur;
     if(changed&&step===2){guides[2].i=0; render(2)}
-    $('g2next').disabled=!current();
+    $('g2next').disabled=!current()||(onChoose()&&!chosen);
   }
   function apply(s){
     var first=!last; last=s;
