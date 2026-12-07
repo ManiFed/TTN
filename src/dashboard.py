@@ -41,6 +41,7 @@ from alpaca.safety_manager import SafetyManager
 from alpaca.telescope import Telescope
 from alpaca.camera import Camera, ExposureCancelled
 from alpaca.focuser import Focuser
+from alpaca.filterwheel import FilterWheel
 from alpaca.autofocus import autofocus_device, AutofocusCancelled, AutofocusError
 from alpaca.covercalibrator import CoverCalibrator
 from src.image_watcher import ImageWatcher
@@ -128,11 +129,21 @@ _state: dict[str, Any] = {
     },
     "focuser": {
         "enabled":   False,
+        "supported": None,       # False: no such device; None: not probed/unknown
         "connected": False,
         "error":     None,
         "position":  None,
         "moving":    False,
         "autofocus_running": False,
+    },
+    "filterwheel": {
+        "enabled":   False,
+        "supported": None,
+        "connected": False,
+        "error":     None,
+        "position":  None,       # 0-based slot, -1 while rotating
+        "name":      None,
+        "names":     [],
     },
     "cover": {
         "enabled":   False,
@@ -1342,6 +1353,7 @@ _tel:   Optional[Telescope]        = None
 _cam:   Optional[Camera]           = None
 _cover: Optional[CoverCalibrator]  = None
 _foc:   Optional[Focuser]          = None
+_wheel: Optional[FilterWheel]      = None
 _last_image_b64: Optional[str] = None
 _last_image_lock = threading.Lock()
 
@@ -4758,6 +4770,98 @@ def _read_arm_state():
     return state
 
 
+def _connect_optional(key, cls, host, port, devices, api_ver):
+    """Probe an optional device, recording supported/connected/error in status."""
+    num = (devices.get(key) or {}).get("device_number", 0)
+    label = "filter wheel" if key == "filterwheel" else key
+    device, supported, error = None, True, None
+    try:
+        device = cls(host, port, num, api_ver)
+        device.connect()
+    except Exception as exc:
+        logger.warning("No %s available: %s", label, exc)
+        device = None
+        supported = False if _cover_is_unsupported(exc) else None
+        reason = _cover_failure_reason(exc)
+        error = (f"This telescope does not offer a {label}: {reason}"
+                 if supported is False
+                 else f"Could not connect to the {label}: {reason}")
+    with _state_lock:
+        _state[key].update(enabled=device is not None, supported=supported,
+                           connected=device is not None, error=error,
+                           position=None)
+        if key == "filterwheel":
+            _state[key].update(name=None, names=[])
+    return device
+
+
+def _read_filter_wheel() -> None:
+    """Refresh the filter wheel position and slot names in status."""
+    wheel = _wheel
+    if wheel is None:
+        return
+    try:
+        names = wheel.filter_names()
+        position = wheel.position()
+    except Exception as exc:
+        logger.warning("Could not read the filter wheel: %s", exc)
+        with _state_lock:
+            _state["filterwheel"].update(
+                position=None, name=None,
+                error=f"Could not read the filter wheel: {_cover_failure_reason(exc)}")
+        return
+    with _state_lock:
+        _state["filterwheel"].update(
+            error=None, names=names, position=position,
+            name=names[position] if 0 <= position < len(names) else None)
+
+
+@app.route("/api/filter", methods=["GET"])
+def api_filter_get():
+    _read_filter_wheel()
+    with _state_lock:
+        return jsonify(dict(_state["filterwheel"]))
+
+
+@app.route("/api/filter", methods=["POST"])
+def api_filter_set():
+    wheel = _wheel
+    if wheel is None:
+        with _state_lock:
+            reason = _state["filterwheel"]["error"]
+        return jsonify({"error": reason or "Filter wheel not connected — "
+                                           "connect to the telescope first"}), 400
+    name = str((request.get_json(silent=True) or {}).get("name") or "").strip()
+    _read_filter_wheel()
+    with _state_lock:
+        names = list(_state["filterwheel"]["names"])
+    if name.lower() not in [n.lower() for n in names]:
+        return jsonify({"error": "Unknown filter name", "names": names}), 400
+
+    # A filter change mid-exposure or mid-run would silently change the band.
+    with _sched_lock:
+        busy = bool(_sched_state.get("running"))
+    with _scan_lock:
+        busy = busy or _scan_state["running"]
+    with _focus_lock:
+        busy = busy or _focus_state["running"]
+    busy = busy or _manual_expose_owns_camera() or _science_capture_active()
+    if busy or not _device_lock.acquire(blocking=False):
+        return jsonify({"error": "Telescope is busy — wait for the current "
+                                 "exposure or run to finish"}), 409
+    try:
+        wheel.set_position_by_name(name)
+    except Exception as exc:
+        logger.error("Filter change failed: %s", exc)
+        return jsonify({"error": "Filter change failed: "
+                                 f"{_cover_failure_reason(exc)}"}), 502
+    finally:
+        _device_lock.release()
+    _read_filter_wheel()
+    with _state_lock:
+        return jsonify({"ok": True, **_state["filterwheel"]})
+
+
 @app.route("/api/connect", methods=["POST"])
 def api_connect():
     data    = request.get_json(force=True) or {}
@@ -4779,13 +4883,13 @@ def api_connect():
 
 
 def _do_connect(host: str, port: int, set_as_default: bool = False) -> tuple[dict, int]:
-    """Connect telescope/camera/focuser/cover at *host:port*.
+    """Connect telescope/camera/focuser/filter wheel/cover at *host:port*.
 
     Shared by the /api/connect route and the headless NodeSupervisor
     reconnect path, so a service restart at 2 a.m. re-establishes devices
     without anyone opening the browser dashboard.
     """
-    global _tel, _cam, _cover, _foc, _manual_disconnect
+    global _tel, _cam, _cover, _foc, _wheel, _manual_disconnect
     _manual_disconnect = False
     cfg     = _load_config()
     api_ver = cfg.get("alpaca", {}).get("api_version", 1)
@@ -4857,19 +4961,19 @@ def _do_connect(host: str, port: int, set_as_default: bool = False) -> tuple[dic
                 _state["camera"]["error"] = friendly
             _cam = None
 
-    if devices.get("focuser", {}).get("enabled", False):
-        num = devices["focuser"].get("device_number", 0)
+    # Focuser and filter wheel are probed whatever config.yaml says: shipped
+    # configs had them disabled, which left autofocus unusable (issue #201).
+    _foc = _connect_optional("focuser", Focuser, host, port, devices, api_ver)
+    _wheel = _connect_optional("filterwheel", FilterWheel, host, port, devices, api_ver)
+    if _foc is not None:
         try:
-            _foc = Focuser(host, port, num, api_ver)
-            _foc.connect()
+            position = _foc.position()
             with _state_lock:
-                _state["focuser"].update(enabled=True, connected=True, error=None,
-                                         position=_foc.position())
+                _state["focuser"]["position"] = position
         except Exception as exc:
-            logger.warning("Focuser connect failed (autofocus unavailable): %s", exc)
-            with _state_lock:
-                _state["focuser"]["error"] = _friendly_conn_error("focuser", host, port, exc)
-            _foc = None
+            logger.warning("Could not read the focuser position: %s", exc)
+    if _wheel is not None:
+        _read_filter_wheel()
 
     cover_enabled = bool(devices.get("covercalibrator", {}).get("enabled", False))
     _cover = None
@@ -4985,7 +5089,7 @@ def _revive_image_watcher() -> bool:
 
 @app.route("/api/disconnect", methods=["POST"])
 def api_disconnect():
-    global _tel, _cam, _cover, _foc, _manual_disconnect
+    global _tel, _cam, _cover, _foc, _wheel, _manual_disconnect
     _manual_disconnect = True
     with _state_lock:
         _server = _state.get("server") or {}
@@ -4997,6 +5101,8 @@ def api_disconnect():
         _state["telescope"]["connected"] = False
         _state["camera"]["connected"] = False
         _state["focuser"]["connected"] = False
+        _state["filterwheel"].update(connected=False, supported=None, error=None,
+                                     position=None, name=None, names=[])
         _state["server"] = None
     try:
         if _tel is not None:
@@ -5014,6 +5120,11 @@ def api_disconnect():
     except Exception:
         pass
     try:
+        if _wheel is not None:
+            _wheel.disconnect()
+    except Exception:
+        pass
+    try:
         if _cover is not None:
             _cover.disconnect()
     except Exception:
@@ -5022,6 +5133,7 @@ def api_disconnect():
     _cam   = None
     _cover = None
     _foc   = None
+    _wheel = None
     with _state_lock:
         _state["telescope"]["arm_state"] = None
         _state["telescope"]["arm_busy"]  = False
@@ -6439,8 +6551,10 @@ def api_horizon_scan_status():
 @app.route("/api/focus/auto", methods=["POST"])
 def api_autofocus_start():
     if _foc is None:
-        return jsonify({"error": "Focuser not connected — enable devices.focuser "
-                                 "in config.yaml and reconnect"}), 400
+        with _state_lock:
+            reason = _state["focuser"]["error"]
+        return jsonify({"error": reason or "Focuser not connected — connect to "
+                                           "the telescope first"}), 400
     if _cam is None:
         return jsonify({"error": "Camera not connected — autofocus needs it to "
                                  "measure star sharpness"}), 400

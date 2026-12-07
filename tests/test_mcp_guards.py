@@ -113,6 +113,7 @@ class HardwareToolGatingTest(unittest.TestCase):
         "node_arm_open", "node_autofocus_start", "node_center_start",
         "node_horizon_scan_start", "node_schedule_run", "node_safety_reset",
         "node_set_tracking", "sky_tour", "start_stacking", "run_imaging_program",
+        "node_filter_set",
     )
 
     #: Stopping activity must always be possible, including in production --
@@ -134,6 +135,7 @@ class HardwareToolGatingTest(unittest.TestCase):
             "node_expose": {"seconds": 1.0},
             "node_nudge": {"direction": "north"},
             "node_set_tracking": {"enabled": True},
+            "node_filter_set": {"name": "CV"},
             "sky_tour": {"action": "start"},
             "run_imaging_program": {"target_name": "M42", "ra_hours": 5.5,
                                     "dec_deg": -5.4},

@@ -153,6 +153,11 @@ def register(server, agent: AgentClient) -> None:
         return agent.get("/api/config/parsed")
 
     @server.tool()
+    def node_filter_get() -> dict:
+        """Filter wheel position and filter names, or why there is no wheel."""
+        return agent.get("/api/filter")
+
+    @server.tool()
     def node_events(limit: int = 50) -> dict:
         """Recent events recorded by the node agent."""
         return untrusted(agent.get("/api/events", {"limit": int(limit)}),
@@ -335,6 +340,16 @@ def register(server, agent: AgentClient) -> None:
         Success means the command was accepted: confirm with node_status.
         """
         return agent.post("/api/arm/close", timeout=60.0)
+
+    @server.tool()
+    def node_filter_set(name: str) -> dict:
+        """Rotate the filter wheel to a named filter (see node_filter_get).
+
+        Changes the photometric band of later frames. Refused while the
+        telescope is exposing or running something.
+        """
+        require_non_production("move the filter wheel")
+        return agent.post("/api/filter", {"name": name}, timeout=60.0)
 
     @server.tool()
     def node_safety_reset() -> dict:
