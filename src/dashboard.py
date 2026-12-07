@@ -5102,12 +5102,30 @@ def api_tracking():
         return jsonify({"error": "Telescope not connected"}), 400
     data    = request.get_json(force=True) or {}
     enabled = bool(data.get("enabled", True))
+    # The Seestar refuses tracking changes mid-slew (Alpaca ErrorNumber 1279,
+    # "SET_SCOPE_SET_TRACK_STATE fail: fail to operate"). Say so plainly instead
+    # of returning an opaque 500, so callers know to wait and retry.
+    try:
+        slewing = _tel.is_slewing() is True
+    except Exception:
+        slewing = False
+    if slewing:
+        return jsonify({
+            "error": "Mount is slewing; tracking can't be changed until the "
+                     "slew finishes. Poll status until slewing is false, "
+                     "then retry.",
+            "slewing": True,
+            "retryable": True,
+        }), 409
     try:
         with _device_lock:
             _tel.set_tracking(enabled)
     except Exception as exc:
         logger.exception("Set tracking failed")
-        return jsonify({"error": "Unable to set telescope tracking"}), 500
+        return jsonify({
+            "error": "Unable to set telescope tracking",
+            "detail": str(exc)[:300],
+        }), 500
     if enabled:
         _sync_mount_site_time("tracking_on")
     logger.info("Tracking %s", "enabled" if enabled else "disabled")
