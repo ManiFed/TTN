@@ -4679,12 +4679,16 @@ def api_logs_recent():
 def api_discover():
     cfg = _load_config()
     alpaca_cfg = cfg.get("alpaca", {})
+    default_srv = alpaca_cfg.get("default_server")
+    with _state_lock:
+        connected_srv = _state["server"] if _state["connected"] else None
     logger.info("Starting LAN discovery…")
     servers = discover_servers(
         port=alpaca_cfg.get("discovery_port", 32227),
         timeout=alpaca_cfg.get("discovery_timeout", 5),
+        configured_server=default_srv,
+        connected_server=connected_srv,
     )
-    default_srv = alpaca_cfg.get("default_server")
     return jsonify({"servers": servers, "default_server": default_srv})
 
 
