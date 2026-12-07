@@ -18,11 +18,11 @@ N = 1024
 SRC = Path(__file__).resolve().parent / "source" / "ngc346_hubble.jpg"
 
 
-def backdrop():
-    """Real Hubble photo (see source/CREDITS.md) with a dark scrim at the bottom for the wordmark."""
+def backdrop(cy_frac=0.509):
+    """Real Hubble photo (see source/CREDITS.md) with a soft dark band behind the wordmark."""
     img = Image.open(SRC).convert("RGB").resize((N, N), Image.LANCZOS)
     ys = np.linspace(0, 1, N)[:, None]
-    scrim = np.clip((ys - 0.55) / 0.45, 0, 1) ** 1.4 * 0.78
+    scrim = np.exp(-(((ys - cy_frac) / 0.17) ** 2)) * 0.62
     arr = np.asarray(img, dtype=float) * (1 - scrim[..., None])
     return Image.fromarray(arr.astype(np.uint8)).convert("RGBA")
 
@@ -38,7 +38,7 @@ def font(size):
     return ImageFont.load_default()
 
 
-def wordmark(img, cy_frac=0.80):
+def wordmark(img, cy_frac=0.509):
     f = font(250)
     text, track = "TTN", 18
     widths = [f.getlength(c) for c in text]
@@ -69,8 +69,8 @@ def wordmark(img, cy_frac=0.80):
     return img
 
 
-def build(cy_frac=0.80):
-    img = wordmark(backdrop(), cy_frac)
+def build(cy_frac=0.509):
+    img = wordmark(backdrop(cy_frac), cy_frac)
     m = Image.new("L", (N * 2, N * 2), 0)
     mg = int(N * 2 * 0.05)
     ImageDraw.Draw(m).rounded_rectangle([mg, mg, N * 2 - mg, N * 2 - mg], radius=int(N * 2 * 0.225), fill=255)
@@ -117,8 +117,8 @@ def write_set(icon, stem):
 
 def main():
     write_set(build(), "icon")
-    # Installer variant: wordmark moved up so the SETUP banner doesn't cover it.
-    write_set(with_setup_label(build(0.56)), "icon-setup")
+    # Installer variant: wordmark centred in the space above the SETUP banner.
+    write_set(with_setup_label(build(0.449)), "icon-setup")
     print("wrote", sorted(p.name for p in OUT.glob("icon*.*")))
 
 
