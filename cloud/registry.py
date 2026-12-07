@@ -55,6 +55,9 @@ def _hash_api_key(api_key: str) -> str:
     where scrypt cost ~30 ms of CPU on *every* authenticated request -- the
     dominant per-request cost once a fleet heartbeats every few seconds.
     Legacy ``scrypt$`` rows still verify and are upgraded on next success.
+
+    CodeQL reads the key as a password and flags this; do not "autofix" it
+    back to a slow KDF. Never use this function for anything a person chose.
     """
     digest = hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()
     return f"{_FAST_PREFIX}{digest}"
@@ -145,10 +148,8 @@ def register_node(info: dict, lp_api_key: str = "", trusted_relink: bool = False
             if not _verify_api_key(info.get("api_key", ""), existing["api_key"]):
                 raise ValueError("node_id already registered with a different API key")
             if not str(existing.get("api_key") or "").startswith(_FAST_PREFIX):
-                db.execute(
-                    "UPDATE nodes SET api_key = %s WHERE node_id = %s",
-                    (_hash_api_key(info.get("api_key", "")), existing["node_id"]),
-                )
+                # The upsert below writes existing["api_key"] back.
+                existing["api_key"] = _hash_api_key(info.get("api_key", ""))
 
     if existing and trusted_relink:
         node_id = existing["node_id"]
