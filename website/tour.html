@@ -382,16 +382,8 @@
 
 <script>
 (function(){
-  /* ---------- the ground: animated telescope array ---------- */
+  /* ---------- the ground: you say it, the telescope turns to it ---------- */
   var ec=document.getElementById('earth'), ex=ec.getContext('2d'), EDPR=Math.min(devicePixelRatio||1,2);
-  // back/mid/front rows + one hero telescope front-center
-  var nodeData=[
-    [0.05,.04,.30],[0.20,.08,.44],[0.38,.06,.40],[0.50,.05,.36],[0.60,.07,.42],[0.78,.09,.46],[0.92,.05,.32],
-    [0.13,.24,.70],[0.32,.21,.65],[0.50,.19,.62],[0.70,.22,.68],[0.87,.25,.73],
-    [0.08,.48,1.10],[0.28,.55,1.32],[0.78,.55,1.38],[0.93,.50,1.12],
-    [0.53,.68,2.55]
-  ];
-  var phases=nodeData.map(function(){return{beam:Math.random()*Math.PI*2,led:Math.random()*Math.PI*2};});
   var starField=(function(){
     var a=[], rng=Math.random;
     // realistic spectral tints: mostly white, some blue (B), some warm (K/M)
@@ -409,7 +401,7 @@
     return a;
   })();
   var W=innerWidth,H=innerHeight,hz,gh;
-  function onResize(){W=innerWidth;H=innerHeight;hz=Math.round(H*(W<=860?.60:.66));gh=H-hz;}
+  function onResize(){W=innerWidth;H=innerHeight;hz=Math.round(H*(W<=860?.84:.79));gh=H-hz;}
   onResize();
 
   /* shooting stars */
@@ -460,49 +452,134 @@
     clouds.push({x:-W*0.4, y:hz*(0.15+Math.random()*0.4), w:W*(0.28+Math.random()*0.25), h:hz*(0.05+Math.random()*0.08), vx:spd, life:1, maxLife:25+Math.random()*20});
     nextCloudIn=100000+Math.random()*140000; cloudClock=0;
   }
-  function drawNode(x,y,s,t,ph,hover){
-    var burst=burstUntil>0&&t<burstUntil?Math.sin(Math.max(0,(t-(burstUntil-0.9)))*Math.PI/0.9)*1.1:0;
-    var bA=(.10+.035*Math.sin(t*.72+ph.beam))*(1+(hover||0)*1.1)*(1+burst*.7), lA=.82+.18*Math.sin(t*1.5+ph.led);
-    var track=Math.sin(t*.035+ph.beam)*.055, tubeAngle=-.72+track;
-    ex.save(); ex.translate(x,y); ex.scale(s,s);
-    // Contact shadow and a faint pool from the mount's status light.
-    ex.fillStyle='rgba(0,0,0,.78)'; ex.beginPath(); ex.ellipse(0,17,25,5.5,0,0,6.28); ex.fill();
-    var pool=ex.createRadialGradient(3,9,0,3,9,24);
-    pool.addColorStop(0,'rgba(95,227,155,.10)');pool.addColorStop(1,'rgba(95,227,155,0)');
-    ex.fillStyle=pool;ex.beginPath();ex.ellipse(3,10,24,8,0,0,6.28);ex.fill();
-    // A restrained field-of-view cone: telescopes collect light; they do not throw searchlights.
-    ex.save();ex.translate(-2,-16);ex.rotate(tubeAngle);
-    var cone=ex.createLinearGradient(-10,0,-190,0);
-    cone.addColorStop(0,'rgba(143,217,255,'+bA.toFixed(3)+')');cone.addColorStop(1,'rgba(143,217,255,0)');
-    ex.fillStyle=cone;ex.beginPath();ex.moveTo(-9,-4);ex.lineTo(-9,4);ex.lineTo(-190,12);ex.lineTo(-190,-12);ex.closePath();ex.fill();
-    // Optical tube: layered graphite cylinder, objective cell and dew shield.
-    var tg=ex.createLinearGradient(0,-6,0,6);tg.addColorStop(0,'#263343');tg.addColorStop(.45,'#101722');tg.addColorStop(1,'#05080d');
-    ex.fillStyle=tg;ex.beginPath();ex.roundRect(-31,-6,44,12,4);ex.fill();
-    ex.strokeStyle='rgba(174,207,232,.38)';ex.lineWidth=.8;ex.stroke();
-    ex.fillStyle='#070b11';ex.fillRect(-34,-7,8,14);
-    ex.strokeStyle='rgba(255,255,255,.20)';ex.strokeRect(-34,-7,8,14);
-    var lens=ex.createRadialGradient(-33,-1,1,-33,0,6);
-    lens.addColorStop(0,'#d7f5ff');lens.addColorStop(.28,'#5ca3cb');lens.addColorStop(.7,'#183755');lens.addColorStop(1,'#05090f');
-    ex.fillStyle=lens;ex.beginPath();ex.ellipse(-33,0,3.2,6,0,0,6.28);ex.fill();
-    ex.fillStyle='#111923';ex.fillRect(8,-7,6,14);ex.restore();
-    // Alt-az mount head and fork, with the tube pivot visible.
-    var mg=ex.createLinearGradient(-8,-15,9,5);mg.addColorStop(0,'#314154');mg.addColorStop(.45,'#151e2a');mg.addColorStop(1,'#080c12');
-    ex.fillStyle=mg;ex.beginPath();ex.roundRect(-8,-16,16,22,5);ex.fill();
-    ex.strokeStyle='rgba(160,204,235,.42)';ex.lineWidth=1;ex.stroke();
-    ex.fillStyle='#0a1018';ex.beginPath();ex.arc(0,-15,5,0,6.28);ex.fill();
-    ex.strokeStyle='rgba(184,220,244,.55)';ex.beginPath();ex.arc(0,-15,4,0,6.28);ex.stroke();
-    // Tripod hub, spreader and tapered legs with tiny feet.
-    ex.fillStyle='#111923';ex.beginPath();ex.roundRect(-7,3,14,6,2);ex.fill();
-    ex.strokeStyle='#111923';ex.lineWidth=3.4;ex.lineCap='round';
-    ex.beginPath();ex.moveTo(-4,7);ex.lineTo(-18,20);ex.moveTo(4,7);ex.lineTo(18,20);ex.moveTo(0,8);ex.lineTo(1,22);ex.stroke();
-    ex.strokeStyle='rgba(147,185,211,.38)';ex.lineWidth=.8;
-    ex.beginPath();ex.moveTo(-4,8);ex.lineTo(-17,19);ex.moveTo(4,8);ex.lineTo(17,19);ex.stroke();
-    ex.strokeStyle='#080b10';ex.lineWidth=2.5;ex.beginPath();ex.moveTo(-21,20);ex.lineTo(-15,20);ex.moveTo(15,20);ex.lineTo(21,20);ex.moveTo(-2,22);ex.lineTo(4,22);ex.stroke();
-    // A loose handset/power cable adds scale and keeps the rig from feeling icon-like.
-    ex.strokeStyle='rgba(18,24,31,.9)';ex.lineWidth=1.2;ex.beginPath();ex.moveTo(7,-2);ex.bezierCurveTo(15,3,9,11,15,15);ex.stroke();
-    // Quiet green network indicator.
-    ex.fillStyle='rgba(95,240,155,'+(lA*.18).toFixed(2)+')';ex.beginPath();ex.arc(5,-3,4,0,6.28);ex.fill();
-    ex.fillStyle='rgba(150,255,202,'+lA.toFixed(2)+')';ex.beginPath();ex.arc(5,-3,1.25,0,6.28);ex.fill();
+  /* Each request: a sentence typed, the tube slews to it, the reply lands.
+     x/y are the target's place in the sky as a fraction of the viewport. */
+  var requests=[
+    {say:'What’s the plan tonight?', reply:'SS Cygni first, from dusk.',   name:'SS CYG', x:.71, y:.19},
+    {say:'Then image the Whirlpool.',   reply:'Queued after your research.', name:'M51',    x:.87, y:.23},
+    {say:'Show me.',                    reply:'Your measurements are ready.', name:'SS CYG', x:.93, y:.40}
+  ];
+  var CYCLE=7.5, aim=null;
+  var stillMotion=matchMedia('(prefers-reduced-motion: reduce)').matches;
+  function ease(v){v=Math.max(0,Math.min(1,v));return v*v*(3-2*v);}
+
+  function line(x1,y1,x2,y2,w,c){ex.strokeStyle=c;ex.lineWidth=w;ex.beginPath();ex.moveTo(x1,y1);ex.lineTo(x2,y2);ex.stroke();}
+  function box(x,y,w,h,r,fill,stroke){
+    ex.beginPath();ex.roundRect(x,y,w,h,r);ex.fillStyle=fill;ex.fill();
+    if(stroke){ex.strokeStyle=stroke;ex.lineWidth=1;ex.stroke();}
+  }
+
+  /* layered hills, rim-lit by the glow on the horizon */
+  function ridge(base,amp,ph,top,bottom,rim){
+    function yAt(x){var u=x/W*6.283;return base+Math.sin(u*1.3+ph)*amp+Math.sin(u*3.1+ph*2)*amp*.42+Math.sin(u*7.7+ph)*amp*.13;}
+    ex.beginPath();ex.moveTo(0,H);
+    for(var x=0;x<=W+8;x+=8) ex.lineTo(x,yAt(x));
+    ex.lineTo(W,H);ex.closePath();
+    var g=ex.createLinearGradient(0,base-amp,0,H);g.addColorStop(0,top);g.addColorStop(1,bottom);
+    ex.fillStyle=g;ex.fill();
+    ex.beginPath();
+    for(var x2=0;x2<=W+8;x2+=8) ex[x2?'lineTo':'moveTo'](x2,yAt(x2));
+    ex.strokeStyle=rim;ex.lineWidth=1;ex.stroke();
+    return yAt;
+  }
+
+  /* the rest of the network: small domes far off, each with its own light */
+  function farNode(x,y,s,t,ph){
+    var a=.55+.45*Math.sin(t*1.1+ph);
+    ex.fillStyle='#07090f';
+    ex.fillRect(x-5*s,y-4*s,10*s,6*s);
+    ex.beginPath();ex.arc(x,y-4*s,5*s,Math.PI,0);ex.fill();
+    var g=ex.createRadialGradient(x,y-6*s,0,x,y-6*s,11*s);
+    g.addColorStop(0,'rgba(143,217,255,'+(a*.55).toFixed(3)+')');g.addColorStop(1,'rgba(143,217,255,0)');
+    ex.fillStyle=g;ex.beginPath();ex.arc(x,y-6*s,11*s,0,6.29);ex.fill();
+    ex.fillStyle='rgba(220,244,255,'+(.4+a*.6).toFixed(3)+')';
+    ex.beginPath();ex.arc(x,y-6*s,1.3,0,6.29);ex.fill();
+  }
+
+  /* the telescope itself: (0,0) is the altitude pivot, tube points along +x */
+  function telescope(px,py,s,angle,t){
+    var foot=190*s;
+    var sh=ex.createRadialGradient(px,py+foot,0,px,py+foot,150*s);
+    sh.addColorStop(0,'rgba(0,0,0,.8)');sh.addColorStop(1,'rgba(0,0,0,0)');
+    ex.save();ex.translate(px,py+foot);ex.scale(1,.2);ex.translate(-px,-py-foot);
+    ex.fillStyle=sh;ex.beginPath();ex.arc(px,py+foot,150*s,0,6.29);ex.fill();ex.restore();
+
+    ex.save();ex.translate(px,py);ex.scale(s,s);ex.lineCap='round';
+    // tripod: back leg, then the two front legs with a lit edge
+    line(0,62,10,172,7,'#0b0f17');
+    [-1,1].forEach(function(d){
+      line(d*8,62,d*86,190,11,'#121926');
+      line(d*8-2,62,d*86-2,189,1.6,'rgba(170,208,240,.45)');
+      line(d*79,190,d*93,190,6,'#0a0d13');
+    });
+    line(-45,123,45,123,3,'#1a2231');
+    // pier and fork arm
+    box(-13,44,26,24,5,'#1a2231','rgba(170,208,240,.30)');
+    var arm=ex.createLinearGradient(-22,0,22,0);
+    arm.addColorStop(0,'#3a4a60');arm.addColorStop(.5,'#1b2433');arm.addColorStop(1,'#0c111a');
+    box(-18,-6,36,56,12,arm,'rgba(170,208,240,.34)');
+
+    // optical tube
+    ex.save();ex.rotate(angle);
+    var tube=ex.createLinearGradient(0,-27,0,27);
+    tube.addColorStop(0,'#c9d8ea');tube.addColorStop(.18,'#6f819b');tube.addColorStop(.55,'#263246');tube.addColorStop(1,'#0b101a');
+    box(-70,-23,170,46,9,tube);
+    box(92,-29,54,58,7,tube);                      // dew shield
+    box(-98,-15,30,30,5,'#121926','rgba(170,208,240,.30)'); // focuser
+    box(-112,-9,15,18,4,'#080b12','rgba(170,208,240,.40)'); // camera
+    [-36,48].forEach(function(x){box(x,-26,11,52,3,'#101722','rgba(190,220,255,.35)');}); // rings
+    box(-18,-39,66,11,5,'#182131','rgba(170,208,240,.30)'); // finder
+    var lens=ex.createRadialGradient(144,-6,1,146,0,27);
+    lens.addColorStop(0,'#eafaff');lens.addColorStop(.22,'#69b9e6');lens.addColorStop(.65,'#16395e');lens.addColorStop(1,'#04080f');
+    ex.fillStyle=lens;ex.beginPath();ex.ellipse(146,0,9,26,0,0,6.29);ex.fill();
+    ex.strokeStyle='rgba(200,235,255,.6)';ex.lineWidth=1.2;ex.stroke();
+    line(-64,-22,90,-22,1,'rgba(255,255,255,.55)');
+    ex.restore();
+
+    // pivot knob and status light
+    ex.fillStyle='#0d131d';ex.beginPath();ex.arc(0,0,13,0,6.29);ex.fill();
+    ex.strokeStyle='rgba(190,224,250,.65)';ex.lineWidth=1.5;ex.stroke();
+    var led=.7+.3*Math.sin(t*2);
+    ex.fillStyle='rgba(95,227,155,'+(led*.22).toFixed(3)+')';ex.beginPath();ex.arc(0,31,8,0,6.29);ex.fill();
+    ex.fillStyle='rgba(160,255,205,'+led.toFixed(3)+')';ex.beginPath();ex.arc(0,31,2.4,0,6.29);ex.fill();
+    ex.restore();
+  }
+
+  /* sight line from the lens to the target, and the reticle that locks on */
+  function sightline(ox,oy,tx,ty,s,t,lock,name){
+    var dx=tx-ox, dy=ty-oy, d=Math.hypot(dx,dy), ux=dx/d, uy=dy/d, r=26*s;
+    var g=ex.createLinearGradient(ox,oy,tx,ty);
+    g.addColorStop(0,'rgba(143,217,255,.30)');g.addColorStop(1,'rgba(143,217,255,.03)');
+    ex.fillStyle=g;ex.beginPath();
+    ex.moveTo(ox-uy*20*s,oy+ux*20*s);ex.lineTo(tx,ty);ex.lineTo(ox+uy*20*s,oy-ux*20*s);ex.closePath();ex.fill();
+    ex.setLineDash([2,9]);ex.lineDashOffset=t*22;   // light arriving: dashes run down to the lens
+    line(ox,oy,tx-ux*r*1.5,ty-uy*r*1.5,1.4,'rgba(200,236,255,.70)');
+    ex.setLineDash([]);
+    var c='rgba(143,217,255,'+(.35+.6*lock).toFixed(3)+')', R=r*(1.9-.9*lock);
+    ex.strokeStyle=c;ex.lineWidth=1.4;ex.beginPath();ex.arc(tx,ty,R,0,6.29);ex.stroke();
+    [[1,0],[-1,0],[0,1],[0,-1]].forEach(function(v){line(tx+v[0]*(R-5),ty+v[1]*(R-5),tx+v[0]*(R+9),ty+v[1]*(R+9),1.4,c);});
+    var glow=ex.createRadialGradient(tx,ty,0,tx,ty,18*s);
+    glow.addColorStop(0,'rgba(255,255,255,.95)');glow.addColorStop(.2,'rgba(180,225,255,.55)');glow.addColorStop(1,'rgba(143,217,255,0)');
+    ex.fillStyle=glow;ex.beginPath();ex.arc(tx,ty,18*s,0,6.29);ex.fill();
+    ex.font='600 11px Geist, sans-serif';ex.textAlign='center';ex.fillStyle=c;
+    ex.fillText(name.split('').join(' '),tx,ty+r+26);ex.textAlign='left';
+  }
+
+  /* what was said, and what came back */
+  function conversation(x,y,q,u){
+    var typed=q.say.slice(0,Math.ceil(q.say.length*Math.min(1,u/1.4)));
+    var back=ease((u-3.1)/.5);
+    ex.font='500 15px Geist, sans-serif';
+    var w=ex.measureText(q.say).width+36;
+    box(x,y,w,44,[16,16,4,16],'rgba(207,239,255,.96)');
+    ex.fillStyle='#04121c';ex.fillText(typed,x+18,y+27);
+    if(back<=0) return;
+    ex.save();ex.globalAlpha=back;ex.translate(0,(1-back)*8);
+    ex.font='400 14px Geist, sans-serif';
+    var w2=ex.measureText(q.reply).width+52;
+    box(x-26,y+54,w2,42,[16,16,16,4],'rgba(8,14,30,.88)','rgba(215,228,255,.24)');
+    ex.fillStyle='#5FE39B';ex.beginPath();ex.arc(x-8,y+75,3.5,0,6.29);ex.fill();
+    ex.fillStyle='rgba(242,245,255,.90)';ex.fillText(q.reply,x+4,y+80);
     ex.restore();
   }
 
@@ -516,105 +593,38 @@
       g.addColorStop(.75,'#070C1A'); g.addColorStop(.92,'#0E0C18'); g.addColorStop(1,'#180C12');
       ex.fillStyle=g; ex.fillRect(0,0,W,hz);
     }
-    // When aladinSkyActive, we leave the upper transparent so the real Aladin sky shows and can be driven by scroll.
-    // Hα emission — faint rosy red pockets along the galactic plane, breathing slowly
-    (function(){
-      var al=0.022+0.008*Math.sin(t*0.14+0.7);
-      [[W*.58,hz*.62,W*.12,hz*.08],[W*.28,hz*.48,W*.09,hz*.06]].forEach(function(r){
-        var hg=ex.createRadialGradient(r[0],r[1],0,r[0],r[1],1);
-        hg.addColorStop(0,'rgba(255,80,100,'+al.toFixed(3)+')');
-        hg.addColorStop(0.6,'rgba(255,60,80,'+(al*0.4).toFixed(3)+')');
-        hg.addColorStop(1,'rgba(255,50,70,0)');
-        ex.save(); ex.scale(r[2],r[3]); ex.translate(r[0]/r[2],r[1]/r[3]);
-        ex.fillStyle=hg; ex.beginPath(); ex.arc(0,0,1,0,6.28); ex.fill(); ex.restore();
-      });
-    })();
-    ex.restore();
-    // (removed full-sky artistic painting — Aladin layer now provides the sky)
-    // We keep only low horizon/ground effects + the telescope nodes below.
-    // aurora borealis — two slow wavy bands of green near the horizon, intensifies over time
-    (function(){
-      var auroraBoost=Math.min(1, Math.max(0,(t-45)/30)); // builds in after 45s, full by 75s
-      var bands=[{yf:.62,amp:14,spd:.28,ph:0},{yf:.74,amp:10,spd:.19,ph:2.1},{yf:.52,amp:8,spd:.14,ph:4.2}];
-      bands.forEach(function(b,bi){
-        if(bi===2&&auroraBoost<0.5) return; // third band only when aurora is well established
-        var yb=hz*b.yf, al=(0.055+0.030*Math.sin(t*b.spd+b.ph))*(bi===2?auroraBoost*0.7:1+auroraBoost*0.5);
-        var ag2=ex.createLinearGradient(0,yb-36,0,yb+36);
-        ag2.addColorStop(0,'rgba(95,227,155,0)');
-        ag2.addColorStop(.5,'rgba(95,227,155,'+al.toFixed(3)+')');
-        ag2.addColorStop(1,'rgba(95,227,155,0)');
-        ex.save(); ex.beginPath(); ex.moveTo(0,yb);
-        for(var xi=0;xi<=W;xi+=10)
-          ex.lineTo(xi, yb+Math.sin(xi*.0055+t*b.spd*2.2+b.ph)*b.amp+Math.sin(xi*.014+t*b.spd+b.ph)*b.amp*.4);
-        ex.lineTo(W,yb+72); ex.lineTo(0,yb+72); ex.closePath();
-        ex.fillStyle=ag2; ex.fill(); ex.restore();
-      });
-    })();
-    // wispy clouds — rare, dark, drift slowly across
-    (function(){
-      var dt2=Math.min(t-prevT,0.08);
-      cloudClock+=dt2*1000;
-      if(cloudClock>nextCloudIn) spawnCloud();
-      clouds=clouds.filter(function(c){
-        c.x+=c.vx*dt2; c.life-=dt2/c.maxLife;
-        if(c.life<=0||c.x>W+c.w) return false;
-        var fade=Math.min(1,c.life*8)*Math.min(1,(1-c.life)*8);
-        ex.save();
-        var cg=ex.createRadialGradient(c.x+c.w/2,c.y,0,c.x+c.w/2,c.y,1);
-        cg.addColorStop(0,'rgba(0,2,8,'+(fade*0.32).toFixed(3)+')');
-        cg.addColorStop(0.6,'rgba(0,2,8,'+(fade*0.15).toFixed(3)+')');
-        cg.addColorStop(1,'rgba(0,2,8,0)');
-        ex.scale(c.w,c.h); ex.translate((c.x+c.w/2)/c.w, c.y/c.h);
-        ex.fillStyle=cg; ex.beginPath(); ex.arc(0,0,1,0,6.28); ex.fill();
-        ex.restore();
-        return true;
-      });
-    })();
-    // (high sky effects removed — Aladin #sky is now visible as the background from the top of the page.
-    // Canvas only draws ground + telescopes + a few low effects. Aladin view is driven directly on scroll.)
-    // HORIZON GLOW — sodium light pollution, muted and natural
-    var hg=ex.createLinearGradient(0,hz-200,0,hz);
-    hg.addColorStop(0,'rgba(140,70,20,0)'); hg.addColorStop(.50,'rgba(175,88,26,.04)');
-    hg.addColorStop(.80,'rgba(208,108,36,.09)'); hg.addColorStop(1,'rgba(230,126,48,.26)');
-    ex.fillStyle=hg; ex.fillRect(0,hz-200,W,200);
-    ex.fillStyle='rgba(200,135,50,.34)'; ex.fillRect(0,hz-1.2,W,0.8);
-    // GROUND — dark desert at night, near-black with faint glow near horizon
-    var gr=ex.createLinearGradient(0,hz,0,H);
-    gr.addColorStop(0,'#1A1008'); gr.addColorStop(.18,'#100A04'); gr.addColorStop(.50,'#090603'); gr.addColorStop(1,'#050402');
-    ex.fillStyle=gr; ex.fillRect(0,hz,W,H-hz);
-    // distant city light dome — very faint amber glow at bottom horizon
-    var cl=ex.createLinearGradient(0,H,0,H-gh*0.4);
-    cl.addColorStop(0,'rgba(255,140,50,0.06)'); cl.addColorStop(0.6,'rgba(255,120,40,0.02)'); cl.addColorStop(1,'rgba(255,120,40,0)');
-    ex.fillStyle=cl; ex.fillRect(0,H-gh*0.4,W,gh*0.4);
-    // dune ridges — warm lit edges
-    function ridge(base,amp,ph,fill,lit){
-      ex.beginPath(); ex.moveTo(0,base);
-      for(var x=0;x<=W;x+=12) ex.lineTo(x,base+Math.sin(x*.0055+ph)*amp+Math.sin(x*.017+ph)*amp*.35);
-      ex.lineTo(W,H); ex.lineTo(0,H); ex.closePath(); ex.fillStyle=fill; ex.fill();
-      ex.beginPath(); ex.moveTo(0,base);
-      for(var x2=0;x2<=W;x2+=12) ex.lineTo(x2,base+Math.sin(x2*.0055+ph)*amp+Math.sin(x2*.017+ph)*amp*.35);
-      ex.strokeStyle=lit; ex.lineWidth=1.2; ex.stroke();
+    // otherwise the upper canvas stays transparent so the real Aladin sky shows through
+    var wide=W>860;
+    var hg=ex.createLinearGradient(0,hz-220,0,hz+80);
+    hg.addColorStop(0,'rgba(140,70,20,0)'); hg.addColorStop(.45,'rgba(190,96,30,.10)'); hg.addColorStop(.72,'rgba(240,138,56,.34)'); hg.addColorStop(1,'rgba(240,138,56,0)');
+    ex.fillStyle=hg; ex.fillRect(0,hz-220,W,300);
+
+    var far=ridge(hz,22,1.1,'#2a1a18','#120c0c','rgba(255,170,100,.34)');
+    (wide?[[.07,.9,0],[.47,.7,2.2],[.60,.85,4.1],[.955,1,1.3]]:[]).forEach(function(n){farNode(n[0]*W,far(n[0]*W)+1,n[1],t,n[2]);});
+    ridge(hz+34,20,3.9,'#17100e','#080606','rgba(220,132,66,.18)');
+    ridge(hz+92,16,5.6,'#0c0a0b','#030304','rgba(143,190,235,.12)');
+
+    // the hero telescope and the request it is answering
+    var tt=stillMotion?5:t, i=Math.floor(tt/CYCLE)%requests.length, u=tt%CYCLE, q=requests[i];
+    var s=wide?Math.max(.62,Math.min(1.25,Math.min(W/1440,H/900))):.30;
+    var px=W*(wide?.765:.86), py=H-(wide?218:205)*s;
+    var tx=W*(wide?q.x:.88), ty=wide?H*q.y:H*.62;
+    var want=Math.atan2(ty-py,tx-px);
+    var prev=requests[(i+requests.length-1)%requests.length];
+    var from=(tt<CYCLE||!wide)?want:Math.atan2(H*prev.y-py,W*prev.x-px);
+    var k=ease((u-1.4)/1.7);                      // slew after the sentence is typed
+    aim=from+(want-from)*k;
+    if(wide){
+      var ox=px+Math.cos(aim)*152*s, oy=py+Math.sin(aim)*152*s;
+      var reach=Math.hypot(tx-px,ty-py);
+      var ax=px+Math.cos(aim)*reach, ay=py+Math.sin(aim)*reach;
+      sightline(ox,oy,ax,ay,s,t,ease((u-2.9)/.6),k<.5?(tt<CYCLE?q.name:prev.name):q.name);
     }
-    ridge(hz+26,11,1.0,'#110E08','rgba(210,130,46,.16)');
-    ridge(hz+80,17,3.4,'#0B0906','rgba(168,100,34,.08)');
-    // node array — physical telescope rigs at several depths; cursor proximity reveals activity
-    nodeData.forEach(function(n,i){
-      var nx=n[0]*W, ny=hz+n[1]*gh;
-      var dx=mouseX-nx, dy=mouseY-ny;
-      var hover=Math.max(0,1-Math.sqrt(dx*dx+dy*dy)/180);
-      // Subtle cool sky reflection under each rig anchors it to the terrain.
-      var bpA=(0.055+0.018*Math.sin(t*.72+phases[i].beam))*(1+(hover||0)*0.6)*Math.min(1,n[2]);
-      var bgnd=ex.createRadialGradient(nx,ny+n[2]*8,0,nx,ny+n[2]*8,n[2]*55);
-      bgnd.addColorStop(0,'rgba(130,200,255,'+bpA.toFixed(3)+')'); bgnd.addColorStop(1,'rgba(130,200,255,0)');
-      ex.fillStyle=bgnd; ex.beginPath(); ex.ellipse(nx,ny+n[2]*8,n[2]*28,n[2]*10,0,0,6.28); ex.fill();
-      drawNode(nx,ny,n[2],t,phases[i],hover);
-    });
-    // acquisition scan line — appears on section 7 (what it catches) to suggest imaging
-    if(curSection===7){
-      var scanY=hz*0.5+Math.sin(t*0.55)*hz*0.35;
-      var sl=ex.createLinearGradient(0,scanY-1,0,scanY+1);
-      sl.addColorStop(0,'rgba(143,217,255,0)'); sl.addColorStop(.5,'rgba(143,217,255,0.12)'); sl.addColorStop(1,'rgba(143,217,255,0)');
-      ex.fillStyle=sl; ex.fillRect(0,scanY-1,W,2);
+    telescope(px,py,s,aim,t);
+    if(W>=1100){
+      ex.save();ex.globalAlpha=1-ease((u-(CYCLE-.5))/.5);
+      conversation(W*.575,Math.max(130,H*.44),q,stillMotion?5:u);
+      ex.restore();
     }
   }
 
