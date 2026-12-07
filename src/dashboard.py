@@ -35,7 +35,7 @@ from flask import Flask, Response, jsonify, request, send_from_directory, stream
 from werkzeug.utils import safe_join
 
 from pyongc.ongc import listObjects as _ongc_list
-from alpaca.client import AlpacaError
+from alpaca.client import AlpacaError, NOT_IMPLEMENTED
 from alpaca.discovery import discover_servers
 from alpaca.safety_manager import SafetyManager
 from alpaca.telescope import Telescope
@@ -109,7 +109,9 @@ _state: dict[str, Any] = {
         "ra":        None,
         "dec":       None,
         "busy":      False,
-        "arm_state": None,      # CoverCalibrator cover state int, or None if unavailable
+        # CoverCalibrator cover state int, "not supported" if the scope has no
+        # cover, or None if unknown (see _state["cover"]["error"])
+        "arm_state": None,
         "arm_busy":  False,
         "site_time": None,      # last mount site/UTC sync + read-back (issue #149)
     },
@@ -133,6 +135,11 @@ _state: dict[str, Any] = {
         "position":  None,
         "moving":    False,
         "autofocus_running": False,
+    },
+    "cover": {
+        "enabled":   False,
+        "connected": False,
+        "error":     None,
     },
     "safety": {
         "safe":              True,
@@ -4265,12 +4272,7 @@ def _poll_loop() -> None:
                 slewing  = bool(_tel.is_slewing())
                 parked   = bool(_tel.is_parked())
                 tracking = bool(_tel.is_tracking())
-                arm_state = None
-                if _cover is not None:
-                    try:
-                        arm_state = _cover.cover_state()
-                    except Exception:
-                        arm_state = None
+                arm_state = _read_arm_state()
                 with _state_lock:
                     _state["telescope"].update(
                         connected=True, error=None, ra=ra, dec=dec,
@@ -4718,6 +4720,46 @@ def _friendly_conn_error(device: str, host: str, port: int, exc: Exception) -> s
     return f"Can't reach the {device} at {host}:{port}. See the node log for details."
 
 
+_ARM_NOT_SUPPORTED = "not supported"
+_COVER_UNSUPPORTED_MSG = "This telescope does not support arm (cover) control"
+
+
+def _cover_failure_reason(exc: Exception) -> str:
+    """Why a cover request failed, without echoing raw exception text."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if isinstance(status, int):
+        return f"the telescope answered HTTP {status}"
+    code = getattr(exc, "code", None)
+    if isinstance(code, int) and code:
+        return f"the telescope returned ALPACA error {code}"
+    return "no usable answer from the telescope (see the node log)"
+
+
+def _cover_is_unsupported(exc: Exception) -> bool:
+    """Whether a failed connect means the device does not exist at all."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    return status in (400, 404) or getattr(exc, "code", None) == NOT_IMPLEMENTED
+
+
+def _read_arm_state():
+    """Current arm_state for status, recording any read failure."""
+    cover = _cover
+    if cover is None:
+        with _state_lock:
+            return _state["telescope"]["arm_state"]
+    try:
+        state, error = cover.cover_state(), None
+    except Exception as exc:
+        state = None
+        error = f"Could not read the arm state: {_cover_failure_reason(exc)}"
+    with _state_lock:
+        previous = _state["cover"]["error"]
+        _state["cover"]["error"] = error
+    if error and error != previous:
+        logger.warning("%s", error)
+    return state
+
+
 @app.route("/api/connect", methods=["POST"])
 def api_connect():
     data    = request.get_json(force=True) or {}
@@ -4831,14 +4873,29 @@ def _do_connect(host: str, port: int, set_as_default: bool = False) -> tuple[dic
                 _state["focuser"]["error"] = _friendly_conn_error("focuser", host, port, exc)
             _foc = None
 
-    if devices.get("covercalibrator", {}).get("enabled", False):
+    cover_enabled = bool(devices.get("covercalibrator", {}).get("enabled", False))
+    _cover = None
+    with _state_lock:
+        _state["cover"].update(enabled=cover_enabled, connected=False, error=None)
+        _state["telescope"]["arm_state"] = None
+    if cover_enabled:
         num = devices["covercalibrator"].get("device_number", 0)
         try:
-            _cover = CoverCalibrator(host, port, num, api_ver)
-            _cover.connect()
+            cover = CoverCalibrator(host, port, num, api_ver)
+            cover.connect()
+            _cover = cover
+            with _state_lock:
+                _state["cover"]["connected"] = True
         except Exception as exc:
             logger.warning("CoverCalibrator connect failed (arm control unavailable): %s", exc)
-            _cover = None
+            unsupported = _cover_is_unsupported(exc)
+            reason = _cover_failure_reason(exc)
+            with _state_lock:
+                _state["cover"]["error"] = (
+                    f"{_COVER_UNSUPPORTED_MSG}: {reason}" if unsupported
+                    else f"Could not connect to the arm (cover): {reason}")
+                if unsupported:
+                    _state["telescope"]["arm_state"] = _ARM_NOT_SUPPORTED
 
     if not (tel_ok or cam_ok):
         with _state_lock:
@@ -4970,6 +5027,7 @@ def api_disconnect():
     with _state_lock:
         _state["telescope"]["arm_state"] = None
         _state["telescope"]["arm_busy"]  = False
+        _state["cover"].update(connected=False, error=None)
     if _disc_host:
         logger.info("Disconnected from %s:%s", _disc_host, _disc_port)
     else:
@@ -5025,46 +5083,43 @@ def api_park():
     return jsonify({"ok": True})
 
 
+def _command_arm(action: str):
+    """Send open/close to the cover and report whether it was accepted."""
+    cover = _cover
+    if cover is None:
+        with _state_lock:
+            reason = _state["cover"]["error"]
+            arm_state = _state["telescope"]["arm_state"]
+        return jsonify({"error": reason or "CoverCalibrator not connected",
+                        "arm_state": arm_state}), 400
+
+    with _state_lock:
+        _state["telescope"]["arm_busy"] = True
+    try:
+        (cover.open_cover if action == "open" else cover.close_cover)()
+    except Exception as exc:
+        logger.error("Arm %s failed: %s", action, exc)
+        return jsonify({"error": f"Arm {action} failed: {_cover_failure_reason(exc)}"}), 502
+    finally:
+        with _state_lock:
+            _state["telescope"]["arm_busy"] = False
+
+    logger.info("Arm %s commanded", action)
+    # The arm moves after the command returns; /api/status shows where it is.
+    arm_state = _read_arm_state()
+    with _state_lock:
+        _state["telescope"]["arm_state"] = arm_state
+    return jsonify({"ok": True, "started": True, "arm_state": arm_state})
+
+
 @app.route("/api/arm/open", methods=["POST"])
 def api_arm_open():
-    if _cover is None:
-        return jsonify({"error": "CoverCalibrator not connected"}), 400
-
-    def _do():
-        with _state_lock:
-            _state["telescope"]["arm_busy"] = True
-        try:
-            _cover.open_cover()
-            logger.info("Arm open commanded")
-        except Exception as exc:
-            logger.error("Arm open failed: %s", exc)
-        finally:
-            with _state_lock:
-                _state["telescope"]["arm_busy"] = False
-
-    threading.Thread(target=_do, daemon=True, name="arm-open").start()
-    return jsonify({"ok": True})
+    return _command_arm("open")
 
 
 @app.route("/api/arm/close", methods=["POST"])
 def api_arm_close():
-    if _cover is None:
-        return jsonify({"error": "CoverCalibrator not connected"}), 400
-
-    def _do():
-        with _state_lock:
-            _state["telescope"]["arm_busy"] = True
-        try:
-            _cover.close_cover()
-            logger.info("Arm close commanded")
-        except Exception as exc:
-            logger.error("Arm close failed: %s", exc)
-        finally:
-            with _state_lock:
-                _state["telescope"]["arm_busy"] = False
-
-    threading.Thread(target=_do, daemon=True, name="arm-close").start()
-    return jsonify({"ok": True})
+    return _command_arm("close")
 
 
 @app.route("/api/telescope/site-time")

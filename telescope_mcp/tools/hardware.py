@@ -322,13 +322,20 @@ def register(server, agent: AgentClient) -> None:
 
     @server.tool()
     def node_arm_open() -> dict:
-        """Open the enclosure arm."""
+        """Open the enclosure arm.
+
+        Success means the command was accepted, not that the arm has finished
+        moving: read arm_state from node_status (1 closed, 2 moving, 3 open).
+        """
         require_non_production("open the enclosure")
         return agent.post("/api/arm/open", timeout=60.0)
 
     @server.tool()
     def node_arm_close() -> dict:
-        """Close the enclosure arm. Always allowed — this is the safe direction."""
+        """Close the enclosure arm. Always allowed — this is the safe direction.
+
+        Success means the command was accepted: confirm with node_status.
+        """
         return agent.post("/api/arm/close", timeout=60.0)
 
     @server.tool()
