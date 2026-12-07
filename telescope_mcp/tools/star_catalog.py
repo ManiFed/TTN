@@ -7,10 +7,10 @@ finding the right link and running an installer themselves.
 
 Four sizes are offered, matching what ASTAP itself publishes (density of
 stars per square degree, not a magnitude cutoff):
-  D05 (~140 MB) — sparse, only for very wide fields (0.6°+).
-  D20 (~435 MB) — a lighter general-purpose default.
-  D50 (~940 MB) — denser, for smaller fields of view.
-  D80 (~1.3 GB)  — needed for narrow-field / long focal length imaging.
+  D05 (~140 MB) — fields of 0.6° and up.
+  D20 (~435 MB) — 0.3° and up; the general-purpose default.
+  D50 (~940 MB) — 0.2° and up.
+  D80 (~1.3 GB) — 0.15° and up, for long focal lengths.
 
 Only macOS is automated end to end. ASTAP distributes the catalog as a
 platform installer (a .pkg on macOS), not a plain archive. Rather than
@@ -43,19 +43,15 @@ import xml.etree.ElementTree as _ET
 from pathlib import Path
 from urllib.parse import urlparse
 
+from src.astap_db import CATALOG_DIRS as _CATALOG_DIRS
+from src.astap_db import find_databases
+
 try:
     import certifi
     _SSL_CONTEXT = ssl.create_default_context(cafile=certifi.where())
 except ImportError:
     # certifi isn't installed — fall back to the platform's own trust store.
     _SSL_CONTEXT = ssl.create_default_context()
-
-#: Where ASTAP looks for its star database, in search order, per platform.
-#: Used only to detect whether a catalog is already present.
-_CATALOG_DIRS: dict[str, list[Path]] = {
-    "Darwin": [Path("/usr/local/opt/astap"), Path("/opt/astap")],
-    "Linux": [Path("/opt/astap"), Path("/usr/share/astap/data")],
-}
 
 #: Sourceforge redirect links — the same ones linked from hnsky.org/astap.htm.
 #: Update if hnsky.org reshuffles the star_databases folder.
@@ -83,10 +79,10 @@ _CATALOG_URLS: dict[str, dict[str, str]] = {
 }
 
 CATALOG_CHOICES = {
-    "d05": "~140 MB — sparse; only enough for very wide fields (0.6°+).",
-    "d20": "~435 MB — recommended default; lighter download, good for most setups.",
-    "d50": "~940 MB — denser, for smaller fields of view.",
-    "d80": "~1.3 GB — for narrow-field imaging (small FOV / long focal length).",
+    "d05": "~140 MB — sparsest; fields of 0.6° and up.",
+    "d20": "~435 MB — recommended default; fields of 0.3° and up.",
+    "d50": "~940 MB — denser; fields of 0.2° and up.",
+    "d80": "~1.3 GB — densest; fields of 0.15° and up (long focal length).",
 }
 
 #: D05 is the one size small enough to ship inside the macOS build itself —
@@ -353,4 +349,6 @@ def register(server) -> None:
         pointing-based WCS from telescope coordinates), but a real solve
         needs one of these installed. Use `install_star_catalog` to add one.
         """
-        return {"installed": catalog_installed(), "choices": CATALOG_CHOICES}
+        return {"installed": catalog_installed(),
+                "databases": [f.upper() for f in find_databases()[1]],
+                "choices": CATALOG_CHOICES}

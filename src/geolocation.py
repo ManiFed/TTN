@@ -96,6 +96,7 @@ def enrich_config_with_location(config: Dict[str, Any]) -> Dict[str, Any]:
     location = detect_location()
     if location:
         _apply(location["latitude"], location["longitude"])
+        config["observatory"]["site_source"] = "ip_geolocation"
         logger.info("Updated config with auto-detected location")
 
     return config

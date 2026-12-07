@@ -44,6 +44,7 @@ import json
 import logging
 import math
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -58,6 +59,7 @@ from astropy.time import Time
 from astropy.wcs import WCS, FITSFixedWarning
 import astropy.units as u
 from .solver_path import resolve_solver
+from .astap_db import coverage_warning, find_databases
 import warnings
 
 warnings.filterwarnings("ignore", category=FITSFixedWarning)
@@ -1230,7 +1232,7 @@ def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
         astap_msg = getattr(astap_res, "message", None) or "ASTAP failed"
 
     if astap_msg:
-        _LAST_WCS_ENSURE["astap_message"] = str(astap_msg)[:300]
+        _LAST_WCS_ENSURE["astap_message"] = str(astap_msg)[:600]
         # Surface timeouts distinctly so MCP/status is not just empty has_wcs
         # (issue #134 — Starfront T CrB ASTAP 90s timeout).
         if "timed out" in str(astap_msg).lower():
@@ -1617,10 +1619,72 @@ def _run_astap(fits_path: str, ra_deg: float, dec_deg: float,
                                    fov_deg=fov_deg)
 
 
+def _count_stars(fits_path: str) -> Optional[int]:
+    """Stars detectable in the frame, to tell a blank sky from a solver fault."""
+    try:
+        from astropy.stats import sigma_clipped_stats
+        from photutils.detection import DAOStarFinder
+
+        data = np.asarray(fits.getdata(fits_path, ignore_missing_simple=True), dtype=float)
+        while data.ndim > 2:
+            data = data[0]
+        _, median, std = sigma_clipped_stats(data, sigma=3.0)
+        if not std > 0:
+            return 0
+        found = DAOStarFinder(fwhm=4.0, threshold=5.0 * std)(data - median)
+        return 0 if found is None else len(found)
+    except Exception as exc:
+        logger.debug("Star count for solve diagnostics failed: %s", exc)
+        return None
+
+
 def _run_astap_unlocked(fits_path: str, ra_deg: float, dec_deg: float,
                         astap_path: str, search_radius: float,
                         fov_deg: Optional[float] = None) -> AstapResult:
-    """ASTAP CLI call proper; callers go through ``_run_astap``."""
+    """ASTAP solve with one retry and a diagnosable failure message."""
+    if fov_deg is not None and not 0.05 <= float(fov_deg) <= 30.0:
+        fov_deg = None
+    db_dir, families = find_databases()
+    warning = coverage_warning(families, fov_deg)
+    if warning:
+        logger.warning("ASTAP: %s", warning)
+
+    def attempt(radius: float, fov: Optional[float]):
+        return _invoke_astap(fits_path, ra_deg, dec_deg, astap_path, radius, fov, db_dir)
+
+    tried = [(float(search_radius), fov_deg)]
+    result, no_solution = attempt(*tried[0])
+    # One retry, only when ASTAP ran and found nothing. A wrong plate scale is
+    # the likely cause if we gave one (let ASTAP search for it); otherwise the
+    # pointing hint is. Timeouts are not retried: either change is only slower.
+    if no_solution:
+        if fov_deg is not None:
+            tried.append((float(search_radius), 0.0))
+        elif float(search_radius) < 30.0:
+            tried.append((min(float(search_radius) * 3.0, 30.0), None))
+        if len(tried) > 1:
+            logger.warning("ASTAP found no solution — retrying with -r %g -fov %s",
+                           tried[1][0], "auto" if tried[1][1] == 0.0 else "default")
+            result, _ = attempt(*tried[1])
+    if result.ok:
+        return result
+
+    stars = _count_stars(fits_path)
+    attempts = ", ".join(
+        f"-r {r:g} -fov {'default' if f is None else 'auto' if f == 0 else f'{f:.3f}'}"
+        for r, f in tried)
+    context = (f"stars={'unknown' if stars is None else stars}, "
+               f"db={'+'.join(f.upper() for f in families) or 'not detected'}, "
+               f"tried {attempts}")
+    message = f"{result.message} [{context}]" + (f" {warning}" if warning else "")
+    logger.error("Plate solve failed: %s", message)
+    return AstapResult(False, message)
+
+
+def _invoke_astap(fits_path: str, ra_deg: float, dec_deg: float,
+                  astap_path: str, search_radius: float,
+                  fov_deg: Optional[float], db_dir) -> tuple[AstapResult, bool]:
+    """One ASTAP CLI call: (result, whether it ran and found no solution)."""
     # ASTAP takes RA in decimal hours, SPD (South Polar Distance) in degrees
     ra_hours = ra_deg / 15.0
     spd      = 90.0 + dec_deg   # SPD = 90 + dec
@@ -1638,8 +1702,10 @@ def _run_astap_unlocked(fits_path: str, ra_deg: float, dec_deg: float,
     # Seestar FITS carries no FOCALLEN/XPIXSZ, so ASTAP's auto field-of-view
     # (-fov 0) has nothing to work from and can fail or crawl. When the caller
     # knows the plate scale, pass the image-height FOV explicitly.
-    if fov_deg is not None and 0.05 <= float(fov_deg) <= 30.0:
+    if fov_deg is not None:
         cmd += ["-fov", f"{float(fov_deg):.4f}"]
+    if db_dir is not None:
+        cmd += ["-d", str(db_dir)]
     try:
         # A hard timeout is essential here: this call runs inside the
         # auto-centering background thread (src/dashboard.py
@@ -1650,13 +1716,23 @@ def _run_astap_unlocked(fits_path: str, ra_deg: float, dec_deg: float,
         )
         if result.returncode == 0:
             logger.info("ASTAP plate solve succeeded")
-            return AstapResult(True)
+            return AstapResult(True), False
         else:
-            detail = (result.stderr or result.stdout or "").strip()[:300]
+            output = (result.stderr or result.stdout or "").strip()
+            if "access violation" in output.lower():
+                message = ("ASTAP crashed with an access violation; reinstall "
+                           "NodeAgent or point photometry.astap_path at astap_cli")
+                logger.error(message)
+                return AstapResult(False, message), False
+            # Keep ASTAP's verdict lines, not its search-progress log. The
+            # verdict can share a line with the progress ticks.
+            verdicts = re.findall(
+                r"Only \d+ stars[^\n]*|No solution found![^\n]*|Error[^\n]*", output)
+            detail = " ".join(dict.fromkeys(verdicts))[:150] or output[-150:]
             logger.error("ASTAP failed (rc=%d): %s", result.returncode, detail)
             message = f"ASTAP failed (rc={result.returncode}): {detail}" if detail \
                 else f"ASTAP failed (rc={result.returncode})"
-            return AstapResult(False, message)
+            return AstapResult(False, message), result.returncode == 1
     except FileNotFoundError:
         message = (
             f"ASTAP not found at '{astap_path}'. Download from "
@@ -1664,15 +1740,16 @@ def _run_astap_unlocked(fits_path: str, ra_deg: float, dec_deg: float,
             "in config.yaml"
         )
         logger.error(message)
-        return AstapResult(False, message)
+        return AstapResult(False, message), False
     except subprocess.TimeoutExpired:
-        message = "ASTAP timed out after 90 s"
+        message = ("ASTAP timed out after 90 s (if an ASTAP error dialog is open, "
+                   "the solver crashed)")
         logger.error(message)
-        return AstapResult(False, message)
+        return AstapResult(False, message), False
     except Exception as exc:
         message = f"ASTAP error: {exc}"
         logger.error(message)
-        return AstapResult(False, message)
+        return AstapResult(False, message), False
 
 
 # ── Step 3 helpers: FWHM estimation ───────────────────────────────────────────

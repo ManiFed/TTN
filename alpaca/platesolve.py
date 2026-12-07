@@ -406,16 +406,19 @@ def solve_image_array(
             ok = _run_astrometry_net(tmp_path, ra_deg, dec_deg,
                                      solver_path, search_radius, pixel_scale)
         else:
+            # Same -fov hint the photometry path passes (issue #207).
+            hint = ({"fov_deg": data.shape[0] * float(pixel_scale) / 3600.0}
+                    if pixel_scale else {})
             # Centering is interactive: it jumps any queued photometry solve
             # even when called from the photometry worker (SNR-collapse
             # recenter) — Starfront 2026-09-26 Error 1279 under backlog.
             if astap_priority is not None:
                 with astap_priority(ASTAP_INTERACTIVE):
                     astap_result = _run_astap(tmp_path, ra_deg, dec_deg,
-                                              solver_path, search_radius)
+                                              solver_path, search_radius, **hint)
             else:
                 astap_result = _run_astap(tmp_path, ra_deg, dec_deg,
-                                          solver_path, search_radius)
+                                          solver_path, search_radius, **hint)
             ok = bool(astap_result)
             if not ok:
                 _LAST_SOLVE_ERROR = getattr(astap_result, "message", None)

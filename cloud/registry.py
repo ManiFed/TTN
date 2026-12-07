@@ -466,6 +466,22 @@ def heartbeat(node_id: str, conditions: Optional[dict] = None, *,
     (tx or db).execute(sql, tuple(params))
 
 
+def update_location(node_id: str, site: dict) -> dict:
+    """Replace a node's fixed coordinates, leaving everything else alone."""
+    try:
+        lat = float(site["latitude"])
+        lon = float(site["longitude"])
+        elev = float(site["elevation"])
+    except (KeyError, TypeError, ValueError):
+        return {"ok": False, "error": "latitude, longitude and elevation required"}
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180 and -430 <= elev <= 9000) \
+            or (lat == 0 and lon == 0):
+        return {"ok": False, "error": "coordinates out of range"}
+    db.execute("UPDATE nodes SET latitude = %s, longitude = %s, elevation = %s "
+               "WHERE node_id = %s", (lat, lon, elev, node_id))
+    return {"ok": True}
+
+
 def update_characterization(node_id: str, report: dict) -> dict:
     """Apply a node's self-measured optics to its capability columns.
 

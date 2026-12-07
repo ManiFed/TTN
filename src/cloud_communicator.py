@@ -534,12 +534,16 @@ class CloudCommunicator:
             lon = float(observer["longitude"])
         except (TypeError, ValueError, KeyError):
             return
-        current = (round(lat, 4), round(lon, 4))
+        session = bool(observer.get("session"))
+        current = (round(lat, 4), round(lon, 4), session)
         if current == self._last_observer:
             return
         self._last_observer = current
         try:
-            self._on_location(lat, lon)
+            if session:
+                self._on_location(lat, lon, session=True)
+            else:
+                self._on_location(lat, lon)
         except Exception as exc:
             logger.debug("on_location callback failed: %s", exc)
 
@@ -1155,6 +1159,20 @@ class CloudCommunicator:
                              headers=headers, timeout=60)
         if resp.status_code != 200:
             raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+
+    def update_location(self, lat: float, lon: float, elevation: float) -> bool:
+        """Tell the registry the node's corrected fixed site, so scheduling
+        and the heartbeat's observer stop using the old one."""
+        site = {"latitude": lat, "longitude": lon, "elevation": elevation}
+        self._config.setdefault("observatory", {}).update(site)
+        if not (self._node_id and self._api_key):
+            return False
+        try:
+            self._post("/api/v1/nodes/location", site)
+            return True
+        except Exception as exc:
+            logger.warning("Location update failed: %s", exc)
+            return False
 
     def submit_characterization(self, report: dict) -> bool:
         """Report measured optics (pixel scale, FOV, FWHM, limiting mag) to
