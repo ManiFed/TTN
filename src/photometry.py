@@ -139,6 +139,13 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
         logger.error("Cannot open FITS %s: %s", fits_path, exc)
         return None, _rejection("load", "fits_unreadable", str(exc), fits_path)
 
+    # The frame's own FILTER header (schedule item or selected wheel slot)
+    # outranks the node-wide default, so a filter change is never reported
+    # under the configured band.
+    hdr_filter = str(header.get("FILTER") or "").strip()
+    if hdr_filter:
+        filter_name = hdr_filter[:8]
+
     if data is None or data.size == 0:
         logger.error("FITS file has no image data: %s", fits_path)
         return None, _rejection("load", "no_image_data",

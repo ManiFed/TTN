@@ -6,6 +6,18 @@ import hashlib
 import json
 
 
+def with_filter(config: dict, filter_name: str | None) -> dict:
+    """Copy of ``config`` whose photometry block names the filter a frame was
+    actually shot through (its FITS ``FILTER``), not the node-wide default."""
+    name = str(filter_name or "").strip()
+    if not name:
+        return config
+    phot = dict(config.get("photometry") or {})
+    phot["filter_name"] = name
+    phot["filter_id"] = name
+    return {**config, "photometry": phot}
+
+
 def response_descriptor(config: dict, node_id: str = "") -> dict:
     """Return the auditable fields that define one instrumental response."""
     phot = config.get("photometry") or {}

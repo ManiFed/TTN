@@ -1542,6 +1542,9 @@ def _capture_image(fits_path: Optional[str] = None,
         with _sched_lock:
             filter_name = (str(_sched_state.get("current_filter") or "")
                            if _sched_state.get("running") else "")
+        if not filter_name:
+            with _state_lock:
+                filter_name = str(_state["filterwheel"].get("name") or "")
         from src.telescope_specs import camera_number
         _record_blank_frame(
             inspect_frame(arr_raw, exposure_s=exp_dur,
@@ -2196,12 +2199,13 @@ def _run_survey_only(fits_path: str, cfg: dict) -> None:
                 len(sources), result.get("fits_file"))
     if _cloud is not None and sources:
         from src.calibration_identity import (response_descriptor, response_family,
-                                              response_fingerprint)
+                                              response_fingerprint, with_filter)
+        fcfg = with_filter(cfg, result.get("filter"))
         result["response_fingerprint"] = response_fingerprint(
-            cfg, str(getattr(_cloud, "_node_id", "") or ""))
-        result["response_family"] = response_family(cfg)
+            fcfg, str(getattr(_cloud, "_node_id", "") or ""))
+        result["response_family"] = response_family(fcfg)
         result["response_descriptor"] = response_descriptor(
-            cfg, str(getattr(_cloud, "_node_id", "") or ""))
+            fcfg, str(getattr(_cloud, "_node_id", "") or ""))
         result["gain"] = (cfg.get("photometry") or {}).get("gain")
         result["binning"] = (cfg.get("camera") or {}).get("binning", 1)
         result["_raw_fits_path"] = str(fits_path)
@@ -2372,9 +2376,10 @@ def _run_photometry_bg(fits_path: str, target_name: str | None = None,
                 if _cloud is not None and sub.get("file_path"):
                     _cloud.upload_aavso_txt(sub["file_path"])
             if _cloud is not None:
-                from src.calibration_identity import response_fingerprint
+                from src.calibration_identity import response_fingerprint, with_filter
+                fcfg = with_filter(cfg, result.get("filter"))
                 result["response_fingerprint"] = response_fingerprint(
-                    cfg, str(getattr(_cloud, "_node_id", "") or ""))
+                    fcfg, str(getattr(_cloud, "_node_id", "") or ""))
                 _cloud.submit_measurement(
                     result, conditions=_cloud_conditions(), fits_path=fits_path)
                 if survey_sources:
@@ -2394,10 +2399,10 @@ def _run_photometry_bg(fits_path: str, target_name: str | None = None,
                             "processing_mode": "survey",
                             "_raw_fits_path": str(fits_path),
                             "response_fingerprint": response_fingerprint(
-                                cfg, str(getattr(_cloud, "_node_id", "") or "")),
-                            "response_family": response_family(cfg),
+                                fcfg, str(getattr(_cloud, "_node_id", "") or "")),
+                            "response_family": response_family(fcfg),
                             "response_descriptor": response_descriptor(
-                                cfg, str(getattr(_cloud, "_node_id", "") or "")),
+                                fcfg, str(getattr(_cloud, "_node_id", "") or "")),
                             "gain": (cfg.get("photometry") or {}).get("gain"),
                             "binning": (cfg.get("camera") or {}).get("binning", 1),
                         },

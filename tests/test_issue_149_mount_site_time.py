@@ -234,10 +234,12 @@ class DashboardWiringTest(unittest.TestCase):
                "devices": {"telescope": {"enabled": True, "device_number": 0}}}
         with patch.object(dash, "_load_config", return_value=cfg), \
              patch.object(dash, "Telescope", return_value=self.tel), \
+             patch.object(dash, "Focuser", return_value=MagicMock()), \
+             patch.object(dash, "FilterWheel", return_value=MagicMock()), \
              patch.object(dash, "_safety_mgr", None), \
              patch("alpaca.discovery._fetch_device_info", return_value={}), \
              patch.object(dash, "_tel", None), patch.object(dash, "_cam", None), \
-             patch.object(dash, "_foc", None), patch.object(dash, "_cover", None):
+             patch.object(dash, "_foc", None), patch.object(dash, "_wheel", None), patch.object(dash, "_cover", None):
             try:
                 dash._do_connect("172.22.6.32", 32323)
             except Exception:
