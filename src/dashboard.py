@@ -2592,6 +2592,14 @@ def _cloud_disconnect_tick() -> None:
         threading.Thread(target=_park, daemon=True, name="cloud-disco-park").start()
 
 
+# Set (per thread) while an operator-initiated resync/run is re-delivering the
+# cloud plan, so ``_on_cloud_plan`` starts it even when ``cloud.auto_run_plans``
+# is off. ``auto_run_plans`` only gates *unattended* start on plan arrival; an
+# explicit "run tonight's schedule now" (MCP ``node_schedule_run`` /
+# ``/api/schedule/resync``, ``tonight_accept``) must not be silently ignored.
+_manual_plan_start = threading.local()
+
+
 def _on_cloud_plan(items: list, contingencies: Optional[dict] = None) -> None:
     """A new observation plan arrived from the cloud.  Validate it with the
     same gate as /api/schedule/run; execute it only when auto_run_plans is on
@@ -2656,7 +2664,9 @@ def _on_cloud_plan(items: list, contingencies: Optional[dict] = None) -> None:
                          detail={"items": len(valid), "reason": str(reason)[:200]})
         return
     cfg = _load_config()
-    if not cfg.get("cloud", {}).get("auto_run_plans", True):
+    manual_start = bool(getattr(_manual_plan_start, "active", False))
+    if (not manual_start
+            and not cfg.get("cloud", {}).get("auto_run_plans", True)):
         logger.warning("Cloud plan received (%d items) — auto_run_plans is off, "
                         "node will NOT observe until this is enabled or the "
                         "plan is started manually from the dashboard", len(valid))
@@ -7807,26 +7817,47 @@ def _resync_schedule_from_cloud() -> tuple[dict, int]:
     blocked = _aavso_research_block_reason("cloud")
     if blocked:
         return {"ok": False, "error": blocked, "aavso_ready": False}, 409
+    _manual_plan_start.active = True
     try:
         result = _cloud.force_redeliver_current_plan()
     except Exception:
         logger.exception("schedule resync failed")
         return {"ok": False, "error": "Internal error while resyncing schedule"}, 500
-    with _sched_lock:
-        running = bool(_sched_state.get("running"))
-        total = int(_sched_state.get("total") or 0)
-        phase = _sched_state.get("current_phase", "")
+    finally:
+        _manual_plan_start.active = False
+    # The runner thread is started asynchronously by the plan callback; give it
+    # a moment to publish its state before judging whether anything started.
+    running, total, phase, sched_err = False, 0, "", None
+    for _ in range(30):
+        with _sched_lock:
+            running = bool(_sched_state.get("running"))
+            total = int(_sched_state.get("total") or 0)
+            phase = _sched_state.get("current_phase", "")
+            sched_err = _sched_state.get("error")
+        if running or (total > 0 and not sched_err):
+            break
+        time.sleep(0.1)
     result = dict(result or {})
     result["schedule_running"] = running
     result["schedule_total"] = total
     result["schedule_phase"] = phase
-    result["ok"] = bool(result.get("ok", True)) and (running or total > 0
-                      or int(result.get("plan_items") or 0) > 0)
-    if not result["ok"] and "error" not in result:
-        result["error"] = (
-            "Cloud plan redelivery did not start a local schedule "
-            "(empty plan or auto_run_plans off)"
-        )
+    plan_items = int(result.get("plan_items") or 0)
+    # ``ok`` means a local schedule actually exists. A non-empty cloud plan that
+    # was merely *received* is not success: it can be deferred (stand-down,
+    # AAVSO preflight, validator reject) and the node then observes nothing.
+    started = running or (total > 0 and not sched_err
+                          and phase != "blocked_aavso")
+    result["ok"] = bool(result.get("ok", True)) and started
+    if not result["ok"]:
+        if "error" not in result:
+            if plan_items <= 0:
+                result["error"] = "Cloud has no plan items for this node tonight"
+            else:
+                result["error"] = (
+                    f"Cloud plan ({plan_items} items) was redelivered but no "
+                    "local schedule started — check node_logs for the reason "
+                    "(stand-down, AAVSO preflight, or plan rejected)"
+                )
         return result, 409
     logger.info("Schedule resync from cloud: plan_items=%s running=%s total=%s",
                 result.get("plan_items"), running, total)
