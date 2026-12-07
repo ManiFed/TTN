@@ -101,6 +101,47 @@ def _step(name: str, ok: bool, detail: str = "", **extra) -> dict:
     return out
 
 
+def _addr(srv: dict) -> tuple:
+    return (str(srv.get("address") or srv.get("host") or ""),
+            int(srv.get("port") or 0))
+
+
+def _trusted_target(servers: list, default_server) -> dict | None:
+    """The one telescope we may connect to without asking, else None.
+
+    A broadcast on the LAN answers for every telescope on it, including a
+    neighbour's or a school's. Finding one proves nothing about who owns it, so
+    discovery alone never picks. The exception is the telescope this computer
+    was already connected to: that one is the member's own.
+    """
+    if isinstance(default_server, dict):
+        for srv in servers:
+            if _addr(srv) == _addr(default_server):
+                return srv
+    return None
+
+
+def _needs_confirmation(steps: list, servers: list) -> dict:
+    return {
+        "connected": False,
+        "needs_confirmation": True,
+        "steps": steps,
+        "telescopes_found": servers,
+        "detail": (
+            "Found a telescope on this network, but there is no way to tell "
+            "whether it is theirs. On a shared network (a school, a club, an "
+            "apartment building) it may belong to someone else, and connecting "
+            "to it would take over that person's telescope.\n\n"
+            "Do NOT connect to it yet. Ask the member to check that their own "
+            "telescope is powered on and in Station Mode, and to confirm the "
+            "address below is theirs (the telescope's own app shows its IP "
+            "address). If it is not, the telescope is probably still in Access "
+            "Point mode (see `network_help`). Only when they say it is theirs, "
+            "call this tool again with that `host` and `port`."),
+        "next_step": "confirm_with_member",
+    }
+
+
 def register(server, agent: AgentClient, client: CloudClient) -> None:
 
     @server.tool()
@@ -126,7 +167,10 @@ def register(server, agent: AgentClient, client: CloudClient) -> None:
         second node for a computer that already has one orphans the first
         along with every observation it has ever made.
 
-        Give `host` and `port` to skip discovery when the telescope is known.
+        Discovery alone never connects: the network may hold someone else's
+        telescope. Unless it finds the one this computer already used, it
+        returns the candidates for the member to confirm, then call again with
+        that `host` and `port`.
         No sign-in is needed: an unlinked telescope gets a guest account.
         `sign_in` is only for somebody who already has an email account.
         """
@@ -179,10 +223,12 @@ def register(server, agent: AgentClient, client: CloudClient) -> None:
                             "The telescope is in Access Point mode, so it is on "
                             "its own network rather than yours."),
                         "checks": NETWORK_CHECKS}
-            target = servers[0]
             steps.append(_step("discover", True,
                                f"Found {len(servers)} telescope(s).",
-                               chosen=target, all_found=servers))
+                               all_found=servers))
+            target = _trusted_target(servers, (found or {}).get("default_server"))
+            if target is None:
+                return _needs_confirmation(steps, servers)
 
         # 2. Point the agent at it.
         try:
@@ -454,10 +500,12 @@ def register_standalone(server, agent: AgentClient) -> None:
                             "The telescope is in Access Point mode, so it is on "
                             "its own network rather than yours."),
                         "checks": NETWORK_CHECKS}
-            target = servers[0]
             steps.append(_step("discover", True,
                                f"Found {len(servers)} telescope(s).",
-                               chosen=target, all_found=servers))
+                               all_found=servers))
+            target = _trusted_target(servers, (found or {}).get("default_server"))
+            if target is None:
+                return _needs_confirmation(steps, servers)
 
         try:
             # Same discover_servers() key mismatch as the member flow above:

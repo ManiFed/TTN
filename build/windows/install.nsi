@@ -34,7 +34,7 @@ ShowUnInstDetails show
 !include "LogicLib.nsh"
 
 !define MUI_ABORTWARNING
-!define MUI_ICON   "..\..\build\icon.ico"
+!define MUI_ICON   "..\..\build\icon-setup.ico"
 !define MUI_UNICON "..\..\build\icon.ico"
 
 ; Installer pages
