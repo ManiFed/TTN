@@ -4289,8 +4289,9 @@ def _emit_heartbeat() -> None:
     logger.info("Heartbeat — all systems nominal | %s", " | ".join(parts))
 
 
-_SLEW_START_GRACE_S = 2.0
-_slew_started_mono: float = 0.0
+# Incremented each time a slew is accepted.  A status read that began under an
+# older generation may predate the slew, so it cannot clear slewing (#208).
+_slew_gen: int = 0
 
 
 def _utc_now_iso() -> str:
@@ -4301,14 +4302,14 @@ def _mark_slew_started() -> None:
     """Report slewing=true as soon as a slew is accepted (issue #208).
 
     The poller only refreshes once a second, so without this the status can
-    say slewing=false right after a slew call returns.  The poller keeps the
-    flag set for a short grace window in case its read was in flight.
+    say slewing=false right after a slew call returns.  updated_at is left
+    alone: no device read happened, so ra/dec keep their true age.  Reads that
+    began before this call are rejected via the slew generation counter.
     """
-    global _slew_started_mono
+    global _slew_gen
     with _state_lock:
-        _slew_started_mono = time.monotonic()
+        _slew_gen += 1
         _state["telescope"]["slewing"] = True
-        _state["telescope"]["updated_at"] = _utc_now_iso()
 
 
 def _add_telescope_age(snapshot: dict) -> None:
@@ -4332,6 +4333,8 @@ def _refresh_telescope_state() -> None:
     with _state_lock:
         if not _state["telescope"]["enabled"]:
             return
+    with _state_lock:
+        gen = _slew_gen
     try:
         ra = float(_tel.ra())
         dec = float(_tel.dec())
@@ -4342,8 +4345,8 @@ def _refresh_telescope_state() -> None:
         logger.warning("Fresh telescope read failed; serving cached state: %s", exc)
         return
     with _state_lock:
-        if not slewing and time.monotonic() - _slew_started_mono < _SLEW_START_GRACE_S:
-            slewing = True
+        if not slewing and gen != _slew_gen:
+            slewing = True  # read began before the slew was accepted
         _state["telescope"].update(
             connected=True, error=None, ra=ra, dec=dec, slewing=slewing,
             parked=parked, tracking=tracking, updated_at=_utc_now_iso(),
@@ -4361,6 +4364,8 @@ def _poll_loop() -> None:
             cam_enabled = _state["camera"]["enabled"]
 
         if tel_enabled and _tel is not None:
+            with _state_lock:
+                read_gen = _slew_gen
             try:
                 # Coerce to float here rather than storing the raw device
                 # response: a malformed/non-numeric reply (firmware hiccup,
@@ -4376,9 +4381,8 @@ def _poll_loop() -> None:
                 tracking = bool(_tel.is_tracking())
                 arm_state = _read_arm_state()
                 with _state_lock:
-                    if (not slewing and time.monotonic() - _slew_started_mono
-                            < _SLEW_START_GRACE_S):
-                        slewing = True  # slew just accepted; read may predate it (#208)
+                    if not slewing and read_gen != _slew_gen:
+                        slewing = True  # read began before a slew was accepted (#208)
                     _state["telescope"].update(
                         connected=True, error=None, ra=ra, dec=dec,
                         slewing=slewing, parked=parked, tracking=tracking,
