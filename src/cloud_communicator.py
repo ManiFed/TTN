@@ -1165,6 +1165,8 @@ class CloudCommunicator:
             "idempotency_key": hashlib.sha256(json.dumps(
                 event, sort_keys=True, separators=(",", ":"), default=str
             ).encode()).hexdigest(),
+            # Stamped now so a queued-then-flushed event keeps its real time.
+            "occurred_at": datetime.now(timezone.utc).isoformat(),
         }
         if not (self._node_id and self._api_key):
             self._outbox.enqueue("telemetry", payload, priority=20)

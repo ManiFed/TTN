@@ -172,5 +172,73 @@ class CheckTest(unittest.TestCase):
         self.assertTrue(any("INSERT INTO notifications" in s for s, _ in fake.executed))
 
 
+
+class LiveIncidentTest(unittest.TestCase):
+    """The Seestar drops off mid-night: tell the owner then, not next morning."""
+
+    def setUp(self):
+        self.now = find_dusk() + timedelta(hours=2)
+        self.node = {"node_id": "node_1", "city": "Larchmont", "latitude": LAT,
+                     "longitude": LON, "utc_offset_hours": -5, "last_conditions": "{}"}
+        self.members = [{"user_id": "u1", "email": "pat@example.com",
+                         "notification_email": 1}]
+        self.fake = _Db(self.node, self.members)
+
+    def report(self, kind="telescope_unreachable", opted_out=()):
+        fake = self.fake
+
+        def log(nid, k, **kw):
+            fake.incidents.add((nid, kw["idempotency_key"]))
+
+        with patch.object(readiness, "db", fake), \
+             patch.object(nightly, "_now", return_value=self.now), \
+             patch("cloud.registry.opted_out_nights", return_value=set(opted_out)), \
+             patch("cloud.incidents.log", side_effect=log), \
+             patch("cloud.mailer.send") as mail, \
+             patch("cloud.ops_alerts.send") as ops:
+            told = readiness.on_node_incident(self.node, kind, {}, now=self.now)
+        return told, mail, ops
+
+    def test_dropout_at_night_tells_owner_once(self):
+        told, mail, ops = self.report()
+        self.assertTrue(told)
+        self.assertIn("dropped off", mail.call_args.args[1])
+        self.assertIn("telescope_unreachable", ops.call_args.args[0])
+        self.now += timedelta(hours=1)
+        told2, mail2, _ = self.report()
+        self.assertFalse(told2)
+        mail2.assert_not_called()
+
+    def test_stale_queued_incident_is_not_alerted(self):
+        with patch.object(readiness, "db", self.fake), \
+             patch("cloud.mailer.send") as mail:
+            told = readiness.on_node_incident(
+                self.node, "telescope_unreachable", {}, now=self.now,
+                occurred_at=self.now - timedelta(hours=20))
+        self.assertFalse(told)
+        mail.assert_not_called()
+
+    def test_alert_bookkeeping_has_no_scheduler_penalty(self):
+        from cloud import incidents
+        self.assertEqual(
+            incidents.classify("owner_told_live")["attribution"], "system")
+
+    def test_sleep_is_a_separate_problem(self):
+        self.report()
+        told, mail, _ = self.report("host_slept")
+        self.assertTrue(told)
+        self.assertIn("sleep", mail.call_args.args[1])
+
+    def test_daytime_and_routine_incidents_stay_quiet(self):
+        self.assertFalse(self.report("slew_failed")[0])
+        self.now = datetime(2026, 12, 4, 17, 0, tzinfo=timezone.utc)
+        told, mail, _ = self.report()
+        self.assertFalse(told)
+        mail.assert_not_called()
+
+    def test_stood_down_night_stays_quiet(self):
+        self.assertFalse(self.report(opted_out={"2026-12-04"})[0])
+
+
 if __name__ == "__main__":
     unittest.main()

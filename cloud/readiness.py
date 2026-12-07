@@ -50,7 +50,22 @@ _PROBLEMS = {
         "Your telescope's computer is almost out of space",
         "There isn't enough free disk space to save tonight's images. Free up "
         "a few gigabytes (emptying the Trash often does it)."),
+    # Mid-night, from the node's own incident reports.
+    "telescope_unreachable": (
+        "Your Seestar dropped off the network",
+        "Your telescope stopped answering partway through tonight. Check that "
+        "the Seestar is still on and on your home Wi-Fi. If its own app shows "
+        "it connected, restart it from the Seestar app (Settings, then "
+        "Restart); the night's observing picks up again by itself."),
+    "host_slept": (
+        "Your telescope's computer went to sleep",
+        "The computer running your telescope fell asleep tonight, which pauses "
+        "observing. Keep it plugged in, and open the Telescope Net app once "
+        "to turn sleep prevention back on."),
 }
+
+#: Node incidents worth waking the owner for while the night can be saved.
+LIVE_INCIDENTS = ("telescope_unreachable", "host_slept")
 
 
 def _now() -> datetime:
@@ -69,6 +84,13 @@ def _site(node: dict) -> tuple[float, float]:
     if node.get("portable") and node.get("session_lat") not in (None, 0, 0.0):
         return float(node["session_lat"]), float(node["session_lon"])
     return float(node.get("latitude") or 0.0), float(node.get("longitude") or 0.0)
+
+
+def _threshold(node: dict, conditions: dict | None = None) -> float:
+    if conditions is None:
+        conditions = db.loads(node.get("last_conditions"), {}) or {}
+    value = conditions.get("dawn_threshold")
+    return float(value) if isinstance(value, (int, float)) else DEFAULT_THRESHOLD_DEG
 
 
 def is_pre_dusk(lat: float, lon: float, threshold_deg: float,
@@ -134,9 +156,7 @@ def check(config: dict | None = None, now: datetime | None = None) -> int:
             if registry.effective_status(node) != "active":
                 continue
             conditions = db.loads(node.get("last_conditions"), {}) or {}
-            threshold = conditions.get("dawn_threshold")
-            threshold = (float(threshold) if isinstance(threshold, (int, float))
-                         else DEFAULT_THRESHOLD_DEG)
+            threshold = _threshold(node, conditions)
             lat, lon = _site(node)
             if (lat, lon) == (0.0, 0.0) or not is_pre_dusk(lat, lon, threshold, now):
                 continue
@@ -164,3 +184,50 @@ def check(config: dict | None = None, now: datetime | None = None) -> int:
         except Exception:
             logger.exception("Readiness check failed for %s", node.get("node_id"))
     return warned
+
+
+LIVE_MAX_AGE_S = 30 * 60
+
+
+def on_node_incident(node: dict, incident_type: str,
+                     config: dict | None = None, now: datetime | None = None,
+                     occurred_at: datetime | None = None) -> bool:
+    """Tell the owner now about a problem they can fix tonight.
+
+    Called as the node reports an incident. At most once per kind per night,
+    and never for a night the member stood down. Returns True if they were told.
+    """
+    if incident_type not in LIVE_INCIDENTS:
+        return False
+    from cloud import incidents, nightly, ops_alerts, registry
+
+    now = now or _now()
+    try:
+        # A queued report delivered late is history, not tonight's problem.
+        if occurred_at is not None and (
+                now - occurred_at).total_seconds() > LIVE_MAX_AGE_S:
+            return False
+        nid = node["node_id"]
+        lat, lon = _site(node)
+        if (lat, lon) == (0.0, 0.0) or _solar_elevation(
+                lat, lon, now.timestamp()) >= _threshold(node):
+            return False  # daytime: nothing to save, the morning report covers it
+        night = nightly.tonight_date(node)
+        if night in registry.opted_out_nights(nid, node, window_days=2):
+            return False
+        key = f"told:{incident_type}:{night}"
+        if db.query_one(
+            "SELECT 1 AS x FROM reliability_incidents"
+            " WHERE node_id = %s AND idempotency_key = %s", (nid, key)):
+            return False
+        incidents.log(nid, "owner_told_live", severity="info",
+                      detail={"night": night, "problem": incident_type},
+                      idempotency_key=key)
+        n_members = _notify_owners(nid, night, incident_type)
+        name = nid + (f" ({node['city']})" if node.get("city") else "")
+        ops_alerts.send(f"🟠 {name}: {incident_type} during the night ({night}); "
+                        f"told {n_members} owner(s).", config)
+        return True
+    except Exception:
+        logger.exception("Live owner alert failed for %s", node.get("node_id"))
+        return False
