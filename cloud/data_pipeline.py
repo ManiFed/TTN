@@ -17,7 +17,6 @@ compare against) are submitted after a configurable hold-back window.
 import json
 import logging
 import math
-import re
 import statistics
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -27,11 +26,12 @@ import psycopg2.errors
 from werkzeug.utils import secure_filename
 
 from cloud import db, incidents
+from src import aavso_webobs
 from src.shared_models import Measurement
 
 logger = logging.getLogger("cloud.data_pipeline")
 
-_WEBOBS_URL = "https://www.aavso.org/apps/webobs/submit/"
+_WEBOBS_URL = aavso_webobs.SUBMIT_URL
 _SOFTWARE_ID = "The Telescope Net Cloud v1"
 
 # Two measurements are "co-temporal" for cross-validation within this window
@@ -437,7 +437,8 @@ def submit_pending_batch(config: dict) -> dict:
     else:
         status, accepted, rejected, message, response_path = _post_batch(
             text, aavso_cfg.get("username", ""), aavso_cfg.get("password", ""),
-            aavso_cfg.get("submit_url", _WEBOBS_URL), file_path=file_path)
+            aavso_cfg.get("submit_url", _WEBOBS_URL),
+            aavso_cfg=aavso_cfg, file_path=file_path)
 
     # dry_run never POSTs, so these measurements must stay pending -- marking
     # them submitted here would permanently exclude them once dry_run is
@@ -538,66 +539,52 @@ def _format_batch(rows: list, observer_code: str, aavso_cfg: dict) -> str:
 
 
 def _post_batch(text: str, username: str, password: str, url: str,
-                file_path: Path | None = None) -> tuple:
-    """POST a batch to WebObs.
+                aavso_cfg: dict = None, file_path: Path | None = None) -> tuple:
+    """Upload a batch through WebObs 2.0.
 
     Returns (status, accepted, rejected, message, response_path) — response_path
-    is the file the raw WebObs response body was persisted to (mirroring the
-    node's ``*_response.txt``), or None when there was no response to save
-    (credentials missing, request exception) or the save itself failed.
-    """
-    if not username or not password:
-        return "skipped", 0, 0, "aavso credentials not configured", None
-    try:
-        import requests
-        resp = requests.post(url, data={
-            "ftype": "EXTENDED", "fdata": text,
-            "login": username, "password": password,
-        }, timeout=60)
-    except Exception as exc:
-        logger.error("WebObs batch POST failed: %s", exc)
-        return "error", 0, 0, f"POST failed: {exc}", None
+    is the file the raw response body was persisted to (mirroring the node's
+    ``*_response.txt``), or None when there was no response to save (no
+    credentials, request exception) or the save itself failed.
 
-    content_type = (resp.headers.get("Content-Type") or "")[:120]
+    The transport is the same session-based submitter the node uses
+    (``aavso_webobs``): WebObs 1.0's form endpoint was retired on 2025-06-06 and
+    the documented API is read-only, so the batch goes in through the
+    authenticated submission page.
+    """
+    cfg = dict(aavso_cfg or {})
+    cfg.setdefault("username", username)
+    cfg.setdefault("password", password)
+    if url:
+        cfg.setdefault("submit_url", url)
+    if not any((cfg.get("username"), cfg.get("password"), cfg.get("session_cookie"))):
+        return "skipped", 0, 0, "aavso credentials not configured", None
+
+    logger.info("Uploading AAVSO batch to WebObs 2.0: %s",
+                cfg.get("submit_url") or _WEBOBS_URL)
+    result = aavso_webobs.submit(text, "aavso_batch.txt", cfg)
+
     # Always log status + body snippet, on every path — success, non-2xx or
     # unrecognised body (issue #87).
     logger.info(
         "WebObs batch HTTP %s content-type=%s body=%.500s",
-        resp.status_code, content_type or "-",
-        resp.text.replace("\n", " ")[:500],
+        result.http_status, result.content_type or "-",
+        (result.response_text or "").replace("\n", " ")[:500],
     )
 
     # Persist raw response beside the batch file (mirror node *_response.txt),
     # regardless of status, so operators/MCP tooling can audit outcomes.
     response_path = None
-    if file_path is not None:
+    if file_path is not None and result.response_text:
         try:
             resp_path = Path(str(file_path) + "_response.txt")
-            resp_path.write_text(resp.text, encoding="utf-8")
+            resp_path.write_text(result.response_text, encoding="utf-8")
             response_path = str(resp_path)
         except OSError as exc:
             logger.warning("Could not save WebObs batch response file: %s", exc)
 
-    if resp.status_code != 200:
-        return "error", 0, 0, f"HTTP {resp.status_code}", response_path
-
-    # A success is only recognised from the explicit "N observation(s)" token.
-    # An HTTP 200 with no such token is NOT assumed to be a success: the
-    # apps.aavso.org stack (Auth0 + AWS WAF) returns 200 challenge/login pages
-    # that contain none of the error keywords, and counting those as accepted
-    # would mark the batch submitted (aavso_submitted=1) while it never reached
-    # AAVSO.  Mirrors aavso_submission._parse_webobs_response on the node.
-    m = re.search(r"(\d+)\s+observation", resp.text, re.IGNORECASE)
-    accepted = int(m.group(1)) if m else 0
-    has_error = bool(re.search(r"\b(error|reject|invalid|fail)\b",
-                               resp.text, re.IGNORECASE))
-    if accepted > 0:
-        return "accepted", accepted, 0, f"accepted={accepted}", response_path
-    if has_error:
-        return "rejected", 0, 1, "WebObs reported errors", response_path
-    logger.warning("Unrecognised WebObs response — treating as error. Raw: %.300s", resp.text)
-    return ("error", 0, 0, "unrecognised WebObs response (no success token)",
-            response_path)
+    return (result.status, result.accepted, result.rejected,
+            result.message, response_path)
 
 
 # ── Raw image storage ──────────────────────────────────────────────────────────

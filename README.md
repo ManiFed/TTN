@@ -459,6 +459,7 @@ Then refresh your browser and watch the stats, map, and light curve populate.
 #    aavso.observer_code: MXXX
 #    aavso.username: ...
 #    aavso.password: ...
+#    AAVSO_SESSION_COOKIE: ...  (recommended — see below)
 
 # 2. Verify the Extended File Format looks correct (no live POST)
 python3 scripts/manage.py check-aavso
@@ -482,6 +483,16 @@ python3 scripts/manage.py submit
 # 8. Verify
 python3 scripts/manage.py status
 ```
+
+AAVSO retired WebObs 1.0 on 2025-06-06 and WebObs 2.0 sits behind Auth0. Its
+API is read-only (`GET`/`DELETE` on `/v2/api/observations/photometry/`), so a
+submission has to go through the same authenticated upload form a person uses.
+Sign in to [WebObs 2.0](https://apps.aavso.org/v2/data/submit/photometry/) in a
+browser, copy the cookie string from the developer tools, and export it as
+`AAVSO_SESSION_COOKIE` (`sessionid=...; csrftoken=...`). `aavso.username` and
+`aavso.password` are the fallback; when Auth0 interposes a challenge only a
+browser can answer, the batch fails with a message saying the session expired
+rather than reporting a submission that never landed.
 
 **Success criterion (Phase 0):** One observation accepted by AAVSO with magnitude
 agreeing within 0.15 mag of the known value for the target.

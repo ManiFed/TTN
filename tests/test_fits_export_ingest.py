@@ -466,17 +466,18 @@ class PhotometryConfigAuidOverrideTest(unittest.TestCase):
 
 
 class AavsoHttpLoggingTest(unittest.TestCase):
-    """Issue #87: every WebObs POST must log HTTP status + body snippet."""
+    """Issue #87: every WebObs upload must log HTTP status + body snippet."""
 
     def test_post_to_webobs_logs_status_and_body(self):
         from src import aavso_submission as aavso
+        from src import aavso_webobs
         import logging
-        import requests
+        from unittest.mock import patch
 
-        class _Resp:
-            status_code = 200
-            text = "Thanks! 1 observation(s) were uploaded successfully."
-            headers = {"Content-Type": "text/html; charset=utf-8"}
+        body = "Thanks! 1 observation(s) were uploaded successfully."
+        result = aavso_webobs.Result(
+            "accepted", accepted=1, message="accepted=1", http_status=200,
+            response_text=body, content_type="text/html; charset=utf-8")
 
         logs = []
 
@@ -488,16 +489,16 @@ class AavsoHttpLoggingTest(unittest.TestCase):
         aavso.logger.setLevel(logging.INFO)
         aavso.logger.addHandler(h)
         try:
-            with patch.object(requests, "post", return_value=_Resp()):
+            with patch.object(aavso_webobs, "submit", return_value=result):
                 with tempfile.TemporaryDirectory() as td:
-                    result = aavso._post_to_webobs(
+                    out = aavso._post_to_webobs(
                         "text", "u", "p", "https://example.test/webobs",
                         os.path.join(td, "x.txt"),
                         os.path.join(td, "x_response.txt"),
                     )
         finally:
             aavso.logger.removeHandler(h)
-        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(out["status"], "accepted")
         self.assertTrue(
             any("WebObs HTTP 200" in m and "body=" in m for m in logs),
             logs,
