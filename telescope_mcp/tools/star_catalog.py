@@ -44,7 +44,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from src.astap_db import CATALOG_DIRS as _CATALOG_DIRS
-from src.astap_db import find_databases
+from src.astap_db import MIN_FOV_DEG, coverage_warning, find_databases, has_databases
 
 try:
     import certifi
@@ -112,18 +112,13 @@ def _bundled_catalog_payload() -> Path | None:
 
 
 def catalog_installed() -> bool:
-    """Best-effort check: does any known ASTAP database directory have files in it?
+    """Is an ASTAP star database actually present?
 
-    ASTAP's own search order is what decides this at solve time, not us —
-    this is only used to decide whether to offer the install step at all.
+    Looks for database files, not just a non-empty folder: ASTAP keeps its
+    own program files in the same folder, so "the directory has something in
+    it" said installed when no database was (issue #207).
     """
-    for d in _CATALOG_DIRS.get(platform.system(), []):
-        try:
-            if d.is_dir() and any(d.iterdir()):
-                return True
-        except OSError:
-            continue
-    return False
+    return has_databases()
 
 
 def _expand_pkg_payload(pkg_path: Path, expand_dir: Path) -> tuple[Path, str] | None:
@@ -342,13 +337,31 @@ def register(server) -> None:
         return install_catalog(size)
 
     @server.tool()
-    def star_catalog_status() -> dict:
+    def star_catalog_status(fov_deg: float = 0.0) -> dict:
         """Whether ASTAP's star database is installed, and the size choices available.
 
         Plate solving works without it (falls back to a less accurate
         pointing-based WCS from telescope coordinates), but a real solve
         needs one of these installed. Use `install_star_catalog` to add one.
+
+        Pass `fov_deg` — the image-height field of view in degrees — to be
+        told whether the installed database is dense enough for that field:
+        D05 needs 0.6 deg or more, D20 0.3, D50 0.2, D80 0.15 (issue #207).
         """
-        return {"installed": catalog_installed(),
-                "databases": [f.upper() for f in find_databases()[1]],
-                "choices": CATALOG_CHOICES}
+        directory, families = find_databases()
+        status: dict = {
+            "installed": bool(families),
+            "databases": [f.upper() for f in families],
+            "directory": str(directory) if directory is not None else None,
+            "min_field_deg": {f.upper(): MIN_FOV_DEG[f] for f in families
+                              if f in MIN_FOV_DEG},
+            "choices": CATALOG_CHOICES,
+        }
+        try:
+            field = float(fov_deg or 0)
+        except (TypeError, ValueError):
+            field = 0.0
+        warning = coverage_warning(families, field or None)
+        if warning:
+            status["warning"] = warning
+        return status

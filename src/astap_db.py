@@ -32,6 +32,28 @@ def find_databases() -> tuple[Optional[Path], list[str]]:
     return None, []
 
 
+#: Any file naming a published star database. Looser than _DB_FILE: only
+#: the family prefix has to match, so a newer suffix is still recognised.
+_DB_ANY = re.compile(r"^(?:d05|d20|d50|d80|g05|w08)_", re.IGNORECASE)
+
+
+def has_databases() -> bool:
+    """True when a star-database file is actually present.
+
+    A non-empty folder is not evidence: ASTAP installs its own program files
+    into the same folder as the databases, so "some file exists" reported a
+    database as installed when none was (issue #207).
+    """
+    for directory in CATALOG_DIRS.get(platform.system(), []):
+        try:
+            names = [p.name for p in directory.iterdir()]
+        except OSError:
+            continue
+        if any(_DB_ANY.match(name) for name in names):
+            return True
+    return False
+
+
 def coverage_warning(families: list[str], fov_deg: Optional[float]) -> Optional[str]:
     """Why none of the installed databases suits this field, or None.
 
