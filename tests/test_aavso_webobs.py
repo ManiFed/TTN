@@ -12,6 +12,7 @@ fields are carried through, sign-in failures are explicit (never silently
 """
 
 import pytest
+from urllib.parse import urlparse
 
 from cloud import data_pipeline as DP
 from src import aavso_submission as A
@@ -227,7 +228,8 @@ def test_session_cookie_string_becomes_session_cookies():
 
 
 def test_both_submitters_point_at_webobs_2():
-    assert "apps.aavso.org" in W.SUBMIT_URL
+    parsed = urlparse(W.SUBMIT_URL)
+    assert parsed.hostname == "apps.aavso.org"
     assert A._WEBOBS_URL == W.SUBMIT_URL
     assert DP._WEBOBS_URL == W.SUBMIT_URL
 
