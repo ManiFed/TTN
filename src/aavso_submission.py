@@ -3,8 +3,8 @@
 AAVSO submission module — The Telescope Net Node v1.
 
 Takes a measurement dict from photometry.run_pipeline(), formats it into
-AAVSO Extended File Format, POSTs it to the WebObs API, and writes a full
-audit trail to disk.
+AAVSO Extended File Format, uploads it to AAVSO WebObs 2.0, and writes a
+full audit trail to disk.
 
 Public API
 ----------
@@ -27,13 +27,16 @@ Result dict
 Config keys (config["aavso"])
 ------------------------------
     observer_code:         AAVSO observer code (OBSCODE), e.g. "MXYZ"  [required]
-    username:              AAVSO website login username                  [required to POST]
-    password:              AAVSO website login password                  [required to POST]
+    username:              AAVSO website login username       [required to POST without a cookie]
+    password:              AAVSO website login password       [required to POST without a cookie]
     audit_dir:             local directory for audit trail (default: "aavso_submissions")
     dry_run:               if true, format and save but do not POST (default: false)
     submit_poor_quality:   if true, submit even when quality_flag=="poor" (default: false)
     chart_id:              VSP chart ID to include in submission (default: "na")
-    submit_url:            WebObs endpoint override (default: AAVSO production URL)
+    submit_url:            submission page override (default: WebObs 2.0)
+    session_cookie:        cookie string from a browser signed in to AAVSO,
+                           used instead of username/password when set
+    auto_confirm:          confirm the WebObs 2.0 preview page (default: true)
 """
 
 import json
@@ -43,11 +46,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from src import aavso_webobs
 from src.shared_models import expand_env
 
 logger = logging.getLogger("aavso_submission")
 
-_WEBOBS_URL  = "https://www.aavso.org/apps/webobs/submit/"
+_WEBOBS_URL  = aavso_webobs.SUBMIT_URL
 _SOFTWARE_ID = "The Telescope Net Node v1"
 
 
@@ -64,8 +68,10 @@ def preflight(config: dict) -> dict:
     Problems are named after the config keys so the owner knows what to set:
     ``aavso.dry_run: true``, ``aavso.observer_code``, ``aavso.username``/``password``.
 
-    Username/password are required only when this node would POST to WebObs
-    (``aavso.submit_from_node``, defaulting to True when the cloud is off).
+    Sign-in is required only when this node would POST to WebObs
+    (``aavso.submit_from_node``, defaulting to True when the cloud is off), and
+    a browser cookie (``aavso.session_cookie``) is as good as a username and
+    password: the WebObs 2.0 route the network uses is cookie-only.
     ``dry_run`` and ``observer_code`` are always required for AAVSO-aimed runs.
     """
     aavso_cfg = config.get("aavso") or {}
@@ -75,6 +81,8 @@ def preflight(config: dict) -> dict:
     observer_code = str(aavso_cfg.get("observer_code") or "").strip()
     username = str(expand_env(aavso_cfg.get("username", "")) or "").strip()
     password = str(expand_env(aavso_cfg.get("password", "")) or "").strip()
+    session_cookie = str(expand_env(aavso_cfg.get("session_cookie", "")) or "").strip()
+    signed_in = bool((username and password) or session_cookie)
     dry_run = bool(aavso_cfg.get("dry_run", False))
     cloud_enabled = bool((config.get("cloud") or {}).get("enabled", False))
     submit_from_node = bool(aavso_cfg.get("submit_from_node", not cloud_enabled))
@@ -84,12 +92,13 @@ def preflight(config: dict) -> dict:
         problems.append("aavso.dry_run: true")
     if not observer_code:
         problems.append("aavso.observer_code")
-    if submit_from_node and (not username or not password):
+    if submit_from_node and not signed_in:
         problems.append("aavso.username/password")
 
     how = (
         "Set aavso.observer_code to your AAVSO OBSCODE, set aavso.username and "
-        "aavso.password (or export AAVSO_USERNAME / AAVSO_PASSWORD), and set "
+        "aavso.password (or export AAVSO_USERNAME / AAVSO_PASSWORD) or export "
+        "AAVSO_SESSION_COOKIE from a signed-in browser, and set "
         "aavso.dry_run: false in config.yaml — then accept or start again."
     )
     if problems:
@@ -102,7 +111,8 @@ def preflight(config: dict) -> dict:
         "ok": not problems,
         "dry_run": dry_run,
         "observer_code_set": bool(observer_code),
-        "credentials_set": bool(username and password),
+        "credentials_set": signed_in,
+        "session_cookie_set": bool(session_cookie),
         "submit_from_node": submit_from_node,
         "problems": problems,
         "message": message,
@@ -122,6 +132,7 @@ def submit(measurement: dict, config: dict) -> dict:
     observer_code = aavso_cfg.get("observer_code", "").upper().strip()
     username      = expand_env(aavso_cfg.get("username", ""))
     password      = expand_env(aavso_cfg.get("password", ""))
+    session_cookie = str(expand_env(aavso_cfg.get("session_cookie", "")) or "").strip()
     audit_dir     = Path(aavso_cfg.get("audit_dir", "aavso_submissions"))
     dry_run       = bool(aavso_cfg.get("dry_run", False))
     submit_poor   = bool(aavso_cfg.get("submit_poor_quality", False))
@@ -195,14 +206,15 @@ def submit(measurement: dict, config: dict) -> dict:
         result = _make_result("audit", 0, 0, str(file_path), None,
                               "cloud owns submission; node saved audit file only")
 
-    elif not username or not password:
-        logger.warning("aavso.username/password not configured — file saved but not submitted")
+    elif (not username or not password) and not session_cookie:
+        logger.warning("aavso.username/password and aavso.session_cookie not configured "
+                       "— file saved but not submitted")
         result = _make_result("skipped", 0, 0, str(file_path), None, "credentials not configured")
 
     else:
         result = _post_to_webobs(
             submission_text, username, password, submit_url,
-            str(file_path), str(response_path),
+            str(file_path), str(response_path), aavso_cfg,
         )
 
     # ── Write audit record ─────────────────────────────────────────────────────
@@ -329,7 +341,7 @@ def _format_extended(measurement: dict, observer_code: str, aavso_cfg: dict) -> 
     return header + "\n" + row + "\n"
 
 
-# ── WebObs POST ────────────────────────────────────────────────────────────────
+# ── WebObs 2.0 upload ─────────────────────────────────────────────────────────
 
 def _post_to_webobs(
     submission_text: str,
@@ -338,42 +350,37 @@ def _post_to_webobs(
     url: str,
     file_path: str,
     response_path: str,
+    aavso_cfg: Optional[dict] = None,
 ) -> dict:
-    """POST to AAVSO WebObs and return a result dict."""
-    try:
-        import requests
-    except ImportError:
-        logger.error("requests library not available — cannot POST to WebObs")
-        return _error_result("requests not installed")
+    """Upload one observation through WebObs 2.0 and return a result dict.
 
-    payload = {
-        "ftype":    "EXTENDED",
-        "fdata":    submission_text,
-        "login":    username,
-        "password": password,
-    }
+    WebObs 1.0's form endpoint is retired, so the transport lives in
+    ``aavso_webobs``: it signs in, finds the submission page's upload form and
+    posts the file through it, then confirms the preview page.  The raw response
+    is still written beside the submission for the audit trail.
+    """
+    cfg = dict(aavso_cfg or {})
+    cfg.setdefault("username", username)
+    cfg.setdefault("password", password)
+    if url:
+        cfg.setdefault("submit_url", url)
 
-    logger.info("POSTing observation to AAVSO WebObs: %s", url)
-    try:
-        resp = requests.post(url, data=payload, timeout=30)
-        response_text = resp.text
-        http_status   = resp.status_code
-        content_type  = (resp.headers.get("Content-Type") or "")[:120]
-    except requests.exceptions.Timeout:
-        logger.error("WebObs POST timed out after 30 s")
-        return _error_result("POST timed out")
-    except requests.exceptions.ConnectionError as exc:
-        logger.error("WebObs POST connection error: %s", exc)
-        return _error_result(f"connection error: {exc}")
-    except Exception as exc:
-        logger.error("WebObs POST failed: %s", exc)
-        return _error_result(f"POST failed: {exc}")
+    filename = Path(file_path).name if file_path else "observation.txt"
+    logger.info("Uploading observation to AAVSO WebObs 2.0: %s",
+                cfg.get("submit_url") or _WEBOBS_URL)
+    result = aavso_webobs.submit(submission_text, filename, cfg)
+    response_text = result.response_text or ""
 
     # Always leave an auditable trail in logs (issue #87), not only on disk.
     logger.info(
         "WebObs HTTP %s content-type=%s body=%.500s",
-        http_status, content_type or "-", response_text.replace("\n", " ")[:500],
+        result.http_status, result.content_type or "-",
+        response_text.replace("\n", " ")[:500],
     )
+
+    if not response_text:
+        return _make_result(result.status, result.accepted, result.rejected,
+                            file_path, None, result.message)
 
     # Save raw response regardless of status
     try:
@@ -382,54 +389,8 @@ def _post_to_webobs(
         logger.warning("Could not save response file: %s", exc)
         response_path = None
 
-    accepted, rejected = _parse_webobs_response(response_text, http_status)
-
-    if http_status != 200:
-        status  = "error"
-        message = f"HTTP {http_status}"
-    elif rejected > 0 and accepted == 0:
-        status  = "rejected"
-        message = f"rejected={rejected}"
-    elif accepted > 0:
-        status  = "accepted"
-        message = f"accepted={accepted} rejected={rejected}"
-    else:
-        # Cannot determine outcome from response text
-        status  = "error"
-        message = f"unrecognised WebObs response (HTTP {http_status})"
-        logger.warning("Could not parse WebObs response — treating as error. Raw: %.300s", response_text)
-
-    return _make_result(status, accepted, rejected, file_path, response_path, message)
-
-
-def _parse_webobs_response(text: str, http_status: int) -> tuple:
-    """
-    Extract accepted/rejected counts from AAVSO WebObs HTML response.
-
-    AAVSO success text: "Thanks! N observation(s) were uploaded successfully."
-    Rejection indicators: words like 'error', 'reject', 'invalid', 'fail'.
-
-    A success is only recognised from the explicit "N observation(s)" token.
-    An HTTP 200 with no such token is NOT assumed to be a success: the new
-    apps.aavso.org stack (Auth0 + AWS WAF) returns 200 challenge/login pages
-    that contain none of the error keywords, and counting those as accepted
-    would silently mask blocked submissions.  Unrecognised bodies return
-    (0, 0) so the caller classifies them as an error.
-    """
-    accepted = 0
-    rejected = 0
-
-    if http_status == 200:
-        m = re.search(r"(\d+)\s+observation", text, re.IGNORECASE)
-        if m:
-            accepted = int(m.group(1))
-
-    has_error = bool(re.search(r"\b(error|reject|invalid|fail)\b", text, re.IGNORECASE))
-
-    if has_error and accepted == 0:
-        rejected = 1
-
-    return accepted, rejected
+    return _make_result(result.status, result.accepted, result.rejected,
+                        file_path, response_path, result.message)
 
 
 # ── Result helpers ─────────────────────────────────────────────────────────────

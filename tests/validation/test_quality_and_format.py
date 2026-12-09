@@ -12,6 +12,7 @@ import pytest
 from src.photometry import evaluate_quality
 from src.shared_models import Measurement
 import src.aavso_submission as A
+from src import aavso_webobs
 
 
 _CFG = {}   # gate defaults: snr 20, unc 0.3, min_comp 3, airmass 3.0,
@@ -184,15 +185,26 @@ def test_extended_format_missing_airmass():
 
 # ── WebObs response parsing ────────────────────────────────────────────────────
 
+class _Resp:
+    """The parts of a requests response that _classify reads."""
+
+    def __init__(self, text, status_code):
+        self.text = text
+        self.status_code = status_code
+        self.url = ""
+        self.headers = {}
+
+
 @pytest.mark.parametrize("body,status,expected", [
-    ("Thanks! 3 observations were uploaded successfully.", 200, (3, 0)),
-    ("<html>Error: invalid magnitude on line 2</html>", 200, (0, 1)),
+    ("Thanks! 3 observations were uploaded successfully.", 200, ("accepted", 3, 0)),
+    ("<html>Error: invalid magnitude on line 2</html>", 200, ("rejected", 0, 1)),
     # Auth0/WAF challenge page: HTTP 200, no token → must NOT count as accepted
-    ("<html><body>Please verify you are human</body></html>", 200, (0, 0)),
-    ("Internal Server Error", 500, (0, 1)),
+    ("<html><body>Please verify you are human</body></html>", 200, ("error", 0, 0)),
+    ("Internal Server Error", 500, ("error", 0, 0)),
 ])
 def test_webobs_response_parsing(body, status, expected):
-    assert A._parse_webobs_response(body, status) == expected
+    result = aavso_webobs._classify(_Resp(body, status))
+    assert (result.status, result.accepted, result.rejected) == expected
 
 
 # ── Cloud cross-validation (stubbed db) ────────────────────────────────────────

@@ -3,6 +3,9 @@ aavso:
   chart_id: ''
   observer_code: EGBA
   password: ${AAVSO_PASSWORD}
+  # WebObs 2.0 sits behind Auth0; a cookie from a signed-in browser is the
+  # reliable way in. Empty falls back to username/password.
+  session_cookie: ${AAVSO_SESSION_COOKIE}
   submit_from_node: false
   submit_poor_quality: false
   username: ${AAVSO_USERNAME}

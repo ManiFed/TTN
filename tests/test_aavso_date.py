@@ -104,10 +104,18 @@ class _FakeResp:
         self.headers = {"Content-Type": content_type}
 
 
+def _transport(monkeypatch, **kwargs):
+    """Point the cloud batch at a canned WebObs 2.0 result."""
+    from src import aavso_webobs
+    result = aavso_webobs.Result(**kwargs)
+    monkeypatch.setattr(aavso_webobs, "submit", lambda *a, **k: result)
+    return result
+
+
 def test_cloud_post_batch_logs_status_and_body_on_success(monkeypatch, tmp_path, caplog):
-    resp = _FakeResp(200, "Thanks! 2 observation(s) were uploaded successfully.")
-    import requests
-    monkeypatch.setattr(requests, "post", lambda *a, **k: resp)
+    body = "Thanks! 2 observation(s) were uploaded successfully."
+    _transport(monkeypatch, status="accepted", accepted=2, message="accepted=2",
+               http_status=200, response_text=body)
 
     file_path = tmp_path / "batch_20260101T000000.txt"
     file_path.write_text("dummy", encoding="utf-8")
@@ -120,14 +128,14 @@ def test_cloud_post_batch_logs_status_and_body_on_success(monkeypatch, tmp_path,
     assert accepted == 2
     assert any("HTTP 200" in r.message and "body=" in r.message for r in caplog.records)
     assert response_path == str(file_path) + "_response.txt"
-    assert Path(response_path).read_text(encoding="utf-8") == resp.text
+    assert Path(response_path).read_text(encoding="utf-8") == body
 
 
 def test_cloud_post_batch_logs_status_and_body_on_unrecognised_response(
         monkeypatch, tmp_path, caplog):
-    resp = _FakeResp(200, "<html>please sign in</html>")
-    import requests
-    monkeypatch.setattr(requests, "post", lambda *a, **k: resp)
+    _transport(monkeypatch, status="error", http_status=200,
+               message="unrecognised WebObs 2.0 response (no success token)",
+               response_text="<html>please sign in</html>")
 
     file_path = tmp_path / "batch_20260101T010000.txt"
     file_path.write_text("dummy", encoding="utf-8")
@@ -144,9 +152,8 @@ def test_cloud_post_batch_logs_status_and_body_on_unrecognised_response(
 
 
 def test_cloud_post_batch_logs_status_on_non_2xx(monkeypatch, tmp_path, caplog):
-    resp = _FakeResp(500, "internal server error")
-    import requests
-    monkeypatch.setattr(requests, "post", lambda *a, **k: resp)
+    _transport(monkeypatch, status="error", message="HTTP 500",
+               http_status=500, response_text="internal server error")
 
     file_path = tmp_path / "batch_20260101T020000.txt"
     file_path.write_text("dummy", encoding="utf-8")
@@ -178,9 +185,9 @@ def test_submit_pending_batch_persists_and_returns_response_path(monkeypatch, tm
 
     monkeypatch.setattr(DP.db, "execute", _fake_execute)
 
-    resp = _FakeResp(200, "Thanks! 1 observation(s) were uploaded successfully.")
-    import requests
-    monkeypatch.setattr(requests, "post", lambda *a, **k: resp)
+    _transport(monkeypatch, status="accepted", accepted=1, message="accepted=1",
+               http_status=200,
+               response_text="Thanks! 1 observation(s) were uploaded successfully.")
 
     config = {"aavso": {
         "observer_code": "EGBA", "dry_run": False,
