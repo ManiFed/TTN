@@ -44,6 +44,27 @@ def test_a_database_file_counts_whatever_its_suffix(linux_catalog):
     assert star_catalog.catalog_installed() is True
 
 
+def test_an_installer_or_backup_folder_is_not_an_installed_catalog(
+        linux_catalog):
+    # Only a numbered database file counts. A downloaded installer that was
+    # never run, or a folder of older databases, leaves no usable catalog.
+    (linux_catalog / "d50_star_database.pkg").write_bytes(b"x")
+    (linux_catalog / "d05_backup").mkdir()
+    assert astap_db.has_databases() is False
+    assert star_catalog.catalog_installed() is False
+
+
+def test_status_and_setup_agree_on_an_unlisted_suffix(linux_catalog):
+    # find_databases() used to accept only .1476/.290/.001 while the setup
+    # check accepted any suffix, so the two disagreed about the same file.
+    (linux_catalog / "d20_0101.999").write_bytes(b"x")
+    assert star_catalog.catalog_installed() is True
+    status = _status()
+    assert status["installed"] is True
+    assert status["databases"] == ["D20"]
+    assert status["directory"] == str(linux_catalog)
+
+
 def test_status_reports_the_family_and_warns_when_the_field_is_too_small(
         linux_catalog):
     (linux_catalog / "d05_0101.1476").write_bytes(b"x")
