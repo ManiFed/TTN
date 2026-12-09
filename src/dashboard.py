@@ -28,7 +28,7 @@ import time
 import uuid
 import urllib.parse
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import yaml
 from flask import Flask, Response, jsonify, request, send_from_directory, stream_with_context
@@ -654,12 +654,26 @@ def _commanded_slew_radec() -> tuple:
     return float(ra), float(dec)
 
 
-def _reconnect_camera_after_drop(*, reason: str = "") -> bool:
+# Pauses before each mid-expose reconnect attempt: a Wi-Fi blip often outlasts
+# an immediate retry.
+_CAMERA_RECONNECT_DELAYS_S = (0.0, 10.0, 30.0)
+
+
+def _reconnect_camera_after_drop(*, reason: str = "",
+                                 cancel_check: Optional[Callable[[], bool]] = None,
+                                 ) -> bool:
     """Best-effort reconnect when the camera drops mid-expose (issue #123).
 
     Reuses the currently configured ALPACA host/port from dashboard state /
     config. Returns True when a live Camera is available again.
+
+    ``cancel_check`` is the caller's own cancellation signal: the schedule
+    passes its schedule flag, a manual expose passes its abort event. Using
+    the schedule flag for manual captures skipped recovery after any
+    cancelled schedule left that flag set.
     """
+    if cancel_check is None:
+        cancel_check = _sched_cancelled
     global _cam
     host = port = None
     with _state_lock:
@@ -679,16 +693,21 @@ def _reconnect_camera_after_drop(*, reason: str = "") -> bool:
         "Camera unreachable mid-expose — reconnecting to %s:%s (%s) (issue #123)",
         host, port, reason or "drop",
     )
-    try:
-        body, status = _do_connect(str(host), int(port), set_as_default=False)
-    except Exception as exc:
-        logger.error("Camera reconnect raised: %s", exc)
-        return False
-    if status >= 400 or _cam is None:
+    for delay in _CAMERA_RECONNECT_DELAYS_S:
+        if delay:
+            time.sleep(delay)
+        if _manual_disconnect or cancel_check():
+            return False
+        try:
+            body, status = _do_connect(str(host), int(port), set_as_default=False)
+        except Exception as exc:
+            logger.error("Camera reconnect raised: %s", exc)
+            continue
+        if status < 400 and _cam is not None:
+            logger.info("Camera reconnected after drop (%s)", reason or "ok")
+            return True
         logger.error("Camera reconnect failed: %s", body)
-        return False
-    logger.info("Camera reconnected after drop (%s)", reason or "ok")
-    return True
+    return False
 
 
 def _normalize_target_override(*candidates) -> str:
@@ -4436,6 +4455,7 @@ def _poll_loop() -> None:
                         slewing=slewing, parked=parked, tracking=tracking,
                         arm_state=arm_state, updated_at=_utc_now_iso(),
                     )
+                _link_lost.discard("telescope")
                 if _tel_connected_prev is False:
                     logger.info("Telescope connection restored")
                 _tel_connected_prev = True
@@ -4454,6 +4474,7 @@ def _poll_loop() -> None:
                         _state["telescope"]["connected"] = False
                         _state["telescope"]["error"] = _friendly_conn_error(
                             "telescope", _tel_host, _tel_port, exc)
+                    _link_lost.add("telescope")
                     if _tel_connected_prev is True:
                         logger.warning("Telescope connection lost: %s", exc)
                     _tel_connected_prev = False
@@ -4474,6 +4495,7 @@ def _poll_loop() -> None:
                     # callers need to observe after exposing goes false.
                     if not was_connected:
                         _state["camera"]["error"] = None
+                _link_lost.discard("camera")
                 if _cam_connected_prev is False:
                     logger.info("Camera connection restored")
                 _cam_connected_prev = True
@@ -4484,6 +4506,7 @@ def _poll_loop() -> None:
                     _state["camera"]["connected"] = False
                     _state["camera"]["error"] = _friendly_conn_error(
                         "camera", _cam_host, _cam_port, exc)
+                _link_lost.add("camera")
                 if _cam_connected_prev is True:
                     logger.warning("Camera connection lost: %s", exc)
                 _cam_connected_prev = False
@@ -5065,6 +5088,7 @@ def _do_connect(host: str, port: int, set_as_default: bool = False) -> tuple[dic
             _tel = Telescope(host, port, num, api_ver)
             _tel.connect()
             tel_ok = True
+            _link_lost.discard("telescope")
             tel_device_name = ""
             tel_serial = ""
             try:
@@ -5112,6 +5136,7 @@ def _do_connect(host: str, port: int, set_as_default: bool = False) -> tuple[dic
             _cam = Camera(host, port, num, api_ver)
             _cam.connect()
             cam_ok = True
+            _link_lost.discard("camera")
             with _state_lock:
                 _state["camera"].update(enabled=True, connected=True, error=None)
         except Exception as exc:
@@ -5204,15 +5229,75 @@ _supervisor: Optional[NodeSupervisor] = None
 _manual_disconnect = False
 
 
+# Devices the poller saw working and then lose contact.
+_link_lost: set = set()
+# Monotonic time the telescope was first seen unreachable (None = healthy).
+_link_degraded_since: Optional[float] = None
+# How long the telescope must stay unreachable before the supervisor reconnects,
+# so one slow status poll does not tear down a working session.
+_LINK_LOSS_GRACE_S = 45.0
+
+
 def _supervisor_devices_ok() -> bool:
-    """Whether the supervisor should consider device connectivity handled."""
+    """Whether the supervisor should consider device connectivity handled.
+
+    A device object outlives its connection: after a telescope reboot or DHCP
+    change ``_tel`` is still set while every call fails. Judge by whether the
+    telescope answers, so the supervisor reconnects and rediscovers. A camera
+    that drops on its own is retried by ``_supervisor_reconnect_camera``.
+    """
+    global _link_degraded_since
     if _manual_disconnect:
         return True  # user chose to disconnect — leave it alone
-    return _tel is not None or _cam is not None
+    if _tel is None and _cam is None:
+        return False
+    telescope = _load_config().get("devices", {}).get("telescope", {}) or {}
+    if not telescope.get("enabled", False) or (
+            _tel is not None and "telescope" not in _link_lost):
+        _link_degraded_since = None
+        return True
+    if _link_degraded_since is None:
+        _link_degraded_since = time.monotonic()
+    if time.monotonic() - _link_degraded_since < _LINK_LOSS_GRACE_S:
+        return True
+    # Never swap device objects out from under a capture in progress.
+    with _state_lock:
+        return bool(_state["camera"].get("exposing")
+                    or _sched_state.get("current_phase") == "exposing")
+
+
+# How long a schedule holds for a lost device before trying the item anyway.
+_SCHEDULE_LINK_WAIT_S = 600.0
+
+
+def _wait_for_link() -> None:
+    """Hold the schedule while a dropped telescope or camera is reconnected.
+
+    Without this a few minutes of lost Wi-Fi fails every remaining item in
+    seconds and the night is spent before the supervisor gets the link back.
+    """
+    if not _link_lost or _manual_disconnect:
+        return
+    logger.warning("Schedule: %s unreachable — holding up to %.0f s for "
+                   "reconnect", ", ".join(sorted(_link_lost)),
+                   _SCHEDULE_LINK_WAIT_S)
+    # Leave the "exposing" phase, which blocks the supervisor's reconnect.
+    with _sched_lock:
+        _sched_state["current_phase"] = "reconnecting"
+    deadline = time.monotonic() + _SCHEDULE_LINK_WAIT_S
+    while (_link_lost and not _manual_disconnect and not _sched_cancelled()
+           and _tonight_allows_observing() and time.monotonic() < deadline):
+        time.sleep(1)
+    if (not _link_lost and not _sched_cancelled()
+            and _tonight_allows_observing()):
+        # A rebooted mount comes back parked or not tracking.
+        _sched_prepare_mount()
 
 
 def _supervisor_connect(host: str, port: int) -> bool:
-    _body, status = _do_connect(host, port)
+    # Serialized with captures, like the camera-only reconnect.
+    with _device_lock:
+        _body, status = _do_connect(host, port)
     return status == 200
 
 
@@ -5320,6 +5405,7 @@ def _revive_image_watcher() -> bool:
 def api_disconnect():
     global _tel, _cam, _cover, _foc, _wheel, _manual_disconnect
     _manual_disconnect = True
+    _link_lost.clear()
     # Wait for any in-flight camera reconnect/capture before releasing devices.
     with _device_lock:
         with _state_lock:
@@ -6071,7 +6157,9 @@ def api_expose():
                             pass
                     if attempts >= 2:
                         raise
-                    if not _reconnect_camera_after_drop(reason=str(exc)[:200]):
+                    if not _reconnect_camera_after_drop(
+                            reason=str(exc)[:200],
+                            cancel_check=_expose_cancel.is_set):
                         raise
                     # Firmware often parks when the camera link drops.
                     if (cmd_ra is not None and cmd_dec is not None
@@ -7741,6 +7829,27 @@ def _sched_prepare_mount() -> None:
             logger.warning("Schedule: mount preparation failed: %s", exc)
 
 
+# Consecutive failed frames before an item is given up.
+_MAX_FAILED_FRAMES_IN_A_ROW = 3
+
+
+def _run_frame_slots(exp_count: int, frame_or_retry) -> None:
+    """Take *exp_count* frames, retrying a failed frame within the budget.
+
+    The frame number advances only when a frame is really acquired, so a
+    failure spends the failure budget instead of an exposure slot. Counting
+    the failed attempt as a slot ended a one-frame observation after a single
+    failed frame, before the three-failure limit was ever reached.
+    """
+    frame = 0
+    while frame < exp_count:
+        outcome = frame_or_retry(frame + 1, exp_count)
+        if outcome == "stop":
+            return
+        if outcome == "ok":
+            frame += 1
+
+
 def _run_schedule_observation(idx: int, item: dict) -> None:
     """Run a single scheduled observation. Exceptions here skip only this item."""
     target    = str(item.get("target", "Unknown"))
@@ -8136,6 +8245,25 @@ def _run_schedule_observation(idx: int, item: dict) -> None:
                 return False
         return True
 
+    failures_in_a_row = 0
+
+    def _frame_or_retry(frame: int, total: int) -> str:
+        """Take one frame: "ok" acquired, "retry" again, "stop" end item."""
+        nonlocal failures_in_a_row
+        if _take_frame(frame, total):
+            failures_in_a_row = 0
+            with _sched_lock:
+                if _sched_state.get("current_item_outcome") == "failed":
+                    _sched_state["current_item_outcome"] = "started"
+                    _sched_state["current_failure_reason"] = ""
+            return "ok"
+        failures_in_a_row += 1
+        if (_sched_cancelled()
+                or failures_in_a_row >= _MAX_FAILED_FRAMES_IN_A_ROW):
+            return "stop"
+        _wait_for_link()
+        return "stop" if _sched_cancelled() else "retry"
+
     if obs_mode == "time_series" and duration_minutes > 0:
         # Continuous monitoring for the full transit/time-series window.
         deadline = time.monotonic() + duration_minutes * 60.0
@@ -8151,12 +8279,11 @@ def _run_schedule_observation(idx: int, item: dict) -> None:
             remaining_s = deadline - time.monotonic()
             if remaining_s < exp_dur * 0.5:
                 break  # not enough time for a useful frame
-            if not _take_frame(frame, estimated_total):
+            if _frame_or_retry(frame, estimated_total) == "stop":
                 return
     else:
-        for frame in range(1, exp_count + 1):
-            if not _take_frame(frame, exp_count):
-                return
+        # A failed frame is retried in place; it does not spend a slot.
+        _run_frame_slots(exp_count, _frame_or_retry)
 
 
 def _wait_for_darkness(max_wait_s: float = 16 * 3600) -> bool:
@@ -8400,7 +8527,8 @@ def _run_schedule_bg(items: list, source: str = "manual",
                     except Exception as exc:
                         logger.error("Schedule: gap-fill %s failed: %s",
                                      filler.get("target", "?"), exc)
-            if _sched_cancelled():
+            _wait_for_link()
+            if _sched_cancelled() or not _tonight_allows_observing():
                 break
             try:
                 _run_schedule_observation(idx, item)

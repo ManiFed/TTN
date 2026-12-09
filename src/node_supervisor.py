@@ -372,7 +372,8 @@ class NodeSupervisor:
                     break
 
         if ok:
-            self._reconnect_backoff_s = _RECONNECT_BASE_S
+            # Backoff resets only once a later tick sees the telescope healthy,
+            # so a half-successful reconnect cannot loop every 30 s.
             telemetry.event("device_reconnected", severity="info",
                             detail={"host": used_host, "port": used_port})
         else:

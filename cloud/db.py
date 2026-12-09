@@ -537,6 +537,8 @@ _COLUMN_MIGRATIONS: list[tuple[str, str, str]] = [
     # audit *why* a batch's status is what it is without disk access
     # (issue #87).
     ("aavso_batches", "response_path",         "TEXT DEFAULT ''"),
+    # Set once a hand-emailed batch's measurements are marked submitted.
+    ("aavso_batches", "reconciled",            "INTEGER DEFAULT 0"),
     # Admin-only dry-run testing mode: lets a node run the full night pipeline
     # (plan generation + real hardware slew/expose) regardless of actual sun
     # position, for a bounded window. An expiring timestamp rather than a bare
