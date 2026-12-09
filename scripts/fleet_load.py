@@ -58,7 +58,7 @@ def cmd_seed(args) -> int:
         print("set DATABASE_URL or pass --db", file=sys.stderr)
         return 2
     db.init(url)
-    hasher = registry._hash_api_key_scrypt if args.legacy_scrypt else registry._hash_api_key
+    hasher = registry._hash_api_key
     now = datetime.now(timezone.utc).isoformat()
     creds = []
     for i in range(args.count):
@@ -73,8 +73,7 @@ def cmd_seed(args) -> int:
         creds.append({"node_id": node_id, "api_key": key})
     with open(args.out, "w") as fh:
         json.dump(creds, fh)
-    fmt = "scrypt" if args.legacy_scrypt else "sha256"
-    print(f"seeded {len(creds)} nodes ({fmt} key hashes) -> {args.out}")
+    print(f"seeded {len(creds)} nodes (scrypt key hashes) -> {args.out}")
     return 0
 
 
@@ -258,7 +257,7 @@ def main(argv=None) -> int:
     sp.add_argument("--out", default="fleet_creds.json")
     sp.add_argument("--db", default="")
     sp.add_argument("--legacy-scrypt", action="store_true",
-                    help="store old slow scrypt key hashes (before/after comparison)")
+                    help="no-op: scrypt is the only stored key format")
     rp = sub.add_parser("run", help="drive the fleet against a cloud")
     rp.add_argument("--base", required=True)
     rp.add_argument("--creds", required=True)
