@@ -40,11 +40,8 @@ _SCRYPT_P = 1
 _SCRYPT_DKLEN = 32
 
 
-_FAST_PREFIX = "sha256$"
-
-
 def _is_hashed(stored) -> bool:
-    return isinstance(stored, str) and stored.startswith(("scrypt$", _FAST_PREFIX))
+    return isinstance(stored, str) and stored.startswith("scrypt$")
 
 
 def _hash_api_key(api_key: str) -> str:
@@ -76,10 +73,6 @@ def _hash_api_key_scrypt(api_key: str) -> str:
 
 def _verify_api_key(api_key: str, stored_hash: str) -> bool:
     raw = (api_key or "").encode("utf-8")
-    if isinstance(stored_hash, str) and stored_hash.startswith(_FAST_PREFIX):
-        expected = stored_hash[len(_FAST_PREFIX):]
-        actual = hashlib.sha256(raw).hexdigest()
-        return hmac.compare_digest(actual, expected)
     if isinstance(stored_hash, str) and stored_hash.startswith("scrypt$"):
         try:
             _, n_s, r_s, p_s, salt_hex, dk_hex = stored_hash.split("$", 5)

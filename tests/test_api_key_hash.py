@@ -1,7 +1,6 @@
 """API-key hashing: new keys are stored as scrypt rows, and both old plaintext
 rows and retired ``sha256$`` rows keep working until they rewrite themselves."""
 
-import hashlib
 import unittest
 from unittest import mock
 
