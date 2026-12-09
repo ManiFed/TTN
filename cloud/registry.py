@@ -50,22 +50,17 @@ def _is_hashed(stored) -> bool:
 def _hash_api_key(api_key: str) -> str:
     """Hash a node API key for storage.
 
-    Node keys are always server-generated 256-bit random tokens
-    (``secrets.token_urlsafe(32)``), so a slow KDF buys nothing: there is no
-    low-entropy secret to brute-force. A plain SHA-256 costs microseconds,
-    where scrypt cost ~30 ms of CPU on *every* authenticated request -- the
-    dominant per-request cost once a fleet heartbeats every few seconds.
-    Legacy ``scrypt$`` rows still verify and are upgraded on next success.
-
-    CodeQL reads the key as a password and flags this; do not "autofix" it
-    back to a slow KDF. Never use this function for anything a person chose.
+    Always the slow ``scrypt$`` format, so no new row holds a weak digest.
+    Registration, recovery and every other write path call this one function,
+    so stored keys never mix formats. Rows still in the retired ``sha256$``
+    format keep verifying through ``_verify_api_key`` and are rewritten here
+    on their next successful authentication.
     """
-    digest = hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()
-    return f"{_FAST_PREFIX}{digest}"
+    return _hash_api_key_scrypt(api_key)
 
 
 def _hash_api_key_scrypt(api_key: str) -> str:
-    """Legacy slow format; kept for tests and for reading old rows."""
+    """Salted scrypt key hash; the storage format for every new row."""
     raw = (api_key or "").encode("utf-8")
     salt = secrets.token_bytes(16)
     dk = hashlib.scrypt(
@@ -148,7 +143,7 @@ def register_node(info: dict, lp_api_key: str = "", trusted_relink: bool = False
         if existing and not trusted_relink:
             if not _verify_api_key(info.get("api_key", ""), existing["api_key"]):
                 raise ValueError("node_id already registered with a different API key")
-            if not str(existing.get("api_key") or "").startswith(_FAST_PREFIX):
+            if not str(existing.get("api_key") or "").startswith("scrypt$"):
                 # The upsert below writes existing["api_key"] back.
                 existing["api_key"] = _hash_api_key(info.get("api_key", ""))
 
@@ -298,12 +293,19 @@ def authenticate(node_id: str, api_key: str) -> Optional[dict]:
     if _is_hashed(stored):
         if not _verify_api_key(api_key, stored):
             return None
-        if not stored.startswith(_FAST_PREFIX):
-            # Legacy scrypt row: pay the slow verify once, then never again.
-            db.execute("UPDATE nodes SET api_key = %s WHERE node_id = %s",
-                       (_hash_api_key(api_key), node_id))
+        if not str(stored).startswith("scrypt$"):
+            # Legacy plain-digest row: verified once, then rewritten as scrypt
+            # so the weak format leaves the table on its first use. The old
+            # hash stays in the WHERE clause, so a key that rekey_node() or
+            # reissue_api_key() rotated since this read is not overwritten.
+            db.execute(
+                "UPDATE nodes SET api_key = %s WHERE node_id = %s AND api_key = %s",
+                (_hash_api_key(api_key), node_id, stored),
+            )
     else:
-        if not isinstance(stored, str) or not secrets.compare_digest(stored, api_key):
+        if not isinstance(stored, str):
+            return None
+        if not secrets.compare_digest(stored, api_key):
             return None
         db.execute("UPDATE nodes SET api_key = %s WHERE node_id = %s",
                    (_hash_api_key(api_key), node_id))
