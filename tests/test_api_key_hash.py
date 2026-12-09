@@ -38,9 +38,13 @@ class ApiKeyHashTest(unittest.TestCase):
         weak = "sha256$" + hashlib.sha256(b"secret-key").hexdigest()
         node, ex = self._auth(weak, "secret-key")
         self.assertIsNotNone(node)
-        written = ex.call_args[0][1][0]
-        self.assertTrue(written.startswith("scrypt$"))
-        self.assertTrue(registry._verify_api_key("secret-key", written))
+        sql, params = ex.call_args[0]
+        self.assertTrue(params[0].startswith("scrypt$"))
+        self.assertTrue(registry._verify_api_key("secret-key", params[0]))
+        # The row must still hold the hash that was read, so a key rotated in
+        # between the read and the write is not replaced by the old key.
+        self.assertIn("AND api_key = %s", sql)
+        self.assertEqual(params[2], weak)
 
     def test_legacy_sha256_row_rejects_the_wrong_key(self):
         weak = "sha256$" + hashlib.sha256(b"secret-key").hexdigest()

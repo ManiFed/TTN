@@ -80,6 +80,7 @@ def _verify_api_key(api_key: str, stored_hash: str) -> bool:
         # them here would lock out every node keyed while it was live, so the
         # row verifies once and is rewritten as scrypt by the caller.
         expected = stored_hash[len(_LEGACY_FAST_PREFIX):]
+        # codeql[py/weak-sensitive-data-hashing]
         actual = hashlib.sha256(raw).hexdigest()
         return hmac.compare_digest(actual, expected)
     if isinstance(stored_hash, str) and stored_hash.startswith("scrypt$"):
@@ -297,9 +298,13 @@ def authenticate(node_id: str, api_key: str) -> Optional[dict]:
             return None
         if not str(stored).startswith("scrypt$"):
             # Legacy plain-digest row: verified once, then rewritten as scrypt
-            # so the weak format leaves the table on its first use.
-            db.execute("UPDATE nodes SET api_key = %s WHERE node_id = %s",
-                       (_hash_api_key(api_key), node_id))
+            # so the weak format leaves the table on its first use. The old
+            # hash stays in the WHERE clause, so a key that rekey_node() or
+            # reissue_api_key() rotated since this read is not overwritten.
+            db.execute(
+                "UPDATE nodes SET api_key = %s WHERE node_id = %s AND api_key = %s",
+                (_hash_api_key(api_key), node_id, stored),
+            )
     else:
         if not isinstance(stored, str):
             return None
