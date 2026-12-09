@@ -1,8 +1,85 @@
 """A batch emailed by hand must not be batched again."""
 
 import unittest
+from unittest import mock
 
 from cloud import data_pipeline
+
+_OLD_BATCH = "\n".join([
+    "#TYPE=Extended",
+    "#OBSCODE=EGBA",
+    "#SOFTWARE=The Telescope Net Node v1",
+    "#DELIM=,",
+    "#DATE=BJD",
+    "#OBSTYPE=CCD",
+    "#NAME,DATE,MAG,MERR,FILT,TRANS,MTYPE,CNAME,CMAG,KNAME,KMAG,AMASS,"
+    "GROUP,CHART,NOTES",
+    "Z Cam,2461216.640118,11.762,0.393,CV,NO,DIFF,ENSEMBLE,na,na,na,1.50,na,na,"
+    "fwhm=8.23|snr=42.8|comp=12|zp_scatter=0.392|node=seestar-live-001|"
+    "quality=acceptable|fits=bs_science_55_bmccg.fits",
+    "",
+])
+
+_NEW_BATCH = "\n".join([
+    "#TYPE=Extended",
+    "#OBSCODE=EGBA",
+    "#DELIM=,",
+    "#DATE=HJD",
+    "#NAME,DATE,MAG,MERR,FILT,TRANS,MTYPE,CNAME,CMAG,KNAME,KMAG,AMASS,"
+    "GROUP,CHART,NOTES",
+    "Z Cam,2461216.638514,11.762,0.393,CV,NO,DIFF,ENSEMBLE,na,na,na,1.50,na,na,"
+    "fwhm=8.23|snr=42.8|comp=12|zp_scatter=0.392|node=seestar-live-001|"
+    "quality=acceptable|fits=bs_science_55_bmccg.fits|bjd_tdb=2461216.639221",
+    "",
+])
+
+
+class _FakeDB:
+    def __init__(self, file_text):
+        self.file_text = file_text
+        self.updates = []
+        self.statements = []
+
+    def query_one(self, sql, params=None):
+        return {"file_text": self.file_text}
+
+    def executemany(self, sql, rows):
+        self.updates.extend(rows)
+
+    def execute(self, sql, params=None):
+        self.statements.append(sql)
+
+
+def _mark(file_text):
+    fake = _FakeDB(file_text)
+    with mock.patch.object(data_pipeline, "db", fake):
+        data_pipeline.mark_batch_measurements(7)
+    return fake
+
+
+class BatchDateFormatTest(unittest.TestCase):
+    """Older batches have no bjd_tdb note; the DATE column carried the BJD."""
+
+    def test_older_bjd_date_column_marks_the_observation(self):
+        fake = _mark(_OLD_BATCH)
+        self.assertEqual(
+            fake.updates,
+            [("seestar-live-001", "Z Cam", "CV", 2461216.640118)])
+        self.assertTrue(any("reconciled = 1" in s for s in fake.statements))
+
+    def test_new_bjd_note_still_marks_the_observation(self):
+        fake = _mark(_NEW_BATCH)
+        self.assertEqual(
+            fake.updates,
+            [("seestar-live-001", "Z Cam", "CV", 2461216.639221)])
+        self.assertTrue(any("reconciled = 1" in s for s in fake.statements))
+
+    def test_unmatched_observation_keeps_the_batch_pending(self):
+        # An HJD column is not a BJD, so these rows cannot be matched safely.
+        fake = _mark(_NEW_BATCH.replace("|bjd_tdb=2461216.639221", ""))
+        self.assertEqual(fake.updates, [])
+        self.assertFalse(any("reconciled = 1" in s for s in fake.statements),
+                         "an unmatched batch must stay pending, not reconciled")
 
 TEST_DB_NAME = "boundless_batch_marking_test"
 ADMIN_URL = "postgresql://boundless@/boundless?host=/tmp"

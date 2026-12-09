@@ -28,7 +28,7 @@ import time
 import uuid
 import urllib.parse
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import yaml
 from flask import Flask, Response, jsonify, request, send_from_directory, stream_with_context
@@ -657,12 +657,21 @@ def _commanded_slew_radec() -> tuple:
 _CAMERA_RECONNECT_DELAYS_S = (0.0, 10.0, 30.0)
 
 
-def _reconnect_camera_after_drop(*, reason: str = "") -> bool:
+def _reconnect_camera_after_drop(*, reason: str = "",
+                                 cancel_check: Optional[Callable[[], bool]] = None,
+                                 ) -> bool:
     """Best-effort reconnect when the camera drops mid-expose (issue #123).
 
     Reuses the currently configured ALPACA host/port from dashboard state /
     config. Returns True when a live Camera is available again.
+
+    ``cancel_check`` is the caller's own cancellation signal: the schedule
+    passes its schedule flag, a manual expose passes its abort event. Using
+    the schedule flag for manual captures skipped recovery after any
+    cancelled schedule left that flag set.
     """
+    if cancel_check is None:
+        cancel_check = _sched_cancelled
     global _cam
     host = port = None
     with _state_lock:
@@ -685,7 +694,7 @@ def _reconnect_camera_after_drop(*, reason: str = "") -> bool:
     for delay in _CAMERA_RECONNECT_DELAYS_S:
         if delay:
             time.sleep(delay)
-        if _sched_cancelled() or _manual_disconnect:
+        if _manual_disconnect or cancel_check():
             return False
         try:
             body, status = _do_connect(str(host), int(port), set_as_default=False)
@@ -6052,7 +6061,9 @@ def api_expose():
                             pass
                     if attempts >= 2:
                         raise
-                    if not _reconnect_camera_after_drop(reason=str(exc)[:200]):
+                    if not _reconnect_camera_after_drop(
+                            reason=str(exc)[:200],
+                            cancel_check=_expose_cancel.is_set):
                         raise
                     # Firmware often parks when the camera link drops.
                     if (cmd_ra is not None and cmd_dec is not None
@@ -7683,6 +7694,23 @@ def _sched_prepare_mount() -> None:
 _MAX_FAILED_FRAMES_IN_A_ROW = 3
 
 
+def _run_frame_slots(exp_count: int, frame_or_retry) -> None:
+    """Take *exp_count* frames, retrying a failed frame within the budget.
+
+    The frame number advances only when a frame is really acquired, so a
+    failure spends the failure budget instead of an exposure slot. Counting
+    the failed attempt as a slot ended a one-frame observation after a single
+    failed frame, before the three-failure limit was ever reached.
+    """
+    frame = 0
+    while frame < exp_count:
+        outcome = frame_or_retry(frame + 1, exp_count)
+        if outcome == "stop":
+            return
+        if outcome == "ok":
+            frame += 1
+
+
 def _run_schedule_observation(idx: int, item: dict) -> None:
     """Run a single scheduled observation. Exceptions here skip only this item."""
     target    = str(item.get("target", "Unknown"))
@@ -8080,8 +8108,8 @@ def _run_schedule_observation(idx: int, item: dict) -> None:
 
     failures_in_a_row = 0
 
-    def _frame_or_retry(frame: int, total: int) -> bool:
-        """Take one frame; False only when the whole item should stop."""
+    def _frame_or_retry(frame: int, total: int) -> str:
+        """Take one frame: "ok" acquired, "retry" again, "stop" end item."""
         nonlocal failures_in_a_row
         if _take_frame(frame, total):
             failures_in_a_row = 0
@@ -8089,13 +8117,13 @@ def _run_schedule_observation(idx: int, item: dict) -> None:
                 if _sched_state.get("current_item_outcome") == "failed":
                     _sched_state["current_item_outcome"] = "started"
                     _sched_state["current_failure_reason"] = ""
-            return True
+            return "ok"
         failures_in_a_row += 1
         if (_sched_cancelled()
                 or failures_in_a_row >= _MAX_FAILED_FRAMES_IN_A_ROW):
-            return False
+            return "stop"
         _wait_for_link()
-        return not _sched_cancelled()
+        return "stop" if _sched_cancelled() else "retry"
 
     if obs_mode == "time_series" and duration_minutes > 0:
         # Continuous monitoring for the full transit/time-series window.
@@ -8112,12 +8140,11 @@ def _run_schedule_observation(idx: int, item: dict) -> None:
             remaining_s = deadline - time.monotonic()
             if remaining_s < exp_dur * 0.5:
                 break  # not enough time for a useful frame
-            if not _frame_or_retry(frame, estimated_total):
+            if _frame_or_retry(frame, estimated_total) == "stop":
                 return
     else:
-        for frame in range(1, exp_count + 1):
-            if not _frame_or_retry(frame, exp_count):
-                return
+        # A failed frame is retried in place; it does not spend a slot.
+        _run_frame_slots(exp_count, _frame_or_retry)
 
 
 def _wait_for_darkness(max_wait_s: float = 16 * 3600) -> bool:

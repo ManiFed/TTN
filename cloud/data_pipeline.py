@@ -387,25 +387,51 @@ def mark_batch_measurements(batch_id: int) -> None:
     """Mark the observations written in a batch file as sent to AAVSO.
 
     Reads them back from the stored file text, so batches made before this
-    existed are covered too.
+    existed are covered too. Older batches carry no ``bjd_tdb`` note: their
+    formatter wrote ``#DATE=BJD`` and put the barycentric timestamp in the
+    DATE column, so that column is read when the header says the dates are
+    BJD. An HJD column is ~68 s away from the BJD and is never stored as one.
+
+    A batch is only marked reconciled when every observation in it was
+    matched. Leaving it unreconciled keeps the unmatched rows pending, so
+    they are neither silently skipped nor sent twice.
     """
     batch = db.query_one("SELECT file_text FROM aavso_batches WHERE id = %s",
                          (batch_id,))
+    lines = ((batch or {}).get("file_text") or "").splitlines()
+    date_scale = ""
+    for line in lines:
+        stripped = line.strip()
+        if not stripped.startswith("#"):
+            break
+        if stripped.upper().startswith("#DATE="):
+            date_scale = stripped[len("#DATE="):].strip().upper()
+            break
     sent = []
-    for line in ((batch or {}).get("file_text") or "").splitlines():
+    unmatched = 0
+    for line in lines:
         fields = line.split(",", 14)
         if line.startswith("#") or len(fields) != 15:
             continue
         notes = dict(n.split("=", 1) for n in fields[14].split("|") if "=" in n)
-        if "node" in notes and "bjd_tdb" in notes:
-            sent.append((notes["node"], fields[0], fields[4],
-                         float(notes["bjd_tdb"])))
+        bjd = notes.get("bjd_tdb")
+        if bjd is None and date_scale == "BJD":
+            bjd = fields[1]
+        try:
+            sent.append((notes["node"], fields[0], fields[4], float(bjd)))
+        except (KeyError, TypeError, ValueError):
+            unmatched += 1
     if sent:
         db.executemany(
             """UPDATE measurements SET aavso_submitted = 1
                 WHERE node_id = %s AND REPLACE(target_name, ',', ' ') = %s
                   AND COALESCE(NULLIF(filter, ''), 'CV') = %s
                   AND ABS(bjd - %s) < 0.000001""", sent)
+    if unmatched:
+        logger.warning(
+            "Batch %s: %d observation(s) could not be matched to a "
+            "measurement — leaving the batch unreconciled", batch_id, unmatched)
+        return
     db.execute("UPDATE aavso_batches SET reconciled = 1 WHERE id = %s",
                (batch_id,))
 

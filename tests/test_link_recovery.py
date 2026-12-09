@@ -68,6 +68,33 @@ class LinkRecoveryTest(unittest.TestCase):
             self.assertTrue(dashboard._reconnect_camera_after_drop())
         self.assertEqual(connect.call_count, 2)
 
+    def test_manual_capture_reconnect_ignores_a_stale_schedule_cancel(self):
+        """A finished cancelled schedule must not block manual recovery."""
+        manual_abort = mock.Mock(return_value=False)
+        with mock.patch.object(dashboard, "_do_connect",
+                               side_effect=[({"ok": True}, 200)]) as connect, \
+             mock.patch.object(dashboard, "_sched_cancelled", return_value=True), \
+             mock.patch.dict(dashboard._state,
+                             {"server": {"address": "10.0.0.5", "port": 1}}):
+            self.assertTrue(
+                dashboard._reconnect_camera_after_drop(cancel_check=manual_abort))
+        self.assertEqual(connect.call_count, 1)
+        manual_abort.assert_called()
+
+    def test_manual_capture_reconnect_stops_on_its_own_abort(self):
+        with mock.patch.object(dashboard, "_do_connect") as connect, \
+             mock.patch.object(dashboard, "_sched_cancelled", return_value=False), \
+             mock.patch.dict(dashboard._state,
+                             {"server": {"address": "10.0.0.5", "port": 1}}):
+            self.assertFalse(dashboard._reconnect_camera_after_drop(
+                cancel_check=lambda: True))
+        connect.assert_not_called()
+
+    def test_manual_expose_passes_its_own_cancel_signal(self):
+        import inspect
+        src = inspect.getsource(dashboard.api_expose)
+        self.assertIn("cancel_check=_expose_cancel.is_set", src)
+
 
 if __name__ == "__main__":
     unittest.main()
