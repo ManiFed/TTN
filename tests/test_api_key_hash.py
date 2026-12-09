@@ -1,5 +1,5 @@
-"""API-key hashing: stored keys are scrypt rows, old plaintext rows upgrade,
-and the retired weak ``sha256$`` format is never accepted."""
+"""API-key hashing: new keys are stored as scrypt rows, and both old plaintext
+rows and retired ``sha256$`` rows keep working until they rewrite themselves."""
 
 import hashlib
 import unittest
@@ -32,11 +32,28 @@ class ApiKeyHashTest(unittest.TestCase):
         self.assertIsNotNone(node)
         ex.assert_not_called()
 
-    def test_weak_sha256_row_is_rejected(self):
+    def test_legacy_sha256_row_authenticates_and_upgrades(self):
+        # Rows written while the plain digest was the format are still live in
+        # the fleet. Rejecting them locked every such node out of the cloud.
         weak = "sha256$" + hashlib.sha256(b"secret-key").hexdigest()
         node, ex = self._auth(weak, "secret-key")
+        self.assertIsNotNone(node)
+        written = ex.call_args[0][1][0]
+        self.assertTrue(written.startswith("scrypt$"))
+        self.assertTrue(registry._verify_api_key("secret-key", written))
+
+    def test_legacy_sha256_row_rejects_the_wrong_key(self):
+        weak = "sha256$" + hashlib.sha256(b"secret-key").hexdigest()
+        node, ex = self._auth(weak, "other-key")
         self.assertIsNone(node)
         ex.assert_not_called()
+
+    def test_legacy_sha256_re_registration_is_accepted(self):
+        # A node that re-registers with its existing key must not be told the
+        # key is wrong just because its row predates the format change.
+        weak = "sha256$" + hashlib.sha256(b"secret-key").hexdigest()
+        self.assertTrue(registry._verify_api_key("secret-key", weak))
+        self.assertFalse(registry._verify_api_key("other-key", weak))
 
     def test_wrong_key_rejected_without_write(self):
         node, ex = self._auth(registry._hash_api_key("secret-key"), "nope")

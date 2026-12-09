@@ -39,8 +39,13 @@ _SCRYPT_P = 1
 _SCRYPT_DKLEN = 32
 
 
+#: Retired plain-digest format. Still read so rows written while it was the
+#: storage format keep authenticating; never written again.
+_LEGACY_FAST_PREFIX = "sha256$"
+
+
 def _is_hashed(stored) -> bool:
-    return isinstance(stored, str) and stored.startswith("scrypt$")
+    return isinstance(stored, str) and stored.startswith(("scrypt$", _LEGACY_FAST_PREFIX))
 
 
 def _hash_api_key(api_key: str) -> str:
@@ -70,6 +75,13 @@ def _hash_api_key_scrypt(api_key: str) -> str:
 
 def _verify_api_key(api_key: str, stored_hash: str) -> bool:
     raw = (api_key or "").encode("utf-8")
+    if isinstance(stored_hash, str) and stored_hash.startswith(_LEGACY_FAST_PREFIX):
+        # Read-only support for rows written by the retired format. Refusing
+        # them here would lock out every node keyed while it was live, so the
+        # row verifies once and is rewritten as scrypt by the caller.
+        expected = stored_hash[len(_LEGACY_FAST_PREFIX):]
+        actual = hashlib.sha256(raw).hexdigest()
+        return hmac.compare_digest(actual, expected)
     if isinstance(stored_hash, str) and stored_hash.startswith("scrypt$"):
         try:
             _, n_s, r_s, p_s, salt_hex, dk_hex = stored_hash.split("$", 5)
@@ -283,14 +295,15 @@ def authenticate(node_id: str, api_key: str) -> Optional[dict]:
     if _is_hashed(stored):
         if not _verify_api_key(api_key, stored):
             return None
+        if not str(stored).startswith("scrypt$"):
+            # Legacy plain-digest row: verified once, then rewritten as scrypt
+            # so the weak format leaves the table on its first use.
+            db.execute("UPDATE nodes SET api_key = %s WHERE node_id = %s",
+                       (_hash_api_key(api_key), node_id))
     else:
         if not isinstance(stored, str):
             return None
-        if stored.startswith("sha256$"):
-            # Legacy weak-hash format is no longer accepted for authentication.
-            # Force fail-closed so credentials must be re-issued through recovery.
-            return None
-        elif not secrets.compare_digest(stored, api_key):
+        if not secrets.compare_digest(stored, api_key):
             return None
         db.execute("UPDATE nodes SET api_key = %s WHERE node_id = %s",
                    (_hash_api_key(api_key), node_id))
