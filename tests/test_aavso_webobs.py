@@ -227,6 +227,34 @@ def test_session_cookie_string_becomes_session_cookies():
     assert session.cookies.get("csrftoken") == "def"
 
 
+def test_session_cookie_placeholder_is_expanded(monkeypatch):
+    """config.yaml ships ``${AAVSO_SESSION_COOKIE}`` and is not pre-expanded."""
+    monkeypatch.setenv("AAVSO_SESSION_COOKIE", "sessionid=abc; csrftoken=def")
+
+    session = W.build_session({"session_cookie": "${AAVSO_SESSION_COOKIE}"})
+
+    assert session.cookies.get("sessionid") == "abc"
+    assert session.cookies.get("csrftoken") == "def"
+
+
+def test_unset_session_cookie_placeholder_sets_no_cookies(monkeypatch):
+    monkeypatch.delenv("AAVSO_SESSION_COOKIE", raising=False)
+
+    session = W.build_session({"session_cookie": "${AAVSO_SESSION_COOKIE}"})
+
+    assert len(session.cookies) == 0
+
+
+def test_imported_cookie_is_scoped_to_the_app_host_over_https():
+    """The session follows Auth0 across hosts; the app cookie must not go too."""
+    session = W.build_session({"session_cookie": "sessionid=abc"})
+
+    cookie = next(c for c in session.cookies if c.name == "sessionid")
+    assert cookie.domain == "apps.aavso.org"
+    assert cookie.secure is True
+    assert session.cookies.get_dict(domain="auth.aavso.org") == {}
+
+
 def test_both_submitters_point_at_webobs_2():
     parsed = urlparse(W.SUBMIT_URL)
     assert parsed.hostname == "apps.aavso.org"
@@ -263,6 +291,28 @@ def test_cloud_batch_without_credentials_is_skipped():
     assert "credentials" in message
 
 
+def test_standalone_node_with_a_cookie_but_no_password_uploads(tmp_path, monkeypatch):
+    """Cookie-only sign-in is the network's route; it must not be skipped."""
+    seen = {}
+
+    def fake_submit(text, filename, cfg=None, **kwargs):
+        seen["cfg"] = cfg
+        return W.Result("accepted", accepted=1, message="accepted=1")
+
+    monkeypatch.setattr(W, "submit", fake_submit)
+
+    result = A.submit(
+        {"target_name": "SS Cyg", "hjd": 2460000.500000, "bjd": 2460000.500800,
+         "magnitude": 11.2, "uncertainty": 0.05, "quality_flag": "good"},
+        {"aavso": {"observer_code": "EGBA", "session_cookie": "sessionid=abc",
+                   "audit_dir": str(tmp_path)},
+         "cloud": {"enabled": False}},
+    )
+
+    assert result["status"] == "accepted"
+    assert seen["cfg"]["session_cookie"] == "sessionid=abc"
+
+
 def test_node_writes_the_raw_response_beside_the_submission(tmp_path, monkeypatch):
     monkeypatch.setattr(W, "submit", lambda *a, **k: W.Result(
         "accepted", accepted=1, message="accepted=1",
@@ -276,3 +326,20 @@ def test_node_writes_the_raw_response_beside_the_submission(tmp_path, monkeypatc
     assert result["status"] == "accepted"
     assert result["accepted"] == 1
     assert response_path.read_text() == "Thanks! 1 observation"
+
+
+def test_session_cookie_is_passed_through_to_the_transport(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_submit(text, filename, cfg=None, **kwargs):
+        seen["cfg"] = cfg
+        return W.Result("accepted", accepted=1, message="accepted=1")
+
+    monkeypatch.setattr(W, "submit", fake_submit)
+
+    A._post_to_webobs(
+        "HEADER\nrow\n", "", "", W.SUBMIT_URL,
+        str(tmp_path / "obs.txt"), str(tmp_path / "obs_response.txt"),
+        {"session_cookie": "sessionid=abc"})
+
+    assert seen["cfg"]["session_cookie"] == "sessionid=abc"

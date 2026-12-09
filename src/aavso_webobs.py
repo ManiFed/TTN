@@ -247,19 +247,30 @@ def _find_confirm_form(forms: Sequence[Form],
 # ── Sign-in state ──────────────────────────────────────────────────────────────
 
 def build_session(aavso_cfg: dict = None):
-    """A requests.Session carrying the configured WebObs cookie, if any."""
+    """A requests.Session carrying the configured WebObs cookie, if any.
+
+    The shipped config carries ``session_cookie: ${AAVSO_SESSION_COOKIE}`` and
+    is loaded without expanding every value, so the reference is resolved here.
+    A cookie copied from a browser belongs to the WebObs application host only:
+    the same session follows Auth0 redirects through other login hosts, and a
+    cookie with no domain would be sent to all of them.  It is scoped to the
+    submission host and marked HTTPS-only for the same reason.
+    """
     import requests
 
+    cfg = aavso_cfg or {}
     session = requests.Session()
     session.headers.update({
         "User-Agent": "The Telescope Net Node (AAVSO WebObs 2.0 uploader)",
         "Accept": "text/html,application/xhtml+xml",
     })
-    cookie = str((aavso_cfg or {}).get("session_cookie") or "").strip()
+    cookie = str(expand_env(cfg.get("session_cookie")) or "").strip()
+    host = _host(cfg.get("submit_url") or SUBMIT_URL)
     for part in cookie.split(";"):
         name, sep, value = part.partition("=")
         if sep and name.strip():
-            session.cookies.set(name.strip(), value.strip())
+            session.cookies.set(name.strip(), value.strip(),
+                                domain=host or None, secure=bool(host))
     return session
 
 

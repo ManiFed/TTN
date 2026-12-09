@@ -65,6 +65,25 @@ def test_missing_credentials_named_when_node_posts():
     assert "aavso.username/password" in pf["problems"]
 
 
+def test_session_cookie_alone_passes_preflight():
+    """The public node signs in with a browser cookie and no password."""
+    pf = preflight(_cfg(username="", password="", session_cookie="sessionid=abc"))
+    assert pf["ok"] is True
+    assert pf["credentials_set"] is True
+    assert pf["session_cookie_set"] is True
+    assert "aavso.username/password" not in pf["problems"]
+
+
+def test_unexpanded_cookie_placeholder_is_not_a_cookie(monkeypatch):
+    monkeypatch.delenv("AAVSO_SESSION_COOKIE", raising=False)
+    pf = preflight(_cfg(username="", password="",
+                        session_cookie="${AAVSO_SESSION_COOKIE}"))
+    assert pf["ok"] is False
+    assert pf["session_cookie_set"] is False
+    assert "aavso.username/password" in pf["problems"]
+
+
+
 def test_credentials_optional_when_cloud_owns_submission():
     """Cloud batching uses the network OBSCODE; node need not POST."""
     pf = preflight(_cfg(

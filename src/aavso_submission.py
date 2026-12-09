@@ -27,8 +27,8 @@ Result dict
 Config keys (config["aavso"])
 ------------------------------
     observer_code:         AAVSO observer code (OBSCODE), e.g. "MXYZ"  [required]
-    username:              AAVSO website login username                  [required to POST]
-    password:              AAVSO website login password                  [required to POST]
+    username:              AAVSO website login username       [required to POST without a cookie]
+    password:              AAVSO website login password       [required to POST without a cookie]
     audit_dir:             local directory for audit trail (default: "aavso_submissions")
     dry_run:               if true, format and save but do not POST (default: false)
     submit_poor_quality:   if true, submit even when quality_flag=="poor" (default: false)
@@ -68,8 +68,10 @@ def preflight(config: dict) -> dict:
     Problems are named after the config keys so the owner knows what to set:
     ``aavso.dry_run: true``, ``aavso.observer_code``, ``aavso.username``/``password``.
 
-    Username/password are required only when this node would POST to WebObs
-    (``aavso.submit_from_node``, defaulting to True when the cloud is off).
+    Sign-in is required only when this node would POST to WebObs
+    (``aavso.submit_from_node``, defaulting to True when the cloud is off), and
+    a browser cookie (``aavso.session_cookie``) is as good as a username and
+    password: the WebObs 2.0 route the network uses is cookie-only.
     ``dry_run`` and ``observer_code`` are always required for AAVSO-aimed runs.
     """
     aavso_cfg = config.get("aavso") or {}
@@ -79,6 +81,8 @@ def preflight(config: dict) -> dict:
     observer_code = str(aavso_cfg.get("observer_code") or "").strip()
     username = str(expand_env(aavso_cfg.get("username", "")) or "").strip()
     password = str(expand_env(aavso_cfg.get("password", "")) or "").strip()
+    session_cookie = str(expand_env(aavso_cfg.get("session_cookie", "")) or "").strip()
+    signed_in = bool((username and password) or session_cookie)
     dry_run = bool(aavso_cfg.get("dry_run", False))
     cloud_enabled = bool((config.get("cloud") or {}).get("enabled", False))
     submit_from_node = bool(aavso_cfg.get("submit_from_node", not cloud_enabled))
@@ -88,12 +92,13 @@ def preflight(config: dict) -> dict:
         problems.append("aavso.dry_run: true")
     if not observer_code:
         problems.append("aavso.observer_code")
-    if submit_from_node and (not username or not password):
+    if submit_from_node and not signed_in:
         problems.append("aavso.username/password")
 
     how = (
         "Set aavso.observer_code to your AAVSO OBSCODE, set aavso.username and "
-        "aavso.password (or export AAVSO_USERNAME / AAVSO_PASSWORD), and set "
+        "aavso.password (or export AAVSO_USERNAME / AAVSO_PASSWORD) or export "
+        "AAVSO_SESSION_COOKIE from a signed-in browser, and set "
         "aavso.dry_run: false in config.yaml — then accept or start again."
     )
     if problems:
@@ -106,7 +111,8 @@ def preflight(config: dict) -> dict:
         "ok": not problems,
         "dry_run": dry_run,
         "observer_code_set": bool(observer_code),
-        "credentials_set": bool(username and password),
+        "credentials_set": signed_in,
+        "session_cookie_set": bool(session_cookie),
         "submit_from_node": submit_from_node,
         "problems": problems,
         "message": message,
@@ -126,6 +132,7 @@ def submit(measurement: dict, config: dict) -> dict:
     observer_code = aavso_cfg.get("observer_code", "").upper().strip()
     username      = expand_env(aavso_cfg.get("username", ""))
     password      = expand_env(aavso_cfg.get("password", ""))
+    session_cookie = str(expand_env(aavso_cfg.get("session_cookie", "")) or "").strip()
     audit_dir     = Path(aavso_cfg.get("audit_dir", "aavso_submissions"))
     dry_run       = bool(aavso_cfg.get("dry_run", False))
     submit_poor   = bool(aavso_cfg.get("submit_poor_quality", False))
@@ -199,8 +206,9 @@ def submit(measurement: dict, config: dict) -> dict:
         result = _make_result("audit", 0, 0, str(file_path), None,
                               "cloud owns submission; node saved audit file only")
 
-    elif not username or not password:
-        logger.warning("aavso.username/password not configured — file saved but not submitted")
+    elif (not username or not password) and not session_cookie:
+        logger.warning("aavso.username/password and aavso.session_cookie not configured "
+                       "— file saved but not submitted")
         result = _make_result("skipped", 0, 0, str(file_path), None, "credentials not configured")
 
     else:
