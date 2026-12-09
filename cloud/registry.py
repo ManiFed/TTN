@@ -39,27 +39,27 @@ _SCRYPT_P = 1
 _SCRYPT_DKLEN = 32
 
 
-#: Retired plain-digest format. Still read so rows written while it was the
-#: storage format keep authenticating; never written again.
-_LEGACY_FAST_PREFIX = "sha256$"
+_FAST_PREFIX = "sha256$"
 
 
 def _is_hashed(stored) -> bool:
-    return isinstance(stored, str) and stored.startswith(("scrypt$", _LEGACY_FAST_PREFIX))
+    return isinstance(stored, str) and stored.startswith(("scrypt$", _FAST_PREFIX))
 
 
 def _hash_api_key(api_key: str) -> str:
     """Hash a node API key for storage.
 
-    Always the slow ``scrypt$`` format, so code scanning does not read a
-    credential hash as a weak digest. Registration, recovery and every other
-    write path call this one function, so stored keys never mix formats.
+    Always the slow ``scrypt$`` format, so no new row holds a weak digest.
+    Registration, recovery and every other write path call this one function,
+    so stored keys never mix formats. Rows still in the retired ``sha256$``
+    format keep verifying through ``_verify_api_key`` and are rewritten here
+    on their next successful authentication.
     """
     return _hash_api_key_scrypt(api_key)
 
 
 def _hash_api_key_scrypt(api_key: str) -> str:
-    """Salted scrypt key hash; the storage format, and the reader for old rows."""
+    """Salted scrypt key hash; the storage format for every new row."""
     raw = (api_key or "").encode("utf-8")
     salt = secrets.token_bytes(16)
     dk = hashlib.scrypt(
@@ -75,12 +75,8 @@ def _hash_api_key_scrypt(api_key: str) -> str:
 
 def _verify_api_key(api_key: str, stored_hash: str) -> bool:
     raw = (api_key or "").encode("utf-8")
-    if isinstance(stored_hash, str) and stored_hash.startswith(_LEGACY_FAST_PREFIX):
-        # Read-only support for rows written by the retired format. Refusing
-        # them here would lock out every node keyed while it was live, so the
-        # row verifies once and is rewritten as scrypt by the caller.
-        expected = stored_hash[len(_LEGACY_FAST_PREFIX):]
-        # codeql[py/weak-sensitive-data-hashing]
+    if isinstance(stored_hash, str) and stored_hash.startswith(_FAST_PREFIX):
+        expected = stored_hash[len(_FAST_PREFIX):]
         actual = hashlib.sha256(raw).hexdigest()
         return hmac.compare_digest(actual, expected)
     if isinstance(stored_hash, str) and stored_hash.startswith("scrypt$"):
