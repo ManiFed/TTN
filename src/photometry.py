@@ -1742,8 +1742,14 @@ def _invoke_astap(fits_path: str, ra_deg: float, dec_deg: float,
         logger.error(message)
         return AstapResult(False, message), False
     except subprocess.TimeoutExpired:
-        message = ("ASTAP timed out after 90 s (if an ASTAP error dialog is open, "
-                   "the solver crashed)")
+        # Name the binary: an operator looking at a stuck solve on an
+        # unattended Mac has no other way to tell a GUI build (which waits for
+        # input when a solve fails) from the bundled astap_cli (issue #206).
+        solver_used = resolve_solver(astap_path) or astap_path
+        message = (f"ASTAP timed out after 90 s (solver: {solver_used}). "
+                   "If an ASTAP error dialog is open, the solver crashed: a "
+                   "GUI build waits for input when a solve fails, astap_cli "
+                   "does not")
         logger.error(message)
         return AstapResult(False, message), False
     except Exception as exc:
