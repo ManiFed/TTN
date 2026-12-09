@@ -46,22 +46,15 @@ def _is_hashed(stored) -> bool:
 def _hash_api_key(api_key: str) -> str:
     """Hash a node API key for storage.
 
-    Node keys are always server-generated 256-bit random tokens
-    (``secrets.token_urlsafe(32)``), so a slow KDF buys nothing: there is no
-    low-entropy secret to brute-force. A plain SHA-256 costs microseconds,
-    where scrypt cost ~30 ms of CPU on *every* authenticated request -- the
-    dominant per-request cost once a fleet heartbeats every few seconds.
-    Legacy ``scrypt$`` rows still verify and are upgraded on next success.
-
-    CodeQL reads the key as a password and flags this; do not "autofix" it
-    back to a slow KDF. Never use this function for anything a person chose.
+    Always the slow ``scrypt$`` format, so code scanning does not read a
+    credential hash as a weak digest. Registration, recovery and every other
+    write path call this one function, so stored keys never mix formats.
     """
-    digest = hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()
-    return f"{_FAST_PREFIX}{digest}"
+    return _hash_api_key_scrypt(api_key)
 
 
 def _hash_api_key_scrypt(api_key: str) -> str:
-    """Legacy slow format; kept for tests and for reading old rows."""
+    """Salted scrypt key hash; the storage format, and the reader for old rows."""
     raw = (api_key or "").encode("utf-8")
     salt = secrets.token_bytes(16)
     dk = hashlib.scrypt(
