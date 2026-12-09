@@ -295,7 +295,7 @@
     <span class="brand-type">The Telescope Net</span>
   </a>
   <nav class="topnav" aria-label="Primary navigation">
-    <a href="#why">Why it matters</a><a href="#night">A night with it</a><a href="#science">Your data</a><a class="nav-cta" href="#start" data-start>Get started</a>
+    <a href="#science">Your data</a><a href="#night">A night with it</a><a href="#why">Why it matters</a><a class="nav-cta" href="#start" data-start>Get started</a>
   </nav>
   <div class="progress" id="progress"></div>
   <div class="utcclock" id="utcclock"></div>
@@ -311,7 +311,7 @@
           <p class="sub">The Telescope Net joins home telescopes into one network that watches stars as they change. <em>Your credited measurements go to a scientific archive that astronomers use.</em></p>
           <div class="cta-row">
             <a class="btn btn-p" href="#start" data-start>Join the network</a>
-            <a class="btn btn-g" href="#why">Lift off ↓</a>
+            <a class="btn btn-g" href="#science">Lift off ↓</a>
           </div>
           <p class="facts">100% free, always</p>
         </div>
@@ -319,15 +319,19 @@
       <div class="cue"><span>scroll to lift off</span><span class="ln"></span></div>
     </section>
 
-    <!-- 2 — why it matters -->
-    <section class="stop" id="why" data-ra="325.68" data-dec="43.59" data-fov="1.1" data-side="-1" data-time="">
+    <!-- 2 — where the data goes -->
+    <section class="stop" id="science" data-ra="210.80" data-dec="54.35" data-fov="0.7" data-side="-1" data-time="">
       <div class="sticky"><div class="wrap split">
-        <div class="panel glass">
-          <span class="kicker">Why it matters</span>
-          <h2>Someone has to be watching.</h2>
-          <p class="lead">The marked star is SS Cygni, about 370 light-years away, pulling gas from its neighbor. Every several weeks it erupts, becoming many times brighter within about a day.</p>
-          <p>Nobody can say exactly when. Big observatories can't sit and wait for it, but thousands of home telescopes could &mdash; and most spend clear nights indoors.</p>
-          <p><b>Yours can be one of the ones watching.</b></p>
+        <div class="panel glass wide">
+          <span class="kicker">Your data</span>
+          <h2>Real measurements, from your telescope.</h2>
+          <p class="lead">Measurements that pass quality checks are submitted to the <b>American Association of Variable Star Observers</b> (AAVSO), a century-old archive that professional astronomers use.</p>
+          <div class="trust-list">
+            <div class="trust-item"><b>Erupting stars</b><span>Stars like SS Cygni, caught as they flare.</span></div>
+            <div class="trust-item"><b>Pulsating &amp; eclipsing stars</b><span>Timing that reveals how stars are built.</span></div>
+            <div class="trust-item"><b>Supernovae</b><span>Watching nearby galaxies for a new exploding star.</span></div>
+            <div class="trust-item"><b>Exoplanet transits</b><span>The tiny dip as a planet crosses its star.</span></div>
+          </div>
         </div>
         <div></div>
       </div></div>
@@ -351,14 +355,17 @@
       </div></div>
     </section>
 
-    <!-- 4 — where the data goes -->
-    <section class="stop center" id="science" data-ra="210.80" data-dec="54.35" data-fov="0.7" data-side="0" data-time="">
-      <div class="sticky"><div class="wrap">
-        <div class="panel glass wide">
-          <span class="kicker">Your data</span>
-          <h2>Real measurements, from your telescope.</h2>
-          <p class="lead">Measurements that pass quality checks are submitted to the <b>American Association of Variable Star Observers</b> (AAVSO), a century-old archive that professional astronomers use.</p>
+    <!-- 4 — why it matters -->
+    <section class="stop" id="why" data-ra="325.68" data-dec="43.59" data-fov="1.1" data-side="-1" data-time="">
+      <div class="sticky"><div class="wrap split">
+        <div class="panel glass">
+          <span class="kicker">Why it matters</span>
+          <h2>Someone has to be watching.</h2>
+          <p class="lead">The marked star is SS Cygni, about 370 light-years away, pulling gas from its neighbor. Every several weeks it erupts, becoming many times brighter within about a day.</p>
+          <p>Nobody can say exactly when. Big observatories can't sit and wait for it, but thousands of home telescopes could &mdash; and most spend clear nights indoors.</p>
+          <p><b>Yours can be one of the ones watching.</b></p>
         </div>
+        <div></div>
       </div></div>
     </section>
 
@@ -455,6 +462,13 @@
       zoom:{ra:325.68, dec:43.59, fov:.9}}
   ];
   var CYCLE=7.5, aim=null;
+  // The telescope and chat hold still until the real sky is on screen (or has
+  // failed to load), so the page doesn't start performing behind a blank sky.
+  var animT0=null;
+  function beginAnimation(){
+    if(animT0!==null) return;
+    animT0=(performance.now()-T0)/1000;
+  }
   var skyZoom=null; // set once the real sky is up: flies it into a target and back
   var stillMotion=matchMedia('(prefers-reduced-motion: reduce)').matches;
   function ease(v){v=Math.max(0,Math.min(1,v));return v*v*(3-2*v);}
@@ -572,10 +586,9 @@
     if(back<=0) return;
     ex.save();ex.globalAlpha=back;ex.translate(0,(1-back)*8);
     ex.font='400 14px Geist, sans-serif';
-    var w2=ex.measureText(q.reply).width+52;
-    box(x-26,y+54,w2,42,[16,16,16,4],'rgba(8,14,30,.88)','rgba(215,228,255,.24)');
-    ex.fillStyle='#5FE39B';ex.beginPath();ex.arc(x-8,y+75,3.5,0,6.29);ex.fill();
-    ex.fillStyle='rgba(242,245,255,.90)';ex.fillText(q.reply,x+4,y+80);
+    var w2=ex.measureText(q.reply).width+36;
+    box(x-8,y+54,w2,42,[16,16,16,4],'rgba(8,14,30,.88)','rgba(215,228,255,.24)');
+    ex.fillStyle='rgba(242,245,255,.90)';ex.fillText(q.reply,x+10,y+80);
     ex.restore();
   }
 
@@ -601,7 +614,7 @@
     ridge(hz+92,16,5.6,'#0c0a0b','#030304','rgba(143,190,235,.12)');
 
     // the hero telescope and the request it is answering
-    var tt=stillMotion?5:t, i=0, total=0;
+    var tt=stillMotion?5:(animT0===null?0:t-animT0), i=0, total=0;
     requests.forEach(function(r){total+=r.dur||CYCLE;});
     var u=tt%total;
     while(u>=(requests[i].dur||CYCLE)){u-=requests[i].dur||CYCLE;i++;}
@@ -621,7 +634,7 @@
       sightline(ox,oy,ax,ay,s,t,ease((u-2.9)/.6),k<.5?(tt<CYCLE?q.name:prev.name):q.name);
     }
     telescope(px,py,s,aim,t);
-    if(W>=1100){
+    if(W>=1100 && animT0!==null){
       ex.save();ex.globalAlpha=1-ease((u-(dur-.5))/.5);
       conversation(W*.575,Math.max(130,H*.44),q,stillMotion?5:u);
       ex.restore();
@@ -850,6 +863,7 @@
   // #earth canvas in place as a permanent starfield so the page is never blank.
   function fallbackToEarth(){
     aladinSkyActive = false;
+    beginAnimation();
     var earthEl=document.getElementById('earth');
     earthEl.style.opacity='1'; earthEl.style.transform='none';
     start(null);
@@ -868,6 +882,11 @@
       });
       aladinSkyActive = true;
       annotate(aladin); start(aladin);
+      // Begin once Aladin has drawn its first frame; cap the wait so a slow
+      // survey server can't hold the page still forever.
+      try{ aladin.on('ready', beginAnimation); }catch(e){}
+      try{ aladin.on('redrawFinished', beginAnimation); }catch(e){}
+      setTimeout(beginAnimation, 5000);
     }).catch(fallbackToEarth);
   }
 
