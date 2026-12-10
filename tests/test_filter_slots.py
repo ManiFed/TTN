@@ -157,3 +157,15 @@ def test_a_bad_filter_bands_block_does_not_break_the_wheel_poll(dash):
             patch.object(dash, "_wheel", _wheel(["IR"], 0)):
         dash._read_filter_wheel()
     assert dash._state["filterwheel"]["name"] == "IR"
+
+
+def test_a_failed_wheel_read_clears_the_current_band(dash):
+    with patch.object(dash, "_wheel", _wheel(["Dark", "IR", "LP"], 1)):
+        dash._read_filter_wheel()
+    assert dash._state["filterwheel"]["current_reports_as"] == "CV"
+    broken = MagicMock()
+    broken.filter_names.side_effect = RuntimeError("wheel went away")
+    with patch.object(dash, "_wheel", broken):
+        dash._read_filter_wheel()
+    fw = dash._state["filterwheel"]
+    assert fw["name"] is None and fw["current_reports_as"] is None

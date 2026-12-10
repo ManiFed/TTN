@@ -4987,7 +4987,7 @@ def _read_filter_wheel() -> None:
         logger.warning("Could not read the filter wheel: %s", exc)
         with _state_lock:
             _state["filterwheel"].update(
-                position=None, name=None,
+                position=None, name=None, current_reports_as=None,
                 error=f"Could not read the filter wheel: {_cover_failure_reason(exc)}")
         return
     name = names[position] if 0 <= position < len(names) else None
@@ -5458,7 +5458,8 @@ def api_disconnect():
             _state["camera"]["connected"] = False
             _state["focuser"]["connected"] = False
             _state["filterwheel"].update(connected=False, supported=None, error=None,
-                                         position=None, name=None, names=[])
+                                         position=None, name=None, names=[],
+                                         reports_as={}, current_reports_as=None)
             _state["server"] = None
         try:
             if _tel is not None:
