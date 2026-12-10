@@ -171,7 +171,8 @@ exec python -m sim.observatory.solver --seed 1 --control http://127.0.0.1:32323 
 ```
 
 `--seed` must match the observatory's. `--control` lets the solver faults
-apply. A rig writes this script for you (`<rig folder>/astap-sim`).
+apply. A rig writes this script for you (`<rig folder>/astap-sim`, or
+`astap-sim.cmd` on Windows).
 
 ## Comparison stars
 

@@ -180,15 +180,35 @@ def node_config(*, sim_host: str, sim_port: int, lat: float, lon: float,
 
 
 def write_solver_script(path: Path, *, seed: int, control_url: str,
-                        mag_limit: float) -> Path:
-    """A one-line ``astap`` the NodeAgent can run like the real binary."""
+                        mag_limit: float, windows: Optional[bool] = None) -> Path:
+    """A one-line ``astap`` the NodeAgent can run like the real binary.
+
+    Returns the path actually written: on Windows a ``.cmd`` beside ``path``,
+    because Windows cannot start a ``#!/bin/sh`` script as a program and the
+    NodeAgent runs the solver directly with ``subprocess.run``.
+    """
+    if windows is None:
+        windows = os.name == "nt"
+    args = f"--seed {int(seed)} --mag-limit {mag_limit:g}"
+    if windows:
+        def cmd_quote(text: str) -> str:
+            # Inside a .cmd file only % needs escaping within double quotes.
+            return '"' + str(text).replace("%", "%%") + '"'
+        path = path.with_suffix(".cmd")
+        path.write_text(
+            "@echo off\r\n"
+            "rem Stand-in for ASTAP: solves against the simulated sky (sim/observatory).\r\n"
+            f"set \"PYTHONPATH={str(REPO).replace('%', '%%')};%PYTHONPATH%\"\r\n"
+            f"{cmd_quote(sys.executable)} -m sim.observatory.solver {args} "
+            f"--control {cmd_quote(control_url)} %*\r\n",
+            encoding="utf-8", newline="")
+        return path
     path.write_text(
         "#!/bin/sh\n"
         "# Stand-in for ASTAP: solves against the simulated sky (sim/observatory).\n"
         f"PYTHONPATH={shlex.quote(str(REPO))}${{PYTHONPATH:+:$PYTHONPATH}}\n"
         "export PYTHONPATH\n"
-        f"exec {shlex.quote(sys.executable)} -m sim.observatory.solver "
-        f"--seed {int(seed)} --mag-limit {mag_limit:g} "
+        f"exec {shlex.quote(sys.executable)} -m sim.observatory.solver {args} "
         f"--control {shlex.quote(control_url)} \"$@\"\n",
         encoding="utf-8")
     path.chmod(0o755)

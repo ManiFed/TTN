@@ -190,6 +190,23 @@ def test_rig_writes_configs_and_a_working_solver(tmp_path):
         assert bad.status_code == 400 and bad.json()["unknown"] == ["no_such_fault"]
 
 
+def test_windows_gets_a_solver_it_can_start(tmp_path, monkeypatch):
+    # Windows cannot run a #!/bin/sh file, and the NodeAgent starts the
+    # solver directly, so the rig writes a .cmd launcher there.
+    monkeypatch.setattr(rig_mod, "REPO", rig_mod.Path(r"C:\Users\me\100% TTN"))
+    path = rig_mod.write_solver_script(
+        tmp_path / "astap-sim", seed=7, control_url="http://127.0.0.1:4100",
+        mag_limit=15.5, windows=True)
+    assert path.name == "astap-sim.cmd"
+    text = path.read_bytes().decode()
+    lines = text.split("\r\n")
+    assert lines[0] == "@echo off"
+    assert r'set "PYTHONPATH=C:\Users\me\100%% TTN;%PYTHONPATH%"' in lines
+    run = lines[3]
+    assert "-m sim.observatory.solver --seed 7 --mag-limit 15.5" in run
+    assert run.endswith('--control "http://127.0.0.1:4100" %*')
+
+
 def test_rig_refuses_a_busy_node_port(tmp_path):
     import socket
     with socket.socket() as s:
