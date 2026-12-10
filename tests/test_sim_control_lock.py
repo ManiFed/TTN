@@ -139,6 +139,22 @@ def test_two_agents_take_turns_on_one_scope(tmp_path):
         assert commanded.get("ra") == pytest.approx(ra2, abs=1e-6), (commanded, mount())
         assert commanded.get("dec") == pytest.approx(dec2, abs=1e-6), (commanded, mount())
         assert _wait(lambda: not mount()["slewing"], 60), log()
+        # DIAGNOSTIC (temporary): watch the sim mount's own target for a while
+        # after Claude's goto and dump what moved it.
+        import json as _json, warnings as _warnings
+        seen = []
+        for _ in range(20):
+            seen.append((round(time.time(), 2), mount()["target"], mount()["slewing"]))
+            time.sleep(1.0)
+        hist = [(round(t, 2), ev, d) for (t, ev, d) in list(inst.sim.obs.mount.history)[-40:]]
+        dump = {"ra1": ra1, "dec1": dec1, "ra2": ra2, "dec2": dec2,
+                "here": here, "seen": seen, "mount_history": hist,
+                "sim_events": inst.sim.obs.events[-40:]}
+        _warnings.warn("GOTO DIAG " + _json.dumps(dump, default=str)
+                       + "\nNODE LOG\n" + log(250))
+        tgt = mount()["target"]
+        assert tgt["ra_hours"] == pytest.approx(ra2, abs=1e-4), _json.dumps(dump, default=str)
+        assert tgt["dec_deg"] == pytest.approx(dec2, abs=1e-4), _json.dumps(dump, default=str)
         with pytest.raises(ApiError) as refused:
             grok.post("/api/slew", {"ra": ra1, "dec": dec1}, timeout=30)
         assert refused.value.status == 423 and "'claude'" in refused.value.message
