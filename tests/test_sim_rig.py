@@ -332,7 +332,12 @@ def _measure_at(s, ra_h, dec):
     last = exposure()
     assert not last.get("error") and last.get("fits_written"), last
     fits_path = last["fits_written"][0]
-    header = fits_lite.header_dict(fits_lite.read_header(fits_path)[0])
+    # The NodeAgent reports paths relative to its working directory, the repo.
+    local_path = fits_path if os.path.isabs(fits_path) else str(rig_mod.REPO / fits_path)
+    try:
+        header = fits_lite.header_dict(fits_lite.read_header(local_path)[0])
+    except OSError as exc:
+        header = {"unreadable": str(exc)}
 
     r = requests.post(node + "/api/photometry/enqueue",
                       json={"path": fits_path, "target_name": var["name"]}, timeout=30)
