@@ -119,6 +119,10 @@ commissioning:
   enabled: true                 # starts automatically after cloud signup
   interval_s: 10
 
+control_lock:                   # one client drives the scope at a time
+  enabled: true
+  ttl_s: 600                    # runs out this long after the holder's last request
+
 image_watcher:
   enabled: true
   watch_path: ''          # set automatically when Seestar is connected

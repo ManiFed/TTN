@@ -155,18 +155,39 @@ class CloudClient:
         return self._request("DELETE", path, body=body, admin=admin)
 
 
+#: Header the node agent's control lock reads (src/control_lock.py).
+CLIENT_HEADER = "X-Telescope-Client"
+
+
+def default_client_id() -> str:
+    """This MCP server's name for the node's control lock.
+
+    TELESCOPE_MCP_CLIENT_ID wins. Give every agent that shares a telescope its
+    own fixed name ("grok", "claude"): a fixed name survives a restart of the
+    MCP server, so the agent keeps the lock it held. Without one, the name is
+    unique to this process, which still keeps two agents apart.
+    """
+    return (os.environ.get("TELESCOPE_MCP_CLIENT_ID") or "").strip() or f"mcp-{os.getpid()}"
+
+
 class AgentClient:
     """Client for the node agent running on this computer.
 
     Unreachability is the common case, not an exception: the agent may still be
     starting, or busy on a slow endpoint. Those are reported as plain sentences
     a member can act on, the same way NodeAgentClient._guard does in the app.
+
+    Every request names this client in X-Telescope-Client, so the node gives
+    the scope to one agent at a time; a command refused because another agent
+    holds the lock comes back as an ApiError (status 423) that names it.
     """
 
-    def __init__(self, base: str | None = None):
+    def __init__(self, base: str | None = None, client_id: str | None = None):
         self.base = (base or os.environ.get("TELESCOPE_MCP_AGENT_BASE")
                      or DEFAULT_AGENT_BASE).rstrip("/")
+        self.client_id = (client_id or default_client_id()).strip()
         self._session = requests.Session()
+        self._session.headers[CLIENT_HEADER] = self.client_id
 
     def _request(self, method: str, path: str, *, body: Optional[dict] = None,
                  params: Optional[dict] = None, timeout: float = 8.0) -> Any:
