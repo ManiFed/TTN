@@ -10,6 +10,10 @@ Everything the twin outputs is **synthetic projection**, and every artifact
 is stamped as such.  Nothing here reads or writes the production database,
 calls a weather API, or touches telescope hardware.
 
+> Looking for a fake telescope to test the NodeAgent and the MCP against?
+> That is `sim/observatory/` (`python -m sim observatory`), a simulated
+> Seestar behind ASCOM Alpaca. See `sim/observatory/README.md`.
+
 ## Quick start
 
 ```bash
