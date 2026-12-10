@@ -53,8 +53,14 @@ The launcher prints, for each rig, the MCP command an agent runs:
 
 ```bash
 cd <repo> && TELESCOPE_MCP_AGENT_BASE=http://127.0.0.1:5180 TELESCOPE_MCP_ENV=sim \
-    python -m telescope_mcp.local_server
+    python -m telescope_mcp.local_server --local
 ```
+
+`--local` serves the telescope tools only, with no Telescope Net account, so a
+test agent can't attach a simulated node to your real account. Each rig's
+NodeAgent also has its LAN discovery pointed at a port no Seestar answers on,
+so a simulated outage can't make it reconnect to a real telescope on your
+network.
 
 `--mcp-config FILE` writes the same as an `mcpServers` JSON file
 (`ttn-sim-1`, `ttn-sim-2`, ...) for Claude Desktop, Claude Code or any other

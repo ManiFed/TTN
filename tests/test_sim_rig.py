@@ -70,8 +70,13 @@ def test_node_config_keeps_everything_local_and_dry():
     cfg = rig_mod.node_config(
         sim_host="127.0.0.1", sim_port=40000, lat=31.5, lon=-99.2, elevation=500,
         profile="seestar_s50", solver_path="/tmp/astap-sim",
-        comparison_file="/tmp/c.json", n=2, base=base)
+        comparison_file="/tmp/c.json", n=2, base=base,
+        telescope_serial="SIM-SEESTAR-S50-0002")
     assert cfg["cloud"]["enabled"] is False and not cfg["cloud"]["api_key"]
+    # A failed sim connection must never fall back to a real Seestar on the
+    # LAN: discovery goes to a dead port, and the saved serial is the sim's.
+    assert cfg["alpaca"]["discovery_port"] not in (32227, 0, None)
+    assert cfg["observatory"]["telescope_serial"] == "SIM-SEESTAR-S50-0002"
     aavso = cfg["aavso"]
     assert aavso["dry_run"] is True and aavso["submit_from_node"] is False
     assert not aavso["password"] and "submit_url" not in aavso
@@ -118,6 +123,8 @@ def test_rig_writes_configs_and_a_working_solver(tmp_path):
         servers = rig.mcp_config()["mcpServers"]
         assert servers["ttn-sim-2"]["env"]["TELESCOPE_MCP_AGENT_BASE"] == b.agent_base
         assert servers["ttn-sim-1"]["env"]["TELESCOPE_MCP_ENV"] == "sim"
+        assert "--local" in servers["ttn-sim-1"]["args"]      # no cloud account
+        assert a.sim.cfg.serial in (a.workdir / "config.yaml").read_text()
         json.dumps(rig.describe())
 
         # Point rig 1 somewhere, take a frame, and solve it the way the
@@ -180,8 +187,10 @@ def test_rig_refuses_a_busy_node_port(tmp_path):
         rig_mod.add_arguments(ap)
         args = ap.parse_args(["--port", "0", "--node-port", str(busy),
                               "--workdir", str(tmp_path), "--no-node"])
+        rig = rig_mod.Rig(args)
         with pytest.raises(RuntimeError, match="already in use"):
-            rig_mod.Rig(args).start()
+            rig.start()
+        assert rig.instances == []          # nothing was started, nothing leaks
 
 
 # ── The whole flow through a real NodeAgent ───────────────────────────────────

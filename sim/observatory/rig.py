@@ -56,6 +56,13 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+def free_udp_port() -> int:
+    """A UDP port nothing listens on, for the rig's discovery broadcasts."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 def _port_in_use(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.settimeout(0.3)
@@ -76,7 +83,9 @@ def _base_config() -> dict:
 def node_config(*, sim_host: str, sim_port: int, lat: float, lon: float,
                 elevation: float, profile: str, solver_path: str,
                 comparison_file: str, n: int, connect: bool = True,
-                log_level: str = "INFO", base: Optional[dict] = None) -> dict:
+                log_level: str = "INFO", base: Optional[dict] = None,
+                telescope_serial: str = "",
+                discovery_port: Optional[int] = None) -> dict:
     """The NodeAgent config.yaml for one rig."""
     prof = PROFILES[profile]
     cfg = copy.deepcopy(base if base is not None else _base_config())
@@ -88,7 +97,12 @@ def node_config(*, sim_host: str, sim_port: int, lat: float, lon: float,
         # blank, the agent has to connect (or discover) itself.
         "default_server": {"address": sim_host if connect else "",
                            "port": sim_port},
-        "discovery_timeout": 2,
+        # When the sim connection fails (a fault, a restart), the supervisor
+        # falls back to LAN discovery and may take a lone Seestar that
+        # answers. Real ones answer on 32227, so the rig broadcasts on a port
+        # nothing listens on: a simulated outage never reaches real hardware.
+        "discovery_port": int(discovery_port) if discovery_port else free_udp_port(),
+        "discovery_timeout": 1,
     }
     cfg["devices"] = {
         "telescope": {"enabled": True, "device_number": 0},
@@ -102,6 +116,7 @@ def node_config(*, sim_host: str, sim_port: int, lat: float, lon: float,
         **(cfg.get("observatory") or {}),
         **site, "elevation": elevation,
         "name": f"TTN simulator {n}",
+        "telescope_serial": telescope_serial,
         "telescope": prof.model,
         "instrument": f"{prof.model} {prof.sensor_name} (simulated)",
         "observer": "",
@@ -190,13 +205,17 @@ class RigInstance:
         return {"TELESCOPE_MCP_AGENT_BASE": self.agent_base,
                 "TELESCOPE_MCP_ENV": "sim"}
 
+    # --local: telescope tools only, no network account, so a test agent
+    # can't attach a simulated node to the member's real cloud account.
+    MCP_ARGS = ["-m", "telescope_mcp.local_server", "--local"]
+
     def mcp_command(self) -> list:
-        return [sys.executable, "-m", "telescope_mcp.local_server"]
+        return [sys.executable, *self.MCP_ARGS]
 
     def mcp_server_entry(self) -> dict:
         """An ``mcpServers`` entry for Claude Desktop / Claude Code / others."""
         return {"command": sys.executable,
-                "args": ["-m", "telescope_mcp.local_server"],
+                "args": list(self.MCP_ARGS),
                 "cwd": str(REPO),
                 "env": {**self.mcp_env(), "PYTHONPATH": str(REPO)}}
 
@@ -288,19 +307,36 @@ class Rig:
         dirs = [root / f"rig{i + 1}" for i in range(a.instances)]
         for d in dirs:
             d.mkdir(parents=True, exist_ok=True)
+        # Settle the NodeAgent ports before anything starts listening, so a
+        # busy port leaves nothing behind.
+        if a.node_port:
+            ports = [a.node_port + i for i in range(a.instances)]
+            busy = [p for p in ports if _port_in_use(p)]
+            if busy:
+                raise RuntimeError(
+                    f"port {busy[0]} is already in use; pick another --node-port")
+        else:
+            ports = [free_port() for _ in range(a.instances)]
         servers = obs_cli.build_servers(
             a, comparison_files=[str(d / "sim_comparison_stars.json") for d in dirs])
+        try:
+            self._configure(servers, dirs, ports)
+        except BaseException:
+            started = {id(inst.sim) for inst in self.instances}
+            self.stop()
+            for srv in servers:
+                if id(srv) not in started:
+                    srv._httpd.server_close()   # built but never served
+            raise
+        if not a.no_node:
+            self.wait_ready(timeout)
+        return self
+
+    def _configure(self, servers: list, dirs: list, ports: list) -> None:
+        a = self.args
         base = _base_config()
-        for i, (srv, d) in enumerate(zip(servers, dirs)):
+        for i, (srv, d, port) in enumerate(zip(servers, dirs, ports)):
             srv.start()
-            if a.node_port:
-                port = a.node_port + i
-                if _port_in_use(port):
-                    self.stop()
-                    raise RuntimeError(
-                        f"port {port} is already in use; pick another --node-port")
-            else:
-                port = free_port()
             inst = RigInstance(i + 1, srv, d, port)
             self.instances.append(inst)
             solver = write_solver_script(
@@ -313,13 +349,10 @@ class Rig:
                 solver_path=str(solver),
                 comparison_file=srv.cfg.comparison_file or "",
                 n=i + 1, connect=not a.no_connect, log_level=a.log_level,
-                base=base)
+                base=base, telescope_serial=srv.cfg.serial)
             _write_yaml(d / "config.yaml", cfg)
             if not a.no_node:
                 inst.start_node(a.log_level)
-        if not a.no_node:
-            self.wait_ready(timeout)
-        return self
 
     def wait_ready(self, timeout: float) -> None:
         deadline = time.monotonic() + timeout
