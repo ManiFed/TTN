@@ -40,11 +40,13 @@ _SCRYPT_P = 1
 _SCRYPT_DKLEN = 32
 
 
-_FAST_PREFIX = "sha256$"
+# Retired formats stay listed so their rows are never compared as plaintext
+# keys, which would let the stored digest itself be used to sign in.
+_HASH_PREFIXES = ("scrypt$", "sha256$")
 
 
 def _is_hashed(stored) -> bool:
-    return isinstance(stored, str) and stored.startswith(("scrypt$", _FAST_PREFIX))
+    return isinstance(stored, str) and stored.startswith(_HASH_PREFIXES)
 
 
 def _hash_api_key(api_key: str) -> str:
@@ -52,9 +54,8 @@ def _hash_api_key(api_key: str) -> str:
 
     Always the slow ``scrypt$`` format, so no new row holds a weak digest.
     Registration, recovery and every other write path call this one function,
-    so stored keys never mix formats. Rows still in the retired ``sha256$``
-    format keep verifying through ``_verify_api_key`` and are rewritten here
-    on their next successful authentication.
+    so every new row uses one format. Rows still in the retired ``sha256$``
+    format no longer verify; those nodes need a new key (see ``rekey_node``).
     """
     return _hash_api_key_scrypt(api_key)
 
@@ -76,10 +77,6 @@ def _hash_api_key_scrypt(api_key: str) -> str:
 
 def _verify_api_key(api_key: str, stored_hash: str) -> bool:
     raw = (api_key or "").encode("utf-8")
-    if isinstance(stored_hash, str) and stored_hash.startswith(_FAST_PREFIX):
-        expected = stored_hash[len(_FAST_PREFIX):]
-        actual = hashlib.sha256(raw).hexdigest()
-        return hmac.compare_digest(actual, expected)
     if isinstance(stored_hash, str) and stored_hash.startswith("scrypt$"):
         try:
             _, n_s, r_s, p_s, salt_hex, dk_hex = stored_hash.split("$", 5)
@@ -143,9 +140,6 @@ def register_node(info: dict, lp_api_key: str = "", trusted_relink: bool = False
         if existing and not trusted_relink:
             if not _verify_api_key(info.get("api_key", ""), existing["api_key"]):
                 raise ValueError("node_id already registered with a different API key")
-            if not str(existing.get("api_key") or "").startswith("scrypt$"):
-                # The upsert below writes existing["api_key"] back.
-                existing["api_key"] = _hash_api_key(info.get("api_key", ""))
 
     if existing and trusted_relink:
         node_id = existing["node_id"]
@@ -293,15 +287,6 @@ def authenticate(node_id: str, api_key: str) -> Optional[dict]:
     if _is_hashed(stored):
         if not _verify_api_key(api_key, stored):
             return None
-        if not str(stored).startswith("scrypt$"):
-            # Legacy plain-digest row: verified once, then rewritten as scrypt
-            # so the weak format leaves the table on its first use. The old
-            # hash stays in the WHERE clause, so a key that rekey_node() or
-            # reissue_api_key() rotated since this read is not overwritten.
-            db.execute(
-                "UPDATE nodes SET api_key = %s WHERE node_id = %s AND api_key = %s",
-                (_hash_api_key(api_key), node_id, stored),
-            )
     else:
         if not isinstance(stored, str):
             return None
