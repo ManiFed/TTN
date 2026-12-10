@@ -245,9 +245,10 @@ class MountModel:
         if self.at_park:
             raise AlpacaError(INVALID_WHILE_PARKED, f"{what} is invalid while parked")
 
-    def _start_slew(self, end: tuple, then: str) -> float:
-        t = self._now()
-        start = self._axes_at(t)
+    def _start_slew(self, end: tuple, then: str, *, start: Optional[tuple] = None,
+                    t: Optional[float] = None) -> float:
+        t = self._now() if t is None else t
+        start = self._axes_at(t) if start is None else start
         d1 = abs(end[0] - start[0])
         d2 = abs(_wrap180(end[1] - start[1]))
         duration = max(d1, d2) / max(self.slew_rate, 1e-6)
@@ -270,12 +271,18 @@ class MountModel:
             if alt < self.min_alt:
                 raise AlpacaError(INVALID_VALUE,
                                   f"Target is below the horizon (alt {alt:.1f}°)")
+            # Where the axes are now, worked out from the OLD target: a mount
+            # that was tracking follows its target, so setting the new one
+            # first made every goto from tracking start at its own end and
+            # finish at once.
+            t = self._now()
+            start = self._axes_at(t)
             self.target = (ra_deg, dec_deg)
-            end = self.believed_axes_for(ra_deg, dec_deg, self._now())
+            end = self.believed_axes_for(ra_deg, dec_deg, t)
             then = "track" if self.tracking or self.mount_type == "alt_az" else "hold"
             if self.mount_type == "alt_az":
                 self.tracking = True     # the Seestar starts tracking on a goto
-            d = self._start_slew(end, then)
+            d = self._start_slew(end, then, start=start, t=t)
             self._log("slew", ra_h=ra_hours, dec=dec_deg, duration=round(d, 2))
             return d
 

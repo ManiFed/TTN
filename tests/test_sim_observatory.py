@@ -125,6 +125,25 @@ def test_goto_lands_on_target_and_tracks():
     assert abs(ra_h - ra) < 1e-6 and abs(dec - 45.0) < 1e-6
 
 
+def test_goto_from_tracking_takes_time_and_moves_through_the_sky():
+    # A tracking mount follows its target, so the new goto has to start from
+    # where the OLD target is. It used to start at its own end and finish at once.
+    m, t = _mount()
+    ra = _overhead(-99.2)
+    t[0] += m.slew_to_radec(ra, 45.0) + 2
+    assert not m.slewing and m.tracking
+    start = m._axes_at(t[0])
+    d = m.slew_to_radec((ra - 1.5) % 24.0, 25.0)
+    assert d > 1.0
+    assert m.slewing
+    assert max(abs(a - b) for a, b in zip(m._axes_at(t[0]), start)) < 1e-6
+    t[0] += d + 2
+    assert not m.slewing
+    assert m.snapshot()["true_error_deg"] < 1e-6
+    ra_h, dec = m.reported_radec()
+    assert abs(ra_h - (ra - 1.5) % 24.0) < 1e-6 and abs(dec - 25.0) < 1e-6
+
+
 def test_wrong_clock_points_far_off_while_reporting_the_target():
     m, t = _mount()
     m.clock_offset_s = 2 * 3600
