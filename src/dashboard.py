@@ -3141,7 +3141,29 @@ _center_state: dict = {
     "iterations": [],     # list of CenterIteration dicts
     "result":     None,   # CenterResult.as_dict() on completion
     "error":      None,
+    "run_id":     0,      # bumped when a run starts; /api/center/run returns it
 }
+
+
+def _claim_center_run(target_ra_deg: float, target_dec_deg: float) -> Optional[int]:
+    """Mark a centering run as started and return its run_id, or None if one
+    is already running. Call with _center_lock held.
+
+    /api/center/run does this before starting the thread, so a status read
+    right after the request already shows this run (an agent polling for
+    running=False used to read the idle state, or the last run's result, as
+    this run's outcome), and two quick requests can't both start a thread.
+    """
+    if _center_state["running"]:
+        return None
+    run_id = int(_center_state.get("run_id") or 0) + 1
+    _center_state.update({
+        "running": True, "cancelled": False,
+        "target_ra": target_ra_deg, "target_dec": target_dec_deg,
+        "iterations": [], "result": None, "error": None,
+        "run_id": run_id,
+    })
+    return run_id
 
 
 class _LockedDeviceProxy:
@@ -3195,8 +3217,44 @@ def _run_centering_bg(
     tolerance_arcmin: float,
     max_iterations: int,
     settle_s: float,
+    claimed_run_id: Optional[int] = None,
 ) -> None:
-    """Background thread: slew → plate-solve → correct until target is centered."""
+    """Background thread: slew → plate-solve → correct until target is centered.
+
+    ``claimed_run_id`` is set when the caller already marked the run started
+    with _claim_center_run; otherwise this marks it.
+    """
+    if claimed_run_id is None:
+        with _center_lock:
+            _center_state.update({
+                "running": True, "cancelled": False,
+                "target_ra": target_ra_deg, "target_dec": target_dec_deg,
+                "iterations": [], "result": None, "error": None,
+                "run_id": int(_center_state.get("run_id") or 0) + 1,
+            })
+    try:
+        _center_run_body(target_ra_deg, target_dec_deg, exposure_s,
+                         tolerance_arcmin, max_iterations, settle_s)
+    except Exception as exc:
+        # Anything raised before the solver loop (a bad config, an import)
+        # still ends the run with a reason instead of leaving it unexplained.
+        with _center_lock:
+            if _center_state.get("error") is None and _center_state.get("result") is None:
+                _center_state["error"] = f"Auto-centering crashed: {exc}"
+        logger.error("Auto-centering crashed: %s", exc, exc_info=True)
+    finally:
+        with _center_lock:
+            _center_state["running"] = False
+
+
+def _center_run_body(
+    target_ra_deg: float,
+    target_dec_deg: float,
+    exposure_s: float,
+    tolerance_arcmin: float,
+    max_iterations: int,
+    settle_s: float,
+) -> None:
     from alpaca.platesolve import (
         BlankFrameError, CenteringCancelled, CenteringError,
         center_on_target_device,
@@ -3211,13 +3269,6 @@ def _run_centering_bg(
         else phot.get("astap_path", "astap")
     )
     radius   = float(phot.get("astap_search_radius", 10))
-
-    with _center_lock:
-        _center_state.update({
-            "running": True, "cancelled": False,
-            "target_ra": target_ra_deg, "target_dec": target_dec_deg,
-            "iterations": [], "result": None, "error": None,
-        })
 
     def _cancelled() -> bool:
         with _center_lock:
@@ -7326,18 +7377,30 @@ def api_center_start():
     max_iter   = _num("max_iterations", 4, int)
     settle_s   = _num("settle_s", 2.0, float)
 
+    with _center_lock:
+        run_id = _claim_center_run(ra_h * 15.0, dec_deg)
+    if run_id is None:
+        return jsonify({"error": "Auto-centering already running"}), 409
     t = threading.Thread(
         target=_run_centering_bg,
         args=(ra_h * 15.0, dec_deg, exposure_s, tolerance, max_iter, settle_s),
+        kwargs={"claimed_run_id": run_id},
         daemon=True,
         name="auto-center",
     )
-    t.start()
+    try:
+        t.start()
+    except Exception as exc:
+        with _center_lock:
+            _center_state.update({"running": False,
+                                  "error": f"Auto-centering could not start: {exc}"})
+        logger.error("Auto-centering could not start: %s", exc)
+        return jsonify({"error": "Auto-centering could not start"}), 500
     logger.info(
         "Auto-centering started → RA=%.4f h Dec=%.4f° (tol=%.1f′ max_iter=%d exp=%.1fs)",
         ra_h, dec_deg, tolerance, max_iter, exposure_s,
     )
-    return jsonify({"ok": True})
+    return jsonify({"ok": True, "run_id": run_id})
 
 
 @app.route("/api/center/run", methods=["DELETE"])
