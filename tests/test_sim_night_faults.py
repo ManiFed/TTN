@@ -180,6 +180,14 @@ def test_back_to_back_exposures_survive_the_capture_faults(night):
         shape = fits.getdata(local).shape
         # A truncated readout still makes a big file, so check the frame size.
         assert set(shape[-2:]) == full, (i, path, shape, full)
+        # The jump after the first readout leaves the mount about 27° away, on
+        # the stale 20.22h +38.4 field, so a second frame taken without a
+        # reslew lands there. 2° allows for the scenario's goto error.
+        frame = requests.get(s.sim + "/sim/v1/frame", timeout=10).json()
+        centre = frame["true_center"]
+        off = skymath.angular_separation_deg(centre["ra_deg"], centre["dec_deg"],
+                                             ra_h * 15.0, dec)
+        assert off < 2.0, (f"frame {i} was taken {off:.1f}° from the target", s.log(80))
 
 
 def test_camera_that_starts_disconnected_is_reconnected(night):
