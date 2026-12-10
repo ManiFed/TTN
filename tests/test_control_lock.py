@@ -146,6 +146,17 @@ def test_acquire_renews_for_the_holder_and_refuses_others():
     assert not ok and body["code"] == "client_required"
 
 
+def test_reset_frees_the_lock_and_forgets_the_last_event():
+    lock, _ = _lock()
+    lock.check("POST", "/api/slew", "grok")
+    assert "last_event" in lock.status()
+    lock.reset()
+    assert lock.holder() is None
+    assert "last_event" not in lock.status()
+    assert lock.check("POST", "/api/slew", "claude") is None
+    assert lock.holder() == "claude"
+
+
 def test_ttl_is_clamped():
     assert cl.clamp_ttl(0) == cl.MIN_TTL_S
     assert cl.clamp_ttl(10 ** 9) == cl.MAX_TTL_S
