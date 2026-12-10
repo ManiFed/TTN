@@ -64,8 +64,8 @@ from src import setup_assistant
 from src.commissioning import CommissioningManager
 from src import seestar_smb
 from src.atomic_write import atomic_write_text
-from src.control_lock import (CLIENT_HEADER, ControlLock, InvalidClient,
-                              normalise_client)
+from src.control_lock import (CLIENT_HEADER, INVALID_CLIENT_MESSAGE,
+                              ControlLock, InvalidClient, normalise_client)
 
 
 app = Flask(__name__)
@@ -105,6 +105,11 @@ def _reject_cross_origin():
 _control_lock = ControlLock()
 
 
+def _bad_client_response():
+    """400 for an unusable client name, with a fixed message."""
+    return jsonify({"error": INVALID_CLIENT_MESSAGE, "code": "bad_client"}), 400
+
+
 def _request_client() -> str:
     """The name the caller gave in X-Telescope-Client ("" for none)."""
     return normalise_client(request.headers.get(CLIENT_HEADER))
@@ -116,8 +121,8 @@ def _enforce_control_lock():
     the control lock. Reads and stops always go through."""
     try:
         client = _request_client()
-    except InvalidClient as exc:
-        return jsonify({"error": str(exc), "code": "bad_client"}), 400
+    except InvalidClient:
+        return _bad_client_response()
     refusal = _control_lock.check(request.method, request.path, client)
     if refusal is not None:
         logger.warning("Refused %s %s from %s: control lock held by '%s'",
@@ -133,8 +138,8 @@ def api_control_status():
     """Who holds the control lock, if anyone, and when it runs out."""
     try:
         client = _request_client()
-    except InvalidClient as exc:
-        return jsonify({"error": str(exc), "code": "bad_client"}), 400
+    except InvalidClient:
+        return _bad_client_response()
     return jsonify(_control_lock.status(client))
 
 
@@ -149,8 +154,8 @@ def api_control_acquire():
     data = request.get_json(silent=True) or {}
     try:
         client = _request_client()
-    except InvalidClient as exc:
-        return jsonify({"error": str(exc), "code": "bad_client"}), 400
+    except InvalidClient:
+        return _bad_client_response()
     ok, body = _control_lock.acquire(client, label=str(data.get("label") or ""),
                                      ttl_s=data.get("ttl_s"))
     if ok:
@@ -168,8 +173,8 @@ def api_control_release():
     data = request.get_json(silent=True) or {}
     try:
         client = _request_client()
-    except InvalidClient as exc:
-        return jsonify({"error": str(exc), "code": "bad_client"}), 400
+    except InvalidClient:
+        return _bad_client_response()
     force = data.get("force") is True or str(data.get("force")).lower() == "true"
     ok, body = _control_lock.release(client, force=force,
                                      reason=str(data.get("reason") or ""))

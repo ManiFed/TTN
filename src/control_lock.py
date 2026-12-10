@@ -70,6 +70,11 @@ LOCK_ROUTE_PREFIX = "/api/control"
 _CLIENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+ -]{0,63}$")
 
 
+INVALID_CLIENT_MESSAGE = (
+    f"{CLIENT_HEADER} must be 1 to 64 letters, digits or ._:@+- "
+    "and spaces, starting with a letter or digit.")
+
+
 class InvalidClient(ValueError):
     """The client name in the header is not usable."""
 
@@ -80,9 +85,7 @@ def normalise_client(value: Optional[str]) -> str:
     if not name:
         return ""
     if not _CLIENT_RE.match(name):
-        raise InvalidClient(
-            f"{CLIENT_HEADER} must be 1 to 64 letters, digits or ._:@+- "
-            "and spaces, starting with a letter or digit.")
+        raise InvalidClient(INVALID_CLIENT_MESSAGE)
     return name
 
 
@@ -276,8 +279,8 @@ class ControlLock:
         """Gate one request. None means go ahead; a dict is the 423 body."""
         method = (method or "GET").upper()
         path = path.rstrip("/") or "/"
-        if path == LOCK_ROUTE_PREFIX or path.startswith(LOCK_ROUTE_PREFIX + "/"):
-            return None
+        lock_route = (path == LOCK_ROUTE_PREFIX
+                      or path.startswith(LOCK_ROUTE_PREFIX + "/"))
         if not self.enabled:
             return None
         with self._mutex:
@@ -285,7 +288,13 @@ class ControlLock:
             h = self._holder
             mine = h is not None and bool(client) and h["client"] == client
             if mine:
+                # Every request from the holder keeps its lock alive,
+                # including polls of /api/control itself.
                 self._renew_locked()
+            if lock_route:
+                # The lock's own routes are never refused; the handlers
+                # decide what acquire and release may do.
+                return None
             if method in READ_METHODS:
                 return None
             if (method, path) in SAFETY_ROUTES:

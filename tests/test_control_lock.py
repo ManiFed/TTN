@@ -116,6 +116,23 @@ def test_status_polls_from_the_holder_keep_it():
     assert lock.status()["last_event"]["event"] == "expired"
 
 
+def test_polling_the_lock_route_keeps_the_holders_lock():
+    # node_control_lock polls GET /api/control; that has to count as the
+    # holder still being there, like any other request it makes.
+    lock, clock = _lock(ttl=60)
+    lock.check("POST", "/api/slew", "grok")
+    for _ in range(5):
+        clock.t += 50
+        assert lock.check("GET", "/api/control", "grok") is None
+    assert lock.holder() == "grok"
+    assert lock.check("POST", "/api/slew", "claude") is not None
+    # Another client reading the lock does not keep it alive.
+    clock.t += 50
+    assert lock.check("GET", "/api/control", "claude") is None
+    clock.t += 20
+    assert lock.holder() is None
+
+
 def test_acquire_renews_for_the_holder_and_refuses_others():
     lock, clock = _lock(ttl=60)
     ok, body = lock.acquire("grok", ttl_s=3600, label="run")
@@ -258,6 +275,7 @@ def test_node_rejects_a_malformed_client_name(node):
     _, client, _ = node
     r = client.get("/api/control", headers=_as("<bad>"))
     assert r.status_code == 400 and r.get_json()["code"] == "bad_client"
+    assert r.get_json()["error"] == cl.INVALID_CLIENT_MESSAGE
     r = client.post("/api/slew", json={}, headers=_as("<bad>"))
     assert r.status_code == 400
 
