@@ -26,6 +26,16 @@ _STATE_DOWNLOAD = 4
 _STATE_ERROR = 5
 
 
+def _is_capture_active_refusal(exc: Exception) -> bool:
+    """True for the Seestar's "capture is active" refusal of StartExposure.
+
+    Matched on the message, because 1279 alone is ALPACA's generic driver
+    error and also covers refusals an abort must not paper over (#68).
+    """
+    return (getattr(exc, "code", None) == 1279
+            and "capture is active" in str(exc).lower())
+
+
 class Camera:
     def __init__(self, host: str, port: int, device_number: int = 0, api_version: int = 1):
         self._c = AlpacaClient(host, port, "camera", device_number, api_version)
@@ -126,6 +136,7 @@ class Camera:
         light: bool = True,
         readout_timeout: float = 120.0,
         cancel_check: Optional[Callable[[], bool]] = None,
+        on_image_ready: Optional[Callable[[], None]] = None,
     ) -> None:
         """
         Start an exposure and wait until the image is ready in the download buffer.
@@ -137,7 +148,15 @@ class Camera:
                           large/slow sensors or a slow network link)
         cancel_check    – optional zero-arg callable polled during the wait; if
                           it returns True the exposure is aborted on the camera
-                          and ExposureCancelled is raised.
+                          and ExposureCancelled is raised. It is polled only
+                          until ImageReady first turns true: the light is in
+                          by then, and the Seestar can keep saying EXPOSING
+                          through its readout (#128), so an abort there would
+                          throw away a finished frame.
+        on_image_ready  – optional zero-arg callable run once, the moment
+                          ImageReady first turns true, so a caller can check
+                          the pointing then rather than after the readout,
+                          when the mount may already have jumped (#120).
         """
         logger.info("Starting %.2f s %s exposure", duration, "light" if light else "dark")
         # Pre-flight: reclaim a leftover firmware capture-active latch so the
@@ -153,7 +172,25 @@ class Camera:
                 self.clear_capture_latch(settle_s=5.0)
         except Exception as exc:
             logger.debug("StartExposure preflight latch clear skipped: %s", exc)
-        self._c._put("startexposure", Duration=duration, Light=light)
+        try:
+            self._c._put("startexposure", Duration=duration, Light=light)
+        except Exception as exc:
+            # The Seestar can report IDLE and still refuse the next
+            # StartExposure for a few seconds after a finished frame, so the
+            # preflight above (which only aborts a non-IDLE camera) misses it.
+            # An abort releases that latch; retry once (issue #133).
+            if not _is_capture_active_refusal(exc):
+                raise
+            logger.warning(
+                "StartExposure refused with 'capture is active' while idle — "
+                "aborting to release the capture latch and retrying once "
+                "(issue #133)")
+            try:
+                self._c._put("abortexposure")
+            except Exception as abort_exc:
+                logger.warning("capture-latch abort failed: %s", abort_exc)
+            self._wait_capture_idle(settle_s=5.0)
+            self._c._put("startexposure", Duration=duration, Light=light)
 
         # Poll imageready — the authoritative ALPACA flag that the image has
         # landed in the download buffer.  Do NOT gate on CameraState == IDLE:
@@ -165,14 +202,20 @@ class Camera:
         # buffer is what left node_expose hanging after a failed center (#52).
         idle_grace = max(5.0, min(15.0, duration + 5.0))
         idle_since: Optional[float] = None
+        ready_seen = False
         while time.monotonic() < deadline:
-            if cancel_check is not None and cancel_check():
+            if (not ready_seen and cancel_check is not None
+                    and cancel_check()):
                 self.abort_exposure()
                 raise ExposureCancelled("Exposure cancelled")
             state = self.camera_state()
             if state == _STATE_ERROR:
                 raise RuntimeError("Camera entered error state during exposure")
             if self.image_ready():
+                if not ready_seen:
+                    ready_seen = True
+                    if on_image_ready is not None:
+                        on_image_ready()
                 # Seestar can flip ImageReady while still reporting EXPOSING (2);
                 # imagearray then returns "no image available" (Starfront 2026-09-16).
                 # Accept ImageReady in IDLE/READING/DOWNLOAD; keep waiting if still
