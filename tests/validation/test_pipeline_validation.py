@@ -147,7 +147,7 @@ def test_nonpositive_flux_reports_field_sources(tmp_path, monkeypatch, blank):
     # Keep the rejection deterministic across aperture-library versions.
     monkeypatch.setattr(
         photometry, "_aperture_photometry",
-        lambda data, positions, *args: (-np.ones(len(positions)), np.ones(len(positions))),
+        lambda data, positions, *args, **kwargs: (-np.ones(len(positions)), np.ones(len(positions))),
     )
 
     result, rejection = run_pipeline_ex(scene.fits_path, scene.config())
