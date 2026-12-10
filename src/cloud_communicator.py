@@ -391,8 +391,9 @@ class CloudCommunicator:
         if api_key:
             self.install_credentials(self._node_id, api_key)
             return True
-        self._recovery_token = recovery
-        if recovery and self._rekey():
+        # Passed straight through: a successful rekey stores the new token,
+        # and a failed one reads the keychain again next time.
+        if recovery and self._rekey(recovery):
             return True
         self._register_failures += 1
         self._register_next_attempt = now + min(
@@ -682,7 +683,7 @@ class CloudCommunicator:
                 return
             self._clear_credentials("invalid node credentials")
 
-    def _rekey(self) -> bool:
+    def _rekey(self, token: str = "") -> bool:
         """POST the recovery_token to trade it for a fresh api_key without
         losing node_id (see cloud/registry.py rekey_node). Deliberately not
         routed through _post()/_get() -- those call _handle_unauthorized on
@@ -692,7 +693,8 @@ class CloudCommunicator:
         try:
             resp = requests.post(
                 self._url + "/api/v1/nodes/rekey",
-                json={"node_id": self._node_id, "recovery_token": self._recovery_token},
+                json={"node_id": self._node_id,
+                      "recovery_token": token or self._recovery_token},
                 timeout=30)
         except requests.RequestException as exc:
             logger.warning("Recovery-token rekey request failed: %s", exc)
