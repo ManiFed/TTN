@@ -118,6 +118,25 @@ class StrangerTelescopeTest(_Fixture):
 
 class IdentityReuseTest(_Fixture):
 
+    def test_another_accounts_lost_node_is_replaced_with_a_location(self):
+        self.identity = {"registered": False, "node_id": "node_theirs"}
+        base_get = self.agent.get.side_effect
+
+        def agent_get(path, params=None, timeout=8.0):
+            if path == "/api/config/parsed":
+                return {"observatory": {"latitude": 41.0, "longitude": -73.0}}
+            return base_get(path, params, timeout)
+
+        self.agent.get.side_effect = agent_get
+        self.client.post.side_effect = [
+            ApiError(404, "node not found"),
+            {"node_id": "node_new", "api_key": "KEY-NEW"}]
+        ok, text, _ = call(self.server, "connect_my_telescope", {})
+        self.assertTrue(ok, text)
+        retry = self.client.post.call_args_list[1][0][1]
+        self.assertNotIn("node_id", retry)
+        self.assertEqual((retry["latitude"], retry["longitude"]), (41.0, -73.0))
+
     def test_an_existing_registration_is_claimed_not_duplicated(self):
         """The orphan-prevention path: reuse this computer's node."""
         self.identity = {"registered": True, "node_id": "node_old",

@@ -142,6 +142,22 @@ def _needs_confirmation(steps: list, servers: list) -> dict:
     }
 
 
+def _saved_location(agent: AgentClient) -> dict:
+    """Latitude/longitude from the node's config, or {} if never set."""
+    try:
+        cfg = agent.get("/api/config/parsed", timeout=8.0)
+        obs = (cfg or {}).get("observatory") or {}
+        lat, lon = float(obs["latitude"]), float(obs["longitude"])
+    except (ApiError, AttributeError, KeyError, TypeError, ValueError):
+        return {}
+    if lat == 0.0 and lon == 0.0:
+        return {}
+    out = {"latitude": lat, "longitude": lon}
+    if obs.get("telescope"):
+        out["telescope_model"] = str(obs["telescope"])
+    return out
+
+
 def register(server, agent: AgentClient, client: CloudClient) -> None:
 
     @server.tool()
@@ -284,7 +300,17 @@ def register(server, agent: AgentClient, client: CloudClient) -> None:
                     raise
                 # Not this account's node, so it cannot be restored.
                 body.pop("node_id")
-                attached = client.post("/me/nodes/attach", body)
+                where = _saved_location(agent)
+                if not where:
+                    steps.append(_step("attach", False,
+                                       "No saved location for this telescope."))
+                    return {"connected": False, "steps": steps,
+                            "detail": "The old sign-in belongs to another "
+                                      "account, and a new one needs the "
+                                      "telescope's location. Set the latitude "
+                                      "and longitude in the dashboard, then "
+                                      "try again."}
+                attached = client.post("/me/nodes/attach", {**body, **where})
         except ApiError as exc:
             steps.append(_step("attach", False, exc.message))
             return {"connected": False, "steps": steps,
