@@ -1,10 +1,17 @@
-"""API-key hashing: new keys are stored as scrypt rows, and both old plaintext
-rows and retired ``sha256$`` rows keep working until they rewrite themselves."""
+"""API-key hashing: new keys are stored as scrypt rows, old plaintext rows keep
+working until they rewrite themselves, and retired ``sha256$`` rows are
+rejected."""
 
 import unittest
 from unittest import mock
 
 from cloud import registry
+
+# A row in the retired format, for the key "secret-key". Written out so that no
+# code here hashes a key the weak way.
+RETIRED_ROW = ("sha256$"
+               "85dbe15d75ef9308c7ae0f33c7a324cc"
+               "6f4bf519a2ed2f3027bd33c140a4f9aa")
 
 
 class ApiKeyHashTest(unittest.TestCase):
@@ -31,32 +38,17 @@ class ApiKeyHashTest(unittest.TestCase):
         self.assertIsNotNone(node)
         ex.assert_not_called()
 
-    def test_legacy_sha256_row_authenticates_and_upgrades(self):
-        # Rows written while the plain digest was the format are still live in
-        # the fleet. Rejecting them locked every such node out of the cloud.
-        weak = "sha256$" + hashlib.sha256(b"secret-key").hexdigest()
-        node, ex = self._auth(weak, "secret-key")
-        self.assertIsNotNone(node)
-        sql, params = ex.call_args[0]
-        self.assertTrue(params[0].startswith("scrypt$"))
-        self.assertTrue(registry._verify_api_key("secret-key", params[0]))
-        # The row must still hold the hash that was read, so a key rotated in
-        # between the read and the write is not replaced by the old key.
-        self.assertIn("AND api_key = %s", sql)
-        self.assertEqual(params[2], weak)
-
-    def test_legacy_sha256_row_rejects_the_wrong_key(self):
-        weak = "sha256$" + hashlib.sha256(b"secret-key").hexdigest()
-        node, ex = self._auth(weak, "other-key")
+    def test_retired_sha256_row_rejects_its_key(self):
+        node, ex = self._auth(RETIRED_ROW, "secret-key")
         self.assertIsNone(node)
         ex.assert_not_called()
 
-    def test_legacy_sha256_re_registration_is_accepted(self):
-        # A node that re-registers with its existing key must not be told the
-        # key is wrong just because its row predates the format change.
-        weak = "sha256$" + hashlib.sha256(b"secret-key").hexdigest()
-        self.assertTrue(registry._verify_api_key("secret-key", weak))
-        self.assertFalse(registry._verify_api_key("other-key", weak))
+    def test_retired_sha256_row_rejects_the_stored_value(self):
+        # The row must not fall through to the plaintext comparison, where
+        # anyone holding the stored string could sign in with it.
+        node, ex = self._auth(RETIRED_ROW, RETIRED_ROW)
+        self.assertIsNone(node)
+        ex.assert_not_called()
 
     def test_wrong_key_rejected_without_write(self):
         node, ex = self._auth(registry._hash_api_key("secret-key"), "nope")
