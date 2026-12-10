@@ -117,6 +117,14 @@ photometry:
   # AAVSO VSP chart API — Starfront often needs >15s; fallthrough uses APASS/Gaia.
   vsp_timeout_s: 60
   filter_name: CV
+  # The FILTER of each frame is the wheel slot it was shot through. With
+  # filter_name CV, a clear or IR-cut slot ("IR", "IR Cut", "UV/IR Cut",
+  # "Clear", "L") is measured and reported as CV. Light-pollution, narrowband
+  # and dark slots are never measured, because their frames are not CV. To
+  # measure a slot with another name, map it here; map a slot to null to
+  # never measure it. /api/status shows filterwheel.reports_as per slot.
+  # filter_bands:
+  #   Astro: CV
   fits_export:
     enabled: true
     export_dir: fits_export

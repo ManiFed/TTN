@@ -45,6 +45,8 @@ photometry:
   enabled: true
   node_id: ''             # set automatically after cloud registration
   filter_name: CV
+  # filter_bands:          # wheel slot -> band; clear/IR-cut slots are CV already
+  #   Astro: CV
   gain: 1.0
   read_noise: 5.0
   target:

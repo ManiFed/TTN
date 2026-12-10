@@ -149,14 +149,16 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
         from src.calibration_identity import resolve_band
         _resolved = resolve_band(phot_cfg, hdr_filter)
         if _resolved is None:
-            msg = (f"frame FILTER '{hdr_filter}' has no comparison-star "
-                   f"calibration (configured band '{filter_name}'); add it to "
-                   "photometry.filter_bands to measure it")
+            from src.calibration_identity import unsupported_filter_message
+            msg = unsupported_filter_message(phot_cfg, hdr_filter)
             logger.error("%s: %s", os.path.basename(fits_path), msg)
             return None, _rejection("frame", "unsupported_filter", msg, fits_path,
                                 str(header.get("OBJECT", "")).strip(),
-                                filter=hdr_filter)
+                                filter=hdr_filter, reported_as=None)
         filter_name = _resolved[0][:8]
+        if filter_name.lower() != hdr_filter.lower():
+            logger.info("%s: filter slot '%s' is measured and reported as %s",
+                        os.path.basename(fits_path), hdr_filter, filter_name)
 
     if data is None or data.size == 0:
         logger.error("FITS file has no image data: %s", fits_path)
@@ -3248,9 +3250,8 @@ def run_survey_pipeline(fits_path: str, config: dict) -> Optional[dict]:
         from src.calibration_identity import resolve_band
         _resolved = resolve_band(phot_cfg, hdr_filter)
         if _resolved is None:
-            msg = (f"frame FILTER '{hdr_filter}' has no comparison-star "
-                   f"calibration (configured band '{filter_name}'); add it to "
-                   "photometry.filter_bands to measure it")
+            from src.calibration_identity import unsupported_filter_message
+            msg = unsupported_filter_message(phot_cfg, hdr_filter)
             logger.error("%s: %s", os.path.basename(fits_path), msg)
             return None
         filter_name = _resolved[0][:8]

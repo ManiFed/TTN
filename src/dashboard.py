@@ -237,6 +237,9 @@ _state: dict[str, Any] = {
         "position":  None,       # 0-based slot, -1 while rotating
         "name":      None,
         "names":     [],
+        # {slot: AAVSO band its frames are reported under, None = not measured}
+        "reports_as": {},
+        "current_reports_as": None,
     },
     "cover": {
         "enabled":   False,
@@ -5054,7 +5057,8 @@ def _connect_optional(key, cls, host, port, devices, api_ver):
                            connected=device is not None, error=error,
                            position=None)
         if key == "filterwheel":
-            _state[key].update(name=None, names=[])
+            _state[key].update(name=None, names=[], reports_as={},
+                               current_reports_as=None)
     return device
 
 
@@ -5070,13 +5074,47 @@ def _read_filter_wheel() -> None:
         logger.warning("Could not read the filter wheel: %s", exc)
         with _state_lock:
             _state["filterwheel"].update(
-                position=None, name=None,
+                position=None, name=None, current_reports_as=None,
                 error=f"Could not read the filter wheel: {_cover_failure_reason(exc)}")
         return
+    name = names[position] if 0 <= position < len(names) else None
+    reports_as = _filter_reporting_bands(names)
     with _state_lock:
         _state["filterwheel"].update(
-            error=None, names=names, position=position,
-            name=names[position] if 0 <= position < len(names) else None)
+            error=None, names=names, position=position, name=name,
+            reports_as=reports_as,
+            current_reports_as=reports_as.get(name) if name else None)
+    if name and reports_as.get(name) is None:
+        _warn_unmeasured_filter(name)
+
+
+_unmeasured_filter_warned: set = set()
+
+
+def _filter_reporting_bands(names) -> dict:
+    """{slot: AAVSO band its frames are reported under, or None if refused}."""
+    from src.calibration_identity import describe_slots
+    phot = (_last_good_config or {}).get("photometry") or {}
+    try:
+        return describe_slots(phot, names)
+    except Exception as exc:          # a malformed filter_bands must not kill the poller
+        logger.warning("Could not map filter slots to bands: %s", exc)
+        return {}
+
+
+def _warn_unmeasured_filter(name: str) -> None:
+    """Say once per slot, loudly, that its frames will not be measured."""
+    if name in _unmeasured_filter_warned:
+        return
+    _unmeasured_filter_warned.add(name)
+    from src.calibration_identity import unsupported_filter_message
+    phot = (_last_good_config or {}).get("photometry") or {}
+    if name.lower() == "dark":
+        logger.warning("Filter wheel is on the dark slot: frames get no light "
+                       "and photometry will reject them")
+        return
+    logger.warning("Filter wheel is on '%s'; photometry will reject its frames. %s",
+                   name, unsupported_filter_message(phot, name))
 
 
 @app.route("/api/filter", methods=["GET"])
@@ -5507,7 +5545,8 @@ def api_disconnect():
             _state["camera"]["connected"] = False
             _state["focuser"]["connected"] = False
             _state["filterwheel"].update(connected=False, supported=None, error=None,
-                                         position=None, name=None, names=[])
+                                         position=None, name=None, names=[],
+                                         reports_as={}, current_reports_as=None)
             _state["server"] = None
         try:
             if _tel is not None:
