@@ -104,6 +104,18 @@ def test_repository_config_is_a_usable_base():
         sim_host="127.0.0.1", sim_port=40000, lat=31.5, lon=-99.2, elevation=500,
         profile="seestar_s50", solver_path="s", comparison_file="c", n=1)
     assert cfg["photometry"]["filter_name"]          # carried over from config.yaml
+
+
+def test_the_sims_clear_filter_is_measured_in_the_configured_band():
+    cfg = rig_mod.node_config(
+        sim_host="127.0.0.1", sim_port=40000, lat=31.5, lon=-99.2, elevation=500,
+        profile="seestar_s50", solver_path="s", comparison_file="c", n=1,
+        clear_filter="IR Cut")
+    from src.calibration_identity import resolve_band
+    band = cfg["photometry"]["filter_name"]
+    assert resolve_band(cfg["photometry"], "IR Cut")[0] == band
+    # The light-pollution slot stays unmapped, so it is never reported as CV.
+    assert resolve_band(cfg["photometry"], "LP") is None
     assert cfg["cloud"]["enabled"] is False
     assert cfg["aavso"]["dry_run"] is True
 
@@ -120,6 +132,7 @@ def test_rig_writes_configs_and_a_working_solver(tmp_path):
         cfg = yaml.safe_load((a.workdir / "config.yaml").read_text())
         assert cfg["alpaca"]["default_server"]["port"] == a.sim.port
         assert cfg["photometry"]["astap_path"] == str(a.workdir / "astap-sim")
+        assert cfg["photometry"]["filter_bands"]["IR Cut"] == cfg["photometry"]["filter_name"]
         servers = rig.mcp_config()["mcpServers"]
         assert servers["ttn-sim-2"]["env"]["TELESCOPE_MCP_AGENT_BASE"] == b.agent_base
         assert servers["ttn-sim-1"]["env"]["TELESCOPE_MCP_ENV"] == "sim"

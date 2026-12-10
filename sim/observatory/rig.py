@@ -85,7 +85,8 @@ def node_config(*, sim_host: str, sim_port: int, lat: float, lon: float,
                 comparison_file: str, n: int, connect: bool = True,
                 log_level: str = "INFO", base: Optional[dict] = None,
                 telescope_serial: str = "",
-                discovery_port: Optional[int] = None) -> dict:
+                discovery_port: Optional[int] = None,
+                clear_filter: str = "") -> dict:
     """The NodeAgent config.yaml for one rig."""
     prof = PROFILES[profile]
     cfg = copy.deepcopy(base if base is not None else _base_config())
@@ -165,6 +166,14 @@ def node_config(*, sim_host: str, sim_port: int, lat: float, lon: float,
         "node_id": f"sim-{n}",
         "target": {"name": "", "ra_deg": None, "dec_deg": None},
     })
+    if clear_filter:
+        # The node writes the wheel slot into each frame's FILTER card, and
+        # photometry measures a frame only in a band its comparison stars
+        # are catalogued in. The sim's clear slot is reported in the
+        # configured band (CV), as a Seestar owner's config would map it.
+        band = str(phot.get("filter_name") or "CV")
+        phot["filter_bands"] = {**(phot.get("filter_bands") or {}),
+                                clear_filter: band}
     cfg["photometry"] = phot
     cfg["logging"] = {**(cfg.get("logging") or {}), "level": log_level}
     return cfg
@@ -349,7 +358,8 @@ class Rig:
                 solver_path=str(solver),
                 comparison_file=srv.cfg.comparison_file or "",
                 n=i + 1, connect=not a.no_connect, log_level=a.log_level,
-                base=base, telescope_serial=srv.cfg.serial)
+                base=base, telescope_serial=srv.cfg.serial,
+                clear_filter=srv.cfg.filters[srv.cfg.start_filter])
             _write_yaml(d / "config.yaml", cfg)
             if not a.no_node:
                 inst.start_node(a.log_level)
