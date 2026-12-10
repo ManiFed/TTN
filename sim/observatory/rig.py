@@ -237,11 +237,18 @@ class RigInstance:
             self._log = None
 
     def tail_log(self, lines: int = 40) -> str:
-        try:
-            text = (self.workdir / "node.out").read_text(errors="replace")
-        except OSError:
-            return ""
-        return "\n".join(text.splitlines()[-lines:])
+        """The last lines of the node's console output and of its own log
+        file (it writes logs/node_agent.log inside its data directory)."""
+        out = []
+        for name in ("node.out", "logs/node_agent.log"):
+            try:
+                text = (self.workdir / name).read_text(errors="replace")
+            except OSError:
+                continue
+            if text.strip():
+                out.append(f"--- {name} ---")
+                out.extend(text.splitlines()[-lines:])
+        return "\n".join(out)
 
     def describe(self) -> dict:
         return {

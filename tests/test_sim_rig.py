@@ -125,8 +125,16 @@ def test_rig_writes_configs_and_a_working_solver(tmp_path):
         base = a.sim.base_url
         for dev in ("telescope", "camera"):
             _alpaca(base, "PUT", dev, "connected", Connected="true")
-        _alpaca(base, "PUT", "telescope", "unpark")
         ra_h, dec = _high_in_the_south(a.sim.cfg.lat, a.sim.cfg.lon)
+        # A goto while parked is refused, and /sim/v1/errors says why.
+        refused = requests.put(f"{base}/api/v1/telescope/0/slewtocoordinatesasync",
+                               data={"RightAscension": ra_h, "Declination": dec},
+                               timeout=30).json()
+        assert refused["ErrorNumber"] != 0
+        errors = requests.get(base + "/sim/v1/errors", timeout=10).json()["errors"]
+        assert errors[-1]["attr"] == "slewtocoordinatesasync"
+        assert errors[-1]["number"] == refused["ErrorNumber"]
+        _alpaca(base, "PUT", "telescope", "unpark")
         _alpaca(base, "PUT", "telescope", "slewtocoordinatesasync",
                 RightAscension=ra_h, Declination=dec)
         assert _wait(lambda: not _alpaca(base, "GET", "telescope", "slewing"), 60)
@@ -205,9 +213,19 @@ def test_nightly_flow_through_a_real_node_agent(tmp_path):
         requests.post(node + "/api/standdown/rearm",
                       json={"enable_auto_run": False, "reason": "sim-rig-test"}, timeout=10)
 
+        def sim_errors():
+            return requests.get(sim + "/sim/v1/errors", timeout=10).json()["errors"][-5:]
+
+        # The simulated Seestar starts parked, like a real one in the morning,
+        # and refuses a goto until it is unparked.
+        if _alpaca(sim, "GET", "telescope", "atpark"):
+            r = requests.post(node + "/api/telescope/unpark", json={}, timeout=30)
+            assert r.status_code < 400, r.text + "\n" + log()
+            assert _wait(lambda: not _alpaca(sim, "GET", "telescope", "atpark"), 30), log()
+
         ra_h, dec = _high_in_the_south(inst.sim.cfg.lat, inst.sim.cfg.lon)
         r = requests.post(node + "/api/slew", json={"ra": ra_h, "dec": dec}, timeout=120)
-        assert r.status_code < 400, r.text + "\n" + log()
+        assert r.status_code < 400, f"{r.text}\n{sim_errors()}\n{log(80)}"
         assert _wait(lambda: not _alpaca(sim, "GET", "telescope", "slewing"), 60)
         truth = requests.get(sim + "/sim/v1/state", timeout=10).json()
         assert truth["mount"]["true_error_deg"] < 0.01

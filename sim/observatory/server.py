@@ -18,6 +18,7 @@ being picked up by a NodeAgent on a real observing network.
 
 from __future__ import annotations
 
+import collections
 import json
 import logging
 import random
@@ -536,10 +537,13 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._envelope(params, None)
             self._send(405, b"Method not allowed", "text/plain")
         except AlpacaError as exc:
+            self.sim.note_error(verb, dev, attr, exc)
             self._envelope(params, err=exc)
         except Exception as exc:  # a bug in the sim: report it the Alpaca way
             logger.exception("sim error on %s %s/%s", verb, dev, attr)
-            self._envelope(params, err=AlpacaError(0x4FF, f"Simulator error: {exc}"))
+            err = AlpacaError(0x4FF, f"Simulator error: {exc}")
+            self.sim.note_error(verb, dev, attr, err)
+            self._envelope(params, err=err)
 
     def _management(self, parts: list, params: dict) -> None:
         if parts == ["apiversions"]:
@@ -564,6 +568,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._json(obs.truth())
             if what == "frame" and verb == "GET":
                 return self._json(obs.camera.image_meta or {})
+            if what == "errors" and verb == "GET":
+                return self._json({"errors": list(self.sim.errors)})
             if what == "faults":
                 if verb == "GET":
                     return self._json({"active": obs.faults.active(),
@@ -662,6 +668,14 @@ class ObservatoryServer:
         self.discovery = discovery
         self.discovery_port = discovery_port
         self._udp: Optional[socket.socket] = None
+        # The last Alpaca errors the sim returned, so an agent or a test can
+        # see why a client's command failed without reading the client's log.
+        self.errors: collections.deque = collections.deque(maxlen=50)
+
+    def note_error(self, verb: str, dev: str, attr: str, exc: AlpacaError) -> None:
+        self.errors.append({"unix": round(time.time(), 3), "verb": verb,
+                            "device": dev, "attr": attr,
+                            "number": exc.number, "message": exc.message})
 
     @property
     def base_url(self) -> str:
@@ -674,6 +688,7 @@ class ObservatoryServer:
         self.obs = Observatory(self.cfg, clock=old.clock)
         self.devices = AlpacaDevices(self.obs)
         self.devices._aux_connected = {}
+        self.errors.clear()
 
     def start(self) -> "ObservatoryServer":
         t = threading.Thread(target=self._httpd.serve_forever, daemon=True,

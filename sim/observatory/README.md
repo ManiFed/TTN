@@ -131,6 +131,7 @@ it to set up a night and to check results against the truth.
 ```bash
 curl localhost:32323/sim/v1/state            # mount truth, camera, variables, events
 curl localhost:32323/sim/v1/frame            # last frame: true centre, trail, WCS
+curl localhost:32323/sim/v1/errors           # the last 50 Alpaca errors it returned, and why
 curl localhost:32323/sim/v1/faults           # catalogue + active faults
 curl -X POST localhost:32323/sim/v1/faults -H 'Content-Type: application/json' \
      -d '{"enable": {"pointing_offset": {"az_deg": 30}}}'

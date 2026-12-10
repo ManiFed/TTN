@@ -105,7 +105,9 @@ def build_servers(args, comparison_files: Optional[list] = None) -> list:
             elevation=args.elevation, seed=args.seed,
             slew_rate_deg_s=args.slew_rate, plant_variables=not args.no_plant,
             comparison_file=cfile)
-        srv = ObservatoryServer(cfg, host=args.host, port=args.port + i,
+        # --port 0 means "any free port" for every instance, not 0, 1, 2...
+        port = args.port + i if args.port else 0
+        srv = ObservatoryServer(cfg, host=args.host, port=port,
                                 discovery=args.discovery and i == 0)
         if args.scenario:
             srv.obs.faults.apply_scenario(args.scenario)
