@@ -19,6 +19,7 @@ being picked up by a NodeAgent on a real observing network.
 from __future__ import annotations
 
 import collections
+import ipaddress
 import json
 import logging
 import random
@@ -646,6 +647,23 @@ class _Handler(BaseHTTPRequestHandler):
                 "<a href='/sim/v1/faults'>/sim/v1/faults</a>.</p></body></html>")
 
 
+def discovery_bind_address(host: str) -> str:
+    """Where the discovery socket listens for a server served on ``host``.
+
+    A loopback server keeps discovery on loopback, so nothing off this
+    machine can find it. A server exposed on any other address listens on
+    every interface: NodeAgent broadcasts to 255.255.255.255, and a socket
+    bound to one LAN address never sees those packets.
+    """
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            return host
+    except ValueError:
+        if host == "localhost":
+            return "127.0.0.1"
+    return ""
+
+
 class ObservatoryServer:
     """One simulated observatory on one port."""
 
@@ -718,9 +736,7 @@ class ObservatoryServer:
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
             except OSError:
                 pass
-        # Listen only where the API itself is served: --host 127.0.0.1 keeps
-        # discovery on loopback, --host 0.0.0.0 opens it to the LAN.
-        s.bind((self.host, self.discovery_port))
+        s.bind((discovery_bind_address(self.host), self.discovery_port))
         s.settimeout(0.5)
         self._udp = s
 
