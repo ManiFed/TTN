@@ -87,12 +87,16 @@ def _center(s, ra_h, dec, **extra):
 # ── Pointing ──────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("fault", [
-    # The 2026-10-05 night: gotos 30° off and SyncToCoordinates refused (#148).
-    ("--scenario", "starfront_2026_10_05"),
+    # The 2026-10-05 night's faults: a misaligned alt-az mount and
+    # SyncToCoordinates refused (#148), so centering corrects by offset. The
+    # night's own ~16° miss is out of the simulated solver's 10° search (real
+    # ASTAP's wide fallback reaches it, slowly), so this replays a ~9° miss.
+    ("--fault", "pointing_offset:alt_deg=5,az_deg=15",
+     "--fault", "sync_invalid_operation"),
     # A mount clock 2 h wrong puts every goto 30° off in hour angle.
     ("--fault", "clock_offset"),
 ])
-def test_centering_recovers_a_30_degree_pointing_error(night, fault):
+def test_centering_recovers_a_large_pointing_error(night, fault):
     s = night(*fault)
     ra_h, dec = _high_in_the_south(s.inst.sim.cfg.lat, s.inst.sim.cfg.lon, alt=60.0)
     result = _center(s, ra_h, dec, tolerance_arcmin=3.0, max_iterations=6)
