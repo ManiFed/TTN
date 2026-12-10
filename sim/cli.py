@@ -15,6 +15,10 @@ Digital-twin CLI.
 
     python -m sim sweep-nodes --sizes 5,20,50,100 --nights 7
         Marginal-value-of-scale study: same catalog, growing fleet.
+
+    python -m sim observatory [--instances 3] [--scenario NAME]
+        Simulated Seestar(s) behind ASCOM Alpaca, for testing the NodeAgent
+        and the MCP without hardware. See sim/observatory/README.md.
 """
 
 import argparse
@@ -203,9 +207,15 @@ def main(argv=None) -> int:
     sp.add_argument("--schedulers", default="chorus")
     sp.add_argument("--out", default="sim_results")
 
+    from sim.observatory import cli as obs_cli
+    op = sub.add_parser("observatory",
+                        help="simulated Seestar(s) behind ASCOM Alpaca")
+    obs_cli.add_arguments(op)
+
     args = ap.parse_args(argv)
     return {"list": cmd_list, "run": cmd_run, "fuzz": cmd_fuzz,
-            "sweep-nodes": cmd_sweep_nodes}[args.cmd](args)
+            "sweep-nodes": cmd_sweep_nodes,
+            "observatory": obs_cli.run}[args.cmd](args)
 
 
 if __name__ == "__main__":

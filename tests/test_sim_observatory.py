@@ -1,0 +1,372 @@
+"""
+Tests for the simulated Seestar in sim/observatory.
+
+They need numpy and requests only, so they run without the NodeAgent's
+astronomy stack. The last group drives the sim with the NodeAgent's own
+Alpaca client (alpaca/), which is the point of the simulator.
+"""
+
+import math
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+
+import numpy as np
+import pytest
+import requests
+
+from sim import skymath
+from sim.observatory import fits_lite
+from sim.observatory.cli import midnight_longitude
+from sim.observatory.devices import ObservatoryConfig
+from sim.observatory.errors import (INVALID_OPERATION, INVALID_WHILE_PARKED,
+                                    NOT_CONNECTED, NOT_IMPLEMENTED,
+                                    SEESTAR_CAPTURE_ACTIVE)
+from sim.observatory.mount import MountModel
+from sim.observatory.render import (PROFILES, Conditions, Pointing,
+                                    frame_wcs_header, pixel_to_sky,
+                                    render_frame, sky_to_pixel)
+from sim.observatory.server import ObservatoryServer
+from sim.observatory.sky import SkyModel
+from sim.observatory import solver
+
+S50 = PROFILES["seestar_s50"]
+
+
+def _overhead(lon: float, dec: float = 45.0, ahead_deg: float = 10.0) -> float:
+    """An RA (hours) that is up at ``lon`` right now."""
+    lst = skymath.lst_deg(datetime.now(timezone.utc), lon)
+    return ((lst + ahead_deg) % 360.0) / 15.0
+
+
+# ── Sky ───────────────────────────────────────────────────────────────────────
+
+def test_sky_is_deterministic_and_independent_of_mag_limit():
+    a = SkyModel(seed=7, mag_limit=15.0).stars_in_cone(120.0, 30.0, 0.8)
+    b = SkyModel(seed=7, mag_limit=16.0).stars_in_cone(120.0, 30.0, 0.8, mag_limit=15.0)
+    assert len(a["ra"]) > 50
+    np.testing.assert_allclose(a["ra"], b["ra"])
+    assert list(a["id"]) == list(b["id"])
+    c = SkyModel(seed=8).stars_in_cone(120.0, 30.0, 0.8, mag_limit=15.0)
+    assert not np.array_equal(a["ra"][:20], c["ra"][:20])
+
+
+def test_planted_variable_and_comparison_stars(tmp_path):
+    sky = SkyModel(seed=1)
+    var, new = sky.plant(250.0, 40.0)
+    assert new and var.planted and 10.0 <= var.mean_mag <= 13.0
+    again, new2 = sky.plant(250.05, 40.02)
+    assert again is var and not new2
+    comps = sky.comparison_entries(250.0, 40.0, 1.0)
+    assert comps and all(9.0 <= c["mag_v"] <= 14.5 for c in comps)
+    assert all(math.hypot(c["ra_deg"] - 250.0, c["dec_deg"] - 40.0) > 30 / 3600 for c in comps)
+
+
+# ── Geometry ──────────────────────────────────────────────────────────────────
+
+def test_pixel_sky_round_trip_and_wcs_orientation():
+    ra0, dec0, roll = 83.6, -5.4, 37.0
+    cols = np.array([0.0, 539.5, 1079.0, 200.0])
+    rows = np.array([0.0, 959.5, 1919.0, 1500.0])
+    ra, dec = pixel_to_sky(cols, rows, ra0, dec0, roll, S50.scale_deg, S50.width, S50.height)
+    c2, r2, front = sky_to_pixel(ra, dec, ra0, dec0, roll, S50.scale_deg, S50.width, S50.height)
+    assert front.all()
+    np.testing.assert_allclose(c2, cols, atol=1e-6)
+    np.testing.assert_allclose(r2, rows, atol=1e-6)
+    # Unrotated: north is up (row grows with Dec), east is left.
+    _, r_n, _ = sky_to_pixel(ra0, dec0 + 0.1, ra0, dec0, 0.0, S50.scale_deg, S50.width, S50.height)
+    c_e, _, _ = sky_to_pixel(ra0 + 0.1, dec0, ra0, dec0, 0.0, S50.scale_deg, S50.width, S50.height)
+    assert r_n > 959.5 and c_e < 539.5
+    w = frame_wcs_header(ra0, dec0, 0.0, S50.scale_deg, S50.width, S50.height)
+    assert w["CD1_1"] < 0 < w["CD2_2"] and w["CRPIX1"] == 540.5
+
+
+def test_render_draws_stars_where_the_catalogue_says():
+    sky = SkyModel(seed=1)
+    ra0, dec0 = 287.3, 43.1
+    stars = sky.stars_in_cone(ra0, dec0, S50.half_diagonal_deg)
+    img = render_frame(S50, [Pointing(ra0, dec0, 0.0)], stars,
+                       Conditions(exposure_s=10, seed=1, hot_pixels=0))
+    assert img.shape == (S50.height, S50.width)
+    c, r, _ = sky_to_pixel(stars["ra"], stars["dec"], ra0, dec0, 0.0,
+                           S50.scale_deg, S50.width, S50.height)
+    inside = np.nonzero((c > 5) & (c < S50.width - 5) & (r > 5) & (r < S50.height - 5))[0]
+    k = inside[0]                      # the brightest star in the frame
+    assert stars["mag"][k] < 11
+    x, y = int(round(c[k])), int(round(r[k]))
+    assert img[y - 1:y + 2, x - 1:x + 2].max() > np.median(img) + 500
+    dark = render_frame(S50, [Pointing(ra0, dec0, 0.0)], stars,
+                        Conditions(exposure_s=10, seed=1, light=False))
+    assert dark.max() < 25000 and solver.detect_stars(dark).shape[0] < 3
+
+
+# ── Mount ─────────────────────────────────────────────────────────────────────
+
+def _mount(**kw):
+    t = [time.time()]
+    m = MountModel(lat=31.5, lon=-99.2, clock=lambda: t[0], slew_rate_deg_s=10, **kw)
+    m.connected = True
+    m.unpark()
+    return m, t
+
+
+def test_goto_lands_on_target_and_tracks():
+    m, t = _mount()
+    ra = _overhead(-99.2)
+    d = m.slew_to_radec(ra, 45.0)
+    assert m.slewing
+    t[0] += d + 2
+    assert not m.slewing
+    assert m.snapshot()["true_error_deg"] < 1e-6
+    t[0] += 1800
+    assert m.snapshot()["true_error_deg"] < 1e-6
+    ra_h, dec = m.reported_radec()
+    assert abs(ra_h - ra) < 1e-6 and abs(dec - 45.0) < 1e-6
+
+
+def test_wrong_clock_points_far_off_while_reporting_the_target():
+    m, t = _mount()
+    m.clock_offset_s = 2 * 3600
+    ra = _overhead(-99.2, ahead_deg=-20)
+    t[0] += m.slew_to_radec(ra, 40.0) + 2
+    snap = m.snapshot()
+    assert snap["true_error_deg"] > 15
+    assert abs(snap["reported"]["ra_hours"] - ra) < 1e-4
+
+
+def test_sync_corrects_a_misaligned_mount_nearby():
+    m, t = _mount()
+    m.axis_error = (1.5, 3.0)
+    ra = _overhead(-99.2)
+    t[0] += m.slew_to_radec(ra, 45.0) + 2
+    off = m.snapshot()["true_error_deg"]
+    assert off > 1.0
+    true_ra, true_dec, _ = m.true_pointing()
+    m.sync(true_ra / 15.0, true_dec)            # what a plate solve would say
+    t[0] += m.slew_to_radec(ra, 45.0) + 2
+    assert m.snapshot()["true_error_deg"] < off / 10
+
+
+def test_tracking_ignored_trails_at_the_sidereal_rate():
+    m, t = _mount()
+    m.tracking_ignored = True
+    t[0] += m.slew_to_radec(_overhead(-99.2), 0.0) + 2
+    a = m.true_pointing()
+    t[0] += 10
+    b = m.true_pointing()
+    drift_arcsec = skymath.angular_separation_deg(a[0], a[1], b[0], b[1]) * 3600
+    assert 120 < drift_arcsec < 180            # ~15"/s at the equator
+    assert m.tracking
+
+
+def test_commands_rejected_while_parked():
+    t = [time.time()]
+    m = MountModel(lat=31.5, lon=-99.2, clock=lambda: t[0])
+    with pytest.raises(Exception) as exc:
+        m.slew_to_radec(1.0, 10.0)
+    assert getattr(exc.value, "number", None) == INVALID_WHILE_PARKED
+
+
+# ── Solver double ─────────────────────────────────────────────────────────────
+
+def _frame(tmp_path, ra0=287.3, dec0=43.1, roll=-61.0, light=True):
+    sky = SkyModel(seed=1)
+    stars = sky.stars_in_cone(ra0, dec0, S50.half_diagonal_deg + 0.05)
+    img = render_frame(S50, [Pointing(ra0, dec0, roll)], stars,
+                       Conditions(exposure_s=10, seed=3, light=light))
+    path = tmp_path / "frame.fits"
+    fits_lite.write_image(str(path), img, {"BAYERPAT": "CFA", "EXPTIME": 10.0})
+    return path
+
+
+def _astap(path, ra_deg, dec_deg, radius):
+    fov = S50.height * S50.scale_deg
+    return subprocess.run(
+        [sys.executable, "-m", "sim.observatory.solver", "-f", str(path),
+         "-ra", f"{ra_deg / 15:.6f}", "-spd", f"{90 + dec_deg:.4f}",
+         "-r", str(radius), "-update", "-fov", f"{fov:.4f}"],
+        capture_output=True, text=True, timeout=120)
+
+
+def test_solver_writes_an_accurate_wcs(tmp_path):
+    path = _frame(tmp_path)
+    out = _astap(path, 287.3 + 0.3, 43.1 - 0.2, 0.52)
+    assert out.returncode == 0, out.stdout + out.stderr
+    _, h = fits_lite.read_image(str(path))
+    assert h["PLTSOLVD"] is True
+    ra, dec = pixel_to_sky(100, 200, h["CRVAL1"], h["CRVAL2"], h["CROTA2"],
+                           S50.scale_deg, S50.width, S50.height)
+    ra_t, dec_t = pixel_to_sky(100, 200, 287.3, 43.1, -61.0,
+                               S50.scale_deg, S50.width, S50.height)
+    assert skymath.angular_separation_deg(float(ra), float(dec),
+                                          float(ra_t), float(dec_t)) * 3600 < 5
+
+
+def test_solver_fails_like_astap(tmp_path):
+    path = _frame(tmp_path)
+    far = _astap(path, 287.3 + 30, 43.1, 1.56)
+    assert far.returncode == 1 and "No solution found!" in far.stdout
+    blank = _frame(tmp_path, light=False)
+    out = _astap(blank, 287.3, 43.1, 0.52)
+    assert out.returncode == 1 and "Only" in out.stdout
+
+
+# ── Alpaca server ─────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def sim(tmp_path):
+    lon = midnight_longitude()
+    cfg = ObservatoryConfig(lon=lon, readout_s=0.2, slew_rate_deg_s=30,
+                            comparison_file=str(tmp_path / "comps.json"))
+    srv = ObservatoryServer(cfg, port=0).start()
+    yield srv
+    srv.stop()
+
+
+class _Api:
+    def __init__(self, base):
+        self.base = base
+        self.tx = 0
+
+    def call(self, verb, dev, attr, **params):
+        self.tx += 1
+        params["ClientTransactionID"] = self.tx
+        url = f"{self.base}/api/v1/{dev}/0/{attr}"
+        if verb == "GET":
+            r = requests.get(url, params=params, timeout=30)
+        else:
+            r = requests.put(url, data=params, timeout=30)
+        r.raise_for_status()
+        body = r.json()
+        assert body["ClientTransactionID"] == self.tx
+        return body
+
+    def get(self, dev, attr, **p):
+        body = self.call("GET", dev, attr, **p)
+        assert body["ErrorNumber"] == 0, body
+        return body["Value"]
+
+    def put(self, dev, attr, **p):
+        return self.call("PUT", dev, attr, **p)
+
+    def control(self, what, payload=None):
+        if payload is None:
+            return requests.get(f"{self.base}/sim/v1/{what}", timeout=10).json()
+        return requests.post(f"{self.base}/sim/v1/{what}", json=payload, timeout=10).json()
+
+
+def _connect(api):
+    assert api.put("telescope", "connected", Connected="true")["ErrorNumber"] == 0
+    assert api.put("camera", "connected", Connected="true")["ErrorNumber"] == 0
+    assert api.put("telescope", "unpark")["ErrorNumber"] == 0
+
+
+def _wait(pred, timeout=20.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        if pred():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def test_management_identity_passes_the_node_seestar_check(sim):
+    from alpaca.discovery import is_verified_seestar
+    devs = requests.get(sim.base_url + "/management/v1/configureddevices").json()["Value"]
+    tel = [d for d in devs if d["DeviceType"] == "Telescope"][0]
+    assert is_verified_seestar(tel["DeviceName"])
+    assert tel["UniqueID"].startswith("SIM-")
+    assert {d["DeviceType"] for d in devs} >= {"Telescope", "Camera", "FilterWheel", "Focuser"}
+
+
+def test_slew_expose_download_and_truth(sim):
+    api = _Api(sim.base_url)
+    assert api.call("GET", "telescope", "rightascension")["ErrorNumber"] == NOT_CONNECTED
+    _connect(api)
+    ra = _overhead(sim.cfg.lon)
+    assert api.put("telescope", "slewtocoordinatesasync",
+                   RightAscension=ra, Declination=45.0)["ErrorNumber"] == 0
+    assert _wait(lambda: not api.get("telescope", "slewing"))
+    assert abs(api.get("telescope", "rightascension") - ra) < 1e-4
+    api.put("camera", "startexposure", Duration=1.0, Light="true")
+    assert api.get("camera", "camerastate") == 2
+    assert _wait(lambda: api.get("camera", "imageready"))
+    img = np.array(api.get("camera", "imagearray"))
+    assert img.shape == (S50.height, S50.width)
+    truth = api.control("state")
+    assert truth["mount"]["true_error_deg"] < 1e-4
+    assert truth["variables"] and truth["variables"][0]["planted"]
+    frame = api.control("frame")
+    assert frame["wcs"]["CTYPE1"] == "RA---TAN"
+
+
+def test_seestar_park_and_capture_faults(sim):
+    api = _Api(sim.base_url)
+    _connect(api)
+    api.control("faults", {"scenario": "seestar_stock",
+                           "enable": {"capture_active": {"window_s": 30}}})
+    body = api.put("telescope", "park")
+    assert body["ErrorNumber"] == NOT_IMPLEMENTED
+    assert "not implemented" in body["ErrorMessage"]
+    api.put("camera", "startexposure", Duration=0.5, Light="true")
+    assert _wait(lambda: api.get("camera", "imageready"))
+    again = api.put("camera", "startexposure", Duration=0.5, Light="true")
+    assert again["ErrorNumber"] == SEESTAR_CAPTURE_ACTIVE
+    api.put("camera", "abortexposure")
+    assert api.put("camera", "startexposure", Duration=0.5, Light="true")["ErrorNumber"] == 0
+
+
+def test_camera_disconnected_and_sync_faults(sim):
+    api = _Api(sim.base_url)
+    api.control("faults", {"enable": {"camera_disconnected": {"failures": 2},
+                                      "sync_invalid_operation": {}}})
+    api.put("telescope", "connected", Connected="true")
+    api.put("telescope", "unpark")
+    errs = [api.put("camera", "connected", Connected="true")["ErrorNumber"] for _ in range(3)]
+    assert errs == [NOT_CONNECTED, NOT_CONNECTED, 0]
+    ra = _overhead(sim.cfg.lon)
+    api.put("telescope", "slewtocoordinatesasync", RightAscension=ra, Declination=45.0)
+    assert _wait(lambda: not api.get("telescope", "slewing"))
+    body = api.put("telescope", "synctocoordinates", RightAscension=ra, Declination=45.0)
+    assert body["ErrorNumber"] == INVALID_OPERATION
+    api.control("faults", {"clear": True})
+    assert api.put("telescope", "synctocoordinates",
+                   RightAscension=ra, Declination=45.0)["ErrorNumber"] == 0
+
+
+def test_imageready_race_and_truncated_frame(sim):
+    api = _Api(sim.base_url)
+    _connect(api)
+    api.control("faults", {"enable": {"imageready_race": {"delay_s": 1.0},
+                                      "truncated_image": {"rows": 590}}})
+    api.put("camera", "startexposure", Duration=0.5, Light="true")
+    assert _wait(lambda: api.get("camera", "imageready"))
+    early = api.call("GET", "camera", "imagearray")
+    if early["ErrorNumber"]:
+        assert "no image" in early["ErrorMessage"]
+    time.sleep(1.2)
+    img = np.array(api.get("camera", "imagearray"))
+    assert img.shape == (590, S50.width)
+
+
+# ── The NodeAgent's own Alpaca client against the sim ────────────────────────
+
+def test_node_alpaca_client_runs_a_frame(sim):
+    from alpaca.camera import Camera
+    from alpaca.telescope import Telescope
+
+    host, port = "127.0.0.1", sim.port
+    tel, cam = Telescope(host, port), Camera(host, port)
+    tel.connect()
+    cam.connect()
+    tel.unpark()
+    ra = _overhead(sim.cfg.lon)
+    tel.slew_to_coordinates(ra, 45.0)
+    assert abs(tel.ra() - ra) < 1e-3 and not tel.is_slewing()
+    cam.expose(1.0, readout_timeout=20)
+    img = np.asarray(cam.image_array())
+    assert img.shape == (S50.height, S50.width)
+    sim.obs.faults.enable("park_not_implemented")
+    assert tel.park() == "tracking_stopped"      # the node's fallback (#203)
+    assert not sim.obs.mount.tracking
