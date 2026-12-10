@@ -71,9 +71,14 @@ def _center(s, ra_h, dec, **extra):
                       json={"ra": ra_h, "dec": dec, "force": True, **extra}, timeout=30)
     assert r.status_code < 400, r.text + "\n" + s.log()
 
+    # The run starts on a background thread, so a status read can come
+    # before it does. Every run ends with a result or an error set, and each
+    # test's node runs centering once, so wait for that, not just running=False.
     def finished():
         st = requests.get(s.node + "/api/center/status", timeout=10).json()
-        return st if not st.get("running") else None
+        done = not st.get("running") and (st.get("result") is not None
+                                           or st.get("error") is not None)
+        return st if done else None
 
     assert _wait(finished, 600), s.log(120)
     return finished()
@@ -115,6 +120,9 @@ def test_park_without_driver_park_stops_tracking(night):
     """The Seestar's driver has no Park (error 1024, #203). The node stops
     tracking instead and says so, rather than reporting a park or failing."""
     s = night("--scenario", "seestar_stock")
+    r = requests.post(s.node + "/api/telescope/tracking", json={"enabled": True}, timeout=30)
+    assert r.status_code < 400, r.text
+    assert _wait(lambda: _alpaca(s.sim, "GET", "telescope", "tracking"), 30), s.log()
     r = requests.post(s.node + "/api/telescope/park", json={}, timeout=60)
     body = r.json()
     assert r.status_code < 400, body
@@ -139,8 +147,11 @@ def test_stand_down_leaves_the_mount_still(night):
     # Untracked, the sky drifts 15"/s past a still mount: 20 s is 0.08°.
     assert moved < 0.2, f"mount moved {moved:.2f}° after stand-down\n{s.log(80)}"
     assert after["camera"]["frames"] == before["camera"]["frames"], after["camera"]
-    r = requests.post(s.node + "/api/slew", json={"ra": 5.0, "dec": 20.0}, timeout=30)
+    # A target well above the horizon, so only the stand-down can refuse it.
+    ra_h, dec = _high_in_the_south(s.inst.sim.cfg.lat, s.inst.sim.cfg.lon)
+    r = requests.post(s.node + "/api/slew", json={"ra": ra_h, "dec": dec}, timeout=30)
     assert r.status_code >= 400, "a slew was accepted while stood down"
+    assert r.json().get("stood_down") is True, r.text
 
 
 # ── Camera ────────────────────────────────────────────────────────────────────
@@ -153,12 +164,18 @@ def test_back_to_back_exposures_survive_the_capture_faults(night):
     r = requests.post(s.node + "/api/slew", json={"ra": ra_h, "dec": dec}, timeout=120)
     assert r.status_code < 400, r.text
     assert _wait(lambda: not _alpaca(s.sim, "GET", "telescope", "slewing"), 60)
+    from astropy.io import fits
+
+    full = {int(_alpaca(s.sim, "GET", "camera", "cameraxsize")),
+            int(_alpaca(s.sim, "GET", "camera", "cameraysize"))}
     for i in range(2):
         last = _expose(s, seconds=5)
         assert not last.get("error") and last.get("fits_written"), (i, last, s.log(80))
         path = last["fits_written"][0]
         local = path if os.path.isabs(path) else str(s.inst.workdir / path)
-        assert os.path.getsize(local) > 1080 * 1920, (i, path)
+        shape = fits.getdata(local).shape
+        # A truncated readout still makes a big file, so check the frame size.
+        assert set(shape[-2:]) == full, (i, path, shape, full)
 
 
 def test_camera_that_starts_disconnected_is_reconnected(night):
