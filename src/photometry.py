@@ -74,7 +74,7 @@ _CENTROID_REFINE_PASSES = 3
 
 # Version stamp recorded in every measurement's provenance block, so a stored
 # measurement can always be traced to the algorithm that produced it.
-PIPELINE_VERSION = "1.2.2"
+PIPELINE_VERSION = "1.2.3"
 
 
 # ── Public entry point ─────────────────────────────────────────────────────────
