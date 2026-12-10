@@ -401,6 +401,17 @@ def test_discovery_answers_on_the_api_address(tmp_path):
         srv.stop()
 
 
+def test_discovery_hears_broadcasts_when_the_server_is_exposed():
+    from sim.observatory.server import discovery_bind_address
+    # Loopback stays on loopback, so nothing off this machine finds it.
+    assert discovery_bind_address("127.0.0.1") == "127.0.0.1"
+    assert discovery_bind_address("localhost") == "127.0.0.1"
+    # An exposed server must hear NodeAgent's 255.255.255.255 broadcast,
+    # which a socket bound to one LAN address never receives.
+    assert discovery_bind_address("192.168.1.40") == ""
+    assert discovery_bind_address("0.0.0.0") == ""
+
+
 def test_management_identity_passes_the_node_seestar_check(sim):
     from alpaca.discovery import is_verified_seestar
     devs = requests.get(sim.base_url + "/management/v1/configureddevices",
