@@ -79,6 +79,72 @@ def test_empirical_flux_scatter_matches_reported_error():
     assert 0.75 < empirical / float(np.mean(reported)) < 1.25
 
 
+def test_bias_offset_does_not_inflate_error():
+    """An uncalibrated frame's bias offset adds no photon noise.
+
+    Under a dark sky most of the annulus level is the camera's offset (here
+    200 ADU over a 6 ADU sky). The reported error must still match the real
+    scatter, not count the offset as sky photons: before the annulus-scatter
+    term it came out about four times too large, and good comparison stars
+    fell below the SNR cut.
+    """
+    flux, pedestal, sky, rn = 1500.0, 200.0, 6.0, 2.0
+    measured, reported = [], []
+    for seed in range(40):
+        img = _single_star_frame(flux=flux, sky=sky, seed=seed, read_noise=rn)
+        f, e = P._aperture_photometry(img + pedestal, [(60.0, 60.0)], 6.0, 12.0, 18.0,
+                                      read_noise=rn)
+        measured.append(f[0])
+        reported.append(e[0])
+    empirical = float(np.std(measured))
+    assert abs(np.mean(measured) - flux) / flux < 0.02
+    assert 0.75 < empirical / float(np.mean(reported)) < 1.25
+
+
+def test_bayer_smoothed_error_matches_scatter():
+    """Colour frames are smoothed by bayer_luminance before photometry.
+
+    The overlapping 2x2 mean cuts the per-pixel scatter about 4x but leaves
+    the noise of an aperture sum where it was, so the annulus scatter has to
+    be scaled back up or the reported error comes out about half the real
+    one. Same dark, bias-dominated frame as above with a fainter star, so
+    the sky term dominates, run through the mosaic smoothing the pipeline
+    applies to a BAYERPAT frame. The smoothed star sits half a pixel up and
+    left of the raw one.
+    """
+    from src.telescope_specs import bayer_luminance
+
+    flux, pedestal, sky, rn = 600.0, 200.0, 6.0, 2.0
+    measured, reported = [], []
+    for seed in range(200):
+        img = _single_star_frame(flux=flux, sky=sky, seed=seed, read_noise=rn)
+        smoothed = bayer_luminance(img + pedestal)
+        f, e = P._aperture_photometry(smoothed, [(59.5, 59.5)], 6.0, 12.0, 18.0,
+                                      read_noise=rn, bayer_smoothed=True)
+        measured.append(f[0])
+        reported.append(e[0])
+    empirical = float(np.std(measured))
+    assert abs(np.mean(measured) - flux) / flux < 0.03
+    assert 0.75 < empirical / float(np.mean(reported)) < 1.25
+
+
+@pytest.mark.parametrize("radius", [2.0, 4.0, 6.0, 10.0])
+def test_bayer_sum_variance_factor_matches_simulation(radius):
+    from src.telescope_specs import bayer_luminance
+
+    rng = np.random.default_rng(int(radius * 10))
+    yy, xx = np.mgrid[:48, :48]
+    ap = np.hypot(xx - 24, yy - 24) <= radius
+    sums, pix_var = [], []
+    for _ in range(600):
+        sm = bayer_luminance(rng.normal(0.0, 1.0, (48, 48)))
+        sums.append(float(sm[ap].sum()))
+        pix_var.append(float(np.var(sm[4:44, 4:44])))
+    expected = float(np.var(sums)) / (ap.sum() * float(np.mean(pix_var)))
+    got = P._bayer_sum_variance_factor(radius)
+    assert abs(got - expected) / expected < 0.15, (got, expected)
+
+
 # ── FWHM estimation ────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("true_fwhm", [2.5, 4.0, 6.0, 8.0])

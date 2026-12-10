@@ -109,6 +109,17 @@ def test_wcs_offset_recovered_by_centroiding(tmp_path):
     assert res["quality_flag"] in ("good", "acceptable")
 
 
+@pytest.mark.parametrize("offset", [(12.0, -12.0), (-13.0, 11.0)])
+def test_diagonal_wcs_offset_recovered_by_centroiding(tmp_path, offset):
+    """A header WCS off diagonally by more than the box half-width in total
+    distance, but inside the box on each axis, is still corrected: only a
+    solved WCS limits how far a centroid may move."""
+    scene = make_scene(str(tmp_path), seed=6, wcs_offset_px=offset)
+    res, rej = run_pipeline_ex(scene.fits_path, scene.config())
+    assert rej is None
+    _assert_recovered(res, scene)
+
+
 def test_gross_wcs_error_rejected_not_mismeasured(tmp_path):
     """
     A WCS wrong by ~60 px (beyond the centroid search box) must produce a
@@ -136,7 +147,7 @@ def test_nonpositive_flux_reports_field_sources(tmp_path, monkeypatch, blank):
     # Keep the rejection deterministic across aperture-library versions.
     monkeypatch.setattr(
         photometry, "_aperture_photometry",
-        lambda data, positions, *args: (-np.ones(len(positions)), np.ones(len(positions))),
+        lambda data, positions, *args, **kwargs: (-np.ones(len(positions)), np.ones(len(positions))),
     )
 
     result, rejection = run_pipeline_ex(scene.fits_path, scene.config())
@@ -162,6 +173,29 @@ def test_edge_target_rejected(tmp_path):
     assert rej["reason_code"] == "target_off_frame"
     assert rej["stage"] == "field"
     assert rej["detail"]["margin"] == 20
+
+
+def test_solved_wcs_comp_does_not_snap_to_bright_neighbour(tmp_path, monkeypatch):
+    """With a plate-solved WCS a comparison star stays on its own position.
+
+    A faint comp with an uncatalogued star 3 mag brighter 14 px away used to
+    be centroided onto the neighbour (31 px search box), so the ensemble read
+    the neighbour's flux against the faint star's catalog magnitude. In the
+    simulator's full-flow test that moved the zero point by up to 3.7 mag.
+    """
+    from astropy.wcs import WCS
+
+    scene = make_scene(str(tmp_path), seed=31, comp_mags=[13.0, 11.0, 11.4, 11.8, 12.2],
+                       neighbours={"SYN-000": (14.0, 0.0, 10.0)})
+    monkeypatch.setattr(photometry, "_ensure_wcs", lambda *a, **k: "solved_astap")
+    res, rej = run_pipeline_ex(scene.fits_path, scene.config())
+    assert rej is None
+    audit = {c["auid"]: c for c in res["provenance"]["comparison_stars"]}
+    faint = audit["SYN-000"]
+    wcs = WCS(fits.getheader(scene.fits_path)).celestial
+    true_x, true_y = wcs.all_world2pix([[faint["ra_deg"], faint["dec_deg"]]], 0)[0]
+    assert abs(faint["x_px"] - true_x) < 2.0 and abs(faint["y_px"] - true_y) < 2.0, faint
+    _assert_recovered(res, scene)
 
 
 # ── Comparison-star pathologies ───────────────────────────────────────────────

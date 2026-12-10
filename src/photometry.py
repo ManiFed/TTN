@@ -182,9 +182,11 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
     # Colour sensors: never measure the raw mosaic.
     full_scale = header.get("SATURATE")
     raw_data = data
+    bayer_smoothed = False
     if data.ndim == 2 and header.get("BAYERPAT"):
         from src.telescope_specs import bayer_luminance
         data = bayer_luminance(data, full_scale)
+        bayer_smoothed = True
 
     # ── Reject non-science frames ──────────────────────────────────────────────
     image_type = str(header.get("IMAGETYP", "LIGHT")).strip().upper()
@@ -484,7 +486,21 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
 
     _, bkg_med, bkg_std = _scs(data, sigma=3.0)
     bkg_sub = data - bkg_med
-    search_r = int(max(15, fwhm_px * 3))
+    # A plate-solved WCS already puts every star within a pixel or so, so the
+    # wide search box is only for a pointing or header WCS. With a solve, a
+    # 31 px box lets a catalog star's centroid slide onto a brighter
+    # neighbour, and that comparison star then reports the neighbour's flux:
+    # one such star moved the zero point by several magnitudes (sim flow
+    # test, Dec 2026). So keep the box small and refuse a large move.
+    wcs_solved = isinstance(wcs_source, str) and wcs_source.startswith("solved")
+    if wcs_solved:
+        search_r = int(max(4, round(2 * fwhm_px)))
+        max_shift = max(2.0, float(fwhm_px))
+    else:
+        # Only the box limits the move here, as before: a pointing WCS can be
+        # off diagonally by up to the box corner.
+        search_r = int(max(15, fwhm_px * 3))
+        max_shift = math.inf
     peak_threshold = 5.0 * bkg_std   # a real source must rise this far above sky
 
     raw_positions = [(tx, ty)] + [(cs["x_px"], cs["y_px"]) for cs in comp_in_field]
@@ -499,6 +515,8 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
             dx, dy = cx - rx, cy - ry
             if abs(dx) > search_r or abs(dy) > search_r:
                 raise ValueError("centroid drifted out of search box")
+            if math.hypot(dx, dy) > max_shift:
+                raise ValueError(f"centroid moved {math.hypot(dx, dy):.1f} px from a solved position")
             # Guard against the centroid snapping onto noise or a hot pixel: the
             # local peak around the refined position must be a significant source.
             # If not, keep the WCS position rather than measure a phantom star.
@@ -523,7 +541,8 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
     # ── Step 5: Aperture photometry ───────────────────────────────────────────
     positions = refined
     read_noise = float(phot_cfg.get("read_noise", header.get("RDNOISE", 5.0)))
-    fluxes, flux_errors = _aperture_photometry(data, positions, ap_r, ann_in, ann_out, read_noise, gain)
+    fluxes, flux_errors = _aperture_photometry(data, positions, ap_r, ann_in, ann_out, read_noise, gain,
+                                               bayer_smoothed=bayer_smoothed)
     if fluxes is None:
         logger.error("Aperture photometry failed")
         return None, _rejection("photometry", "aperture_photometry_failed",
@@ -800,7 +819,8 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
                     data, wcs, bkg_med, bkg_std, fwhm_px,
                     ap_r, ann_in, ann_out, read_noise, gain,
                     cat_stars, phot_cfg,
-                    zero_point=zero_point, zp_scatter=zp_scatter)
+                    zero_point=zero_point, zp_scatter=zp_scatter,
+                    bayer_smoothed=bayer_smoothed)
             except Exception as _se:
                 logger.warning("Survey extraction error: %s", _se)
         else:
@@ -2454,9 +2474,13 @@ def _aperture_photometry(
     ann_outer: float,
     read_noise: float = 5.0,  # in electrons
     gain: float = 1.0,        # e⁻/ADU
+    bayer_smoothed: bool = False,
 ) -> tuple:
     """
     Measure background-subtracted flux at each position.
+
+    ``bayer_smoothed`` says the frame went through bayer_luminance, so
+    neighbouring pixels share noise (see _bayer_sum_variance_factor).
 
     Returns (fluxes, flux_errors) as numpy arrays, or (None, None) on failure.
     """
@@ -2469,8 +2493,10 @@ def _aperture_photometry(
         apertures = CircularAperture(positions, r=ap_radius)
         annuli    = CircularAnnulus(positions, r_in=ann_inner, r_out=ann_outer)
 
-        # Per-aperture sky background from sigma-clipped annulus median
+        # Per-aperture sky background from sigma-clipped annulus median, and
+        # the annulus scatter, which measures the per-pixel sky noise directly.
         bkg_per_px = np.zeros(len(positions))
+        bkg_var_px = np.zeros(len(positions))
         for i, mask in enumerate(annuli.to_mask(method="center")):
             ann_data = mask.multiply(data)
             if ann_data is None:
@@ -2478,8 +2504,9 @@ def _aperture_photometry(
             ann_1d = ann_data[mask.data > 0]
             if len(ann_1d) < 5:
                 continue
-            _, bkg_median, _ = sigma_clipped_stats(ann_1d, sigma=3.0)
+            _, bkg_median, bkg_sd = sigma_clipped_stats(ann_1d, sigma=3.0)
             bkg_per_px[i] = float(bkg_median)
+            bkg_var_px[i] = float(bkg_sd) ** 2
 
         phot_table = phot_ap(data, apertures)
         ap_area    = math.pi * ap_radius ** 2
@@ -2488,13 +2515,32 @@ def _aperture_photometry(
         net_flux   = raw_sum - bkg_per_px * ap_area
 
         # CCD noise model in ADU²:
-        #   sigma² = (source_ADU + sky_ADU) / gain   [Poisson, converted to ADU]
-        #          + N_pix * (read_noise_e / gain)²   [read noise per pixel]
-        # read_noise is in electrons; gain is e⁻/ADU.
-        flux_var = (
-            (np.maximum(net_flux, 0) + ap_area * bkg_per_px) / gain
-            + ap_area * (read_noise / gain) ** 2
-        )
+        #   sigma² = source_ADU / gain                [Poisson, converted to ADU]
+        #          + N_pix * sky_var                   [sky + read noise per pixel]
+        # with sky_var = sky_ADU / gain + (read_noise_e / gain)². read_noise
+        # is in electrons; gain is e⁻/ADU.
+        #
+        # The CCD equation treats the whole annulus level as sky photons. In
+        # an uncalibrated frame part of that level is the camera's bias
+        # offset, which adds no Poisson noise, so under a dark sky the
+        # equation can overstate the error several times over and push good
+        # comparison stars below the SNR cut. The annulus scatter measures
+        # the real per-pixel noise, so use it when it is the smaller of the
+        # two; a star or hot pixel in the annulus only raises the scatter,
+        # so this never shrinks the error below the measured noise.
+        #
+        # The scatter is per pixel. On a frame smoothed before photometry
+        # (bayer_luminance averages overlapping 2x2 windows) neighbouring
+        # pixels share noise: the per-pixel scatter drops about 4x while the
+        # noise of an aperture sum does not, so scale the scatter back up
+        # before comparing it with the CCD equation, which describes the
+        # unsmoothed pixels and so already gives the aperture noise.
+        sky_var_ccd = bkg_per_px / gain + (read_noise / gain) ** 2
+        corr = _bayer_sum_variance_factor(ap_radius) if bayer_smoothed else 1.0
+        sky_var_emp = bkg_var_px * corr
+        sky_var = np.where((sky_var_emp > 0) & (sky_var_emp < sky_var_ccd),
+                           sky_var_emp, sky_var_ccd)
+        flux_var = np.maximum(net_flux, 0) / gain + ap_area * sky_var
         flux_errors = np.sqrt(np.maximum(flux_var, 1.0))
 
         return net_flux, flux_errors
@@ -2502,6 +2548,31 @@ def _aperture_photometry(
     except Exception as exc:
         logger.error("Aperture photometry raised: %s", exc)
         return None, None
+
+
+def _bayer_sum_variance_factor(ap_radius: float) -> float:
+    """
+    How much the noise variance of an aperture sum on a bayer_luminance frame
+    exceeds the per-pixel variance times the pixel count.
+
+    bayer_luminance replaces each pixel with the mean of an overlapping 2x2
+    window, which cuts the per-pixel variance 4x while each raw pixel inside
+    the aperture is still counted four times at a quarter weight. For an
+    aperture covering N smoothed pixels, a raw pixel that falls in c of the
+    windows adds (c/4)^2 of its variance, so the factor is sum(c^2) / (4 N):
+    close to 4 for a large aperture and smaller for a small one, whose edge
+    pixels are only partly counted.
+    """
+    r = max(float(ap_radius), 0.5)
+    n = int(math.ceil(r)) * 2 + 3
+    c0 = n // 2
+    yy, xx = np.mgrid[:n, :n]
+    ap = (np.hypot(xx - c0, yy - c0) <= r).astype(float)
+    cover = ap.copy()
+    cover[1:, :] += ap[:-1, :]
+    cover[:, 1:] += ap[:, :-1]
+    cover[1:, 1:] += ap[:-1, :-1]
+    return float((cover ** 2).sum() / (4.0 * ap.sum()))
 
 
 # ── Helper: BJD ───────────────────────────────────────────────────────────────
@@ -2997,6 +3068,7 @@ def _run_survey_extraction(
     phot_cfg: dict,
     zero_point: Optional[float] = None,
     zp_scatter: Optional[float] = None,
+    bayer_smoothed: bool = False,
 ) -> tuple:
     """
     Measure every detectable star in the frame with real aperture photometry.
@@ -3042,7 +3114,8 @@ def _run_survey_extraction(
     positions = list(zip(xs, ys))
 
     fluxes, flux_errors = _aperture_photometry(
-        data, positions, ap_r, ann_in, ann_out, read_noise, gain)
+        data, positions, ap_r, ann_in, ann_out, read_noise, gain,
+        bayer_smoothed=bayer_smoothed)
     if fluxes is None:
         return [], zero_point, zp_scatter
 
@@ -3191,9 +3264,11 @@ def run_survey_pipeline(fits_path: str, config: dict) -> Optional[dict]:
     if data.ndim != 2:
         logger.error("Unexpected data shape %s in %s", data.shape, fits_path)
         return None
+    bayer_smoothed = False
     if header.get("BAYERPAT"):
         from src.telescope_specs import bayer_luminance
         data = bayer_luminance(data, header.get("SATURATE"))
+        bayer_smoothed = True
 
     image_type = str(header.get("IMAGETYP", "LIGHT")).strip().upper()
     if image_type not in ("LIGHT", "LIGHT FRAME", ""):
@@ -3283,7 +3358,7 @@ def run_survey_pipeline(fits_path: str, config: dict) -> Optional[dict]:
     sources, zero_point, zp_scatter = _run_survey_extraction(
         data, wcs, bkg_med, bkg_std, fwhm_px,
         ap_r, ann_in, ann_out, read_noise, gain,
-        catalog_stars, phot_cfg)
+        catalog_stars, phot_cfg, bayer_smoothed=bayer_smoothed)
     if not sources or zero_point is None:
         return None
 
