@@ -3226,11 +3226,12 @@ def _run_centering_bg(
     """
     if claimed_run_id is None:
         with _center_lock:
+            claimed_run_id = int(_center_state.get("run_id") or 0) + 1
             _center_state.update({
                 "running": True, "cancelled": False,
                 "target_ra": target_ra_deg, "target_dec": target_dec_deg,
                 "iterations": [], "result": None, "error": None,
-                "run_id": int(_center_state.get("run_id") or 0) + 1,
+                "run_id": claimed_run_id,
             })
     try:
         _center_run_body(target_ra_deg, target_dec_deg, exposure_s,
@@ -3239,12 +3240,17 @@ def _run_centering_bg(
         # Anything raised before the solver loop (a bad config, an import)
         # still ends the run with a reason instead of leaving it unexplained.
         with _center_lock:
-            if _center_state.get("error") is None and _center_state.get("result") is None:
+            if (_center_state.get("run_id") == claimed_run_id
+                    and _center_state.get("error") is None
+                    and _center_state.get("result") is None):
                 _center_state["error"] = f"Auto-centering crashed: {exc}"
         logger.error("Auto-centering crashed: %s", exc, exc_info=True)
     finally:
+        # The only place a run ends. Checking the run id keeps a finished run
+        # from marking a newer one idle.
         with _center_lock:
-            _center_state["running"] = False
+            if _center_state.get("run_id") == claimed_run_id:
+                _center_state["running"] = False
 
 
 def _center_run_body(
@@ -3286,63 +3292,54 @@ def _center_run_body(
                 "solve_error": getattr(it, "solve_error", None),
             })
 
-    # Issue #79: running:true with iterations:[] stuck forever. The previous
-    # version cleared "running" from inside each except branch below, which
-    # only helps if execution actually reaches one of those branches. A hang
-    # earlier in this thread — a device-lock acquisition that never returns,
-    # a subprocess with no timeout, anything blocking before the try/except
-    # is even entered in a future refactor — would leave "running" stuck
-    # true with no error recorded. Wrapping the whole call in try/finally
-    # guarantees "running" is cleared no matter which path is taken,
-    # including exception types not explicitly anticipated below.
+    # Issue #79: running:true with iterations:[] stuck forever. "running" is
+    # cleared in _run_centering_bg's finally, the only place that ends a run,
+    # so it is cleared whichever path is taken here, and a run that has
+    # already ended can't clear the flag of a newer one.
     try:
-        try:
-            result = center_on_target_device(
-                _LockedDeviceProxy(_tel), _LockedDeviceProxy(_cam),
-                target_ra_deg, target_dec_deg,
-                exposure_s=exposure_s,
-                tolerance_arcmin=tolerance_arcmin,
-                max_iterations=max_iterations,
-                settle_s=settle_s,
-                solver=solver_type,
-                solver_path=solver_path,
-                search_radius=radius,
-                pixel_scale=float(phot.get("pixel_scale") or 0) or None,
-                fallback_search_radius=float(
-                    phot.get("astap_fallback_search_radius", 60)),
-                cancel_check=_cancelled,
-                progress_cb=_progress,
-            )
-            with _center_lock:
-                _center_state["result"] = result.as_dict()
-            if result.success:
-                logger.info("Auto-centering succeeded — target centered within %.2f′",
-                            result.error_arcmin)
-            else:
-                logger.warning("Auto-centering finished without reaching tolerance")
-        except CenteringCancelled:
-            with _center_lock:
-                _center_state["error"] = "cancelled"
-            logger.warning("Auto-centering cancelled by user")
-        except BlankFrameError as exc:
-            _record_blank_frame(exc.report)
-            with _center_lock:
-                _center_state["error"] = str(exc)
-            logger.error("Auto-centering stopped: %s", exc)
-        except CenteringError as exc:
-            # A clean, reportable failure — includes real ASTAP solve
-            # failures like "No solution found!" (issue #79), not just the
-            # missing-binary/bad-path cases from issues #63/#76.
-            with _center_lock:
-                _center_state["error"] = str(exc)
-            logger.error("Auto-centering failed: %s", exc)
-        except Exception as exc:
-            with _center_lock:
-                _center_state["error"] = f"Auto-centering crashed: {exc}"
-            logger.error("Auto-centering crashed: %s", exc, exc_info=True)
-    finally:
+        result = center_on_target_device(
+            _LockedDeviceProxy(_tel), _LockedDeviceProxy(_cam),
+            target_ra_deg, target_dec_deg,
+            exposure_s=exposure_s,
+            tolerance_arcmin=tolerance_arcmin,
+            max_iterations=max_iterations,
+            settle_s=settle_s,
+            solver=solver_type,
+            solver_path=solver_path,
+            search_radius=radius,
+            pixel_scale=float(phot.get("pixel_scale") or 0) or None,
+            fallback_search_radius=float(
+                phot.get("astap_fallback_search_radius", 60)),
+            cancel_check=_cancelled,
+            progress_cb=_progress,
+        )
         with _center_lock:
-            _center_state["running"] = False
+            _center_state["result"] = result.as_dict()
+        if result.success:
+            logger.info("Auto-centering succeeded — target centered within %.2f′",
+                        result.error_arcmin)
+        else:
+            logger.warning("Auto-centering finished without reaching tolerance")
+    except CenteringCancelled:
+        with _center_lock:
+            _center_state["error"] = "cancelled"
+        logger.warning("Auto-centering cancelled by user")
+    except BlankFrameError as exc:
+        _record_blank_frame(exc.report)
+        with _center_lock:
+            _center_state["error"] = str(exc)
+        logger.error("Auto-centering stopped: %s", exc)
+    except CenteringError as exc:
+        # A clean, reportable failure — includes real ASTAP solve
+        # failures like "No solution found!" (issue #79), not just the
+        # missing-binary/bad-path cases from issues #63/#76.
+        with _center_lock:
+            _center_state["error"] = str(exc)
+        logger.error("Auto-centering failed: %s", exc)
+    except Exception as exc:
+        with _center_lock:
+            _center_state["error"] = f"Auto-centering crashed: {exc}"
+        logger.error("Auto-centering crashed: %s", exc, exc_info=True)
 
 
 # ── Live stacking state ───────────────────────────────────────────────────────

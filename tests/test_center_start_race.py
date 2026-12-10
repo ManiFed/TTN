@@ -89,5 +89,27 @@ class CenterStartRaceTest(unittest.TestCase):
         self.assertIn("config unreadable", st["error"])
 
 
+    def test_a_finished_run_does_not_mark_a_newer_run_idle(self):
+        """An older run's thread finishing after a newer run was claimed must
+        leave the newer run marked running."""
+        def quick_body(*args, **kwargs):
+            # The old run is already shown as ended (as its body used to do
+            # itself) and a new request claims the next run before this
+            # thread's own finalizer runs.
+            with dash._center_lock:
+                dash._center_state["running"] = False
+                newer = dash._claim_center_run(80.0, 10.0)
+            self.assertIsNotNone(newer)
+
+        with dash._center_lock:
+            dash._center_state["running"] = False
+            old = dash._claim_center_run(75.0, 20.0)
+        with patch.object(dash, "_center_run_body", quick_body):
+            dash._run_centering_bg(75.0, 20.0, 3.0, 3.0, 4, 0.0, claimed_run_id=old)
+        st = self._status()
+        self.assertEqual(st["run_id"], old + 1)
+        self.assertTrue(st["running"], "the older run cleared the newer run's flag")
+
+
 if __name__ == "__main__":
     unittest.main()
