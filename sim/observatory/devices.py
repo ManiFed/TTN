@@ -376,9 +376,14 @@ class CameraState:
     def camera_state(self) -> int:
         with self.lock:
             race = self.obs.faults.get("imageready_race")
-            if (race is not None and self.image is not None
-                    and self.obs.clock() - self.t_ready < float(race["delay_s"])):
-                return CAMERA_EXPOSING
+            if race is not None:
+                # #128: ImageReady is already true here, but the camera still
+                # says it is exposing, through readout and for delay_s after.
+                if self.state == CAMERA_READING:
+                    return CAMERA_EXPOSING
+                if (self.image is not None
+                        and self.obs.clock() - self.t_ready < float(race["delay_s"])):
+                    return CAMERA_EXPOSING
             return self.state
 
     def image_ready(self) -> bool:

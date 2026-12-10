@@ -214,6 +214,10 @@ def solve(img: np.ndarray, hint_ra: float, hint_dec: float, radius_deg: float,
         if sky.expected_count(m, fov_area) >= N_CATALOG:
             mag_cut = float(m)
             break
+    # The catalogue is cut to a circle round each trial centre, which holds
+    # more sky than the frame; keep enough stars that about N_CATALOG of
+    # them land inside the frame whatever its roll.
+    n_cat = int(N_CATALOG * math.pi * (half_diag * 1.15) ** 2 / fov_area)
     radius = min(float(radius_deg), MAX_RADIUS_DEG)
     cat = sky.stars_in_cone(hint_ra, hint_dec, radius + half_diag, mag_limit=mag_cut)
     cra, cdec = np.asarray(cat["ra"]), np.asarray(cat["dec"])
@@ -228,26 +232,32 @@ def solve(img: np.ndarray, hint_ra: float, hint_dec: float, radius_deg: float,
             a = 2 * math.pi * q / n_around
             ra, dec = deproject(r * math.sin(a), r * math.cos(a), hint_ra, hint_dec)
             centers.append((float(ra), float(dec)))
+    # A frame can reach the solver mirrored: NodeAgent's centring path
+    # transposes the Alpaca image array before writing the FITS it solves.
+    # Real ASTAP handles either parity, so try the image as is and flipped.
+    uv_by_parity = {1: img_uv, -1: img_uv * np.array([-1.0, 1.0])}
     best = None
     for ra_g, dec_g in centers:
         if deadline is not None and time.monotonic() > deadline:
             break
         sep = angular_sep_deg(cra, cdec, ra_g, dec_g)
-        sel = np.nonzero(sep < half_diag * 1.15)[0][:N_CATALOG]
+        sel = np.nonzero(sep < half_diag * 1.15)[0][:n_cat]
         if len(sel) < MIN_MATCHES:
             continue
         xi, eta, _ = project(cra[sel], cdec[sel], ra_g, dec_g)
-        res = _match_field(img_uv, np.column_stack([xi, eta]), tol)
-        if res is None:
-            continue
-        th, t, pairs = res
-        if best is None or len(pairs) > len(best[3]):
-            best = (ra_g, dec_g, (th, t), pairs, sel)
-            if len(pairs) >= 12:
-                break
+        for parity, uv in uv_by_parity.items():
+            res = _match_field(uv, np.column_stack([xi, eta]), tol)
+            if res is None:
+                continue
+            th, t, pairs = res
+            if best is None or len(pairs) > len(best[3]):
+                best = (ra_g, dec_g, (th, t), pairs, sel, parity)
+        if best is not None and len(best[3]) >= 12:
+            break
     if best is None:
         return {"ok": False, "message": "No solution found!", "stars": n_found}
-    ra_g, dec_g, (th, t), pairs, sel = best
+    ra_g, dec_g, (th, t), pairs, sel, parity = best
+    img_uv = uv_by_parity[parity]
     ra0, dec0 = deproject(float(t[0]), float(t[1]), ra_g, dec_g)
     ra0, dec0 = float(ra0), float(dec0)
     # Refit about the solved centre so CRVAL is the tangent point.
@@ -256,15 +266,23 @@ def solve(img: np.ndarray, hint_ra: float, hint_dec: float, radius_deg: float,
     xi, eta, _ = project(cra[sel][jj], cdec[sel][jj], ra0, dec0)
     th, t = _fit_rotation(img_uv[ii], np.column_stack([xi, eta]))
     ra0, dec0 = deproject(float(t[0]), float(t[1]), ra0, dec0)
+    ra0, dec0 = float(ra0) % 360.0, float(dec0)
+    # ASTAP's -r is a search radius: a field whose centre lies beyond it
+    # (plus half a field, since the hint only has to fall inside the frame)
+    # is not a solution, however well its stars match.
+    limit = float(radius_deg) + 0.5 * min(rows, cols) * scale_deg
+    if float(angular_sep_deg(np.array([ra0]), np.array([dec0]), hint_ra, hint_dec)[0]) > limit:
+        return {"ok": False, "message": "No solution found!", "stars": n_found}
     roll = math.degrees(th)
-    return {"ok": True, "ra_deg": float(ra0) % 360.0, "dec_deg": float(dec0),
-            "roll_deg": roll, "scale_deg": scale_deg, "matches": len(pairs),
-            "stars": n_found, "width": cols, "height": rows}
+    return {"ok": True, "ra_deg": ra0, "dec_deg": dec0,
+            "roll_deg": roll, "parity": parity, "scale_deg": scale_deg,
+            "matches": len(pairs), "stars": n_found, "width": cols, "height": rows}
 
 
 def wcs_cards(sol: dict) -> dict:
     th = math.radians(sol["roll_deg"])
     s = sol["scale_deg"]
+    p = sol.get("parity", 1)          # -1: the frame is mirrored
     w, h = sol["width"], sol["height"]
     return {
         "CTYPE1": "RA---TAN", "CTYPE2": "DEC--TAN",
@@ -272,8 +290,8 @@ def wcs_cards(sol: dict) -> dict:
         "EQUINOX": 2000.0,
         "CRVAL1": sol["ra_deg"], "CRVAL2": sol["dec_deg"],
         "CRPIX1": (w - 1) / 2.0 + 1.0, "CRPIX2": (h - 1) / 2.0 + 1.0,
-        "CD1_1": -s * math.cos(th), "CD1_2": s * math.sin(th),
-        "CD2_1": s * math.sin(th), "CD2_2": s * math.cos(th),
+        "CD1_1": -p * s * math.cos(th), "CD1_2": s * math.sin(th),
+        "CD2_1": p * s * math.sin(th), "CD2_2": s * math.cos(th),
         "CROTA1": sol["roll_deg"], "CROTA2": sol["roll_deg"],
         "PLTSOLVD": True,
     }
