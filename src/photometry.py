@@ -599,6 +599,7 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
     target_instr = instr_mag(target_flux)
     zero_points, zp_weights = [], []
     comp_audit: list = []      # one provenance entry per in-field comp star
+    min_comp_snr = float(phot_cfg.get("comp_snr_min", 5.0))
     zp_audit_idx: list = []    # comp_audit index for each zero_points entry
 
     for i, cs in enumerate(comp_in_field):
@@ -632,6 +633,13 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
         if comp_fluxes[i] <= 0:
             entry["reject_reason"] = "nonpositive_flux"
             continue
+        # A comparison star that is not actually detected (cloud, wrong WCS,
+        # too faint) leaves only noise in the aperture. Its "zero point" can be
+        # magnitudes off, which is what produced ±3 mag measurements.
+        if (comp_flux_errors[i] > 0
+                and comp_fluxes[i] / comp_flux_errors[i] < min_comp_snr):
+            entry["reject_reason"] = "low_snr"
+            continue
         ref_mag = cs.get("mag_v")
         if ref_mag is None:
             entry["reject_reason"] = "no_catalog_magnitude"
@@ -656,6 +664,13 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
         zp_audit_idx.append(len(comp_audit) - 1)
 
     if not zero_points:
+        # No comparison star visible at all usually means the wrong field, so
+        # this one is routed to recenter+retry (EMPTY_FIELD_REASON_CODES).
+        if any(e["reject_reason"] == "low_snr" for e in comp_audit):
+            return None, _rejection(
+                "zero_point", "comparison_stars_undetected",
+                "no comparison star was clearly detected",
+                fits_path, target_name, comparison_stars=comp_audit)
         logger.error("Could not compute zero point — no valid comparison stars with known magnitudes")
         return None, _rejection("zero_point", "no_zero_point",
                                 "no usable comparison stars with catalog magnitudes",
@@ -693,6 +708,17 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
         zp_scatter = float(min(std_sc, mad_sc)) if mad > 0 else std_sc
     else:
         zp_scatter = 0.05
+
+    # Past this the comparison stars disagree so badly that the magnitude means
+    # nothing, so report no measurement rather than a "poor" one.
+    zp_reject = float(phot_cfg.get("zp_scatter_reject", 1.0))
+    if zp_scatter > zp_reject:
+        logger.warning("Zero-point scatter %.2f mag exceeds %.2f — no measurement",
+                       zp_scatter, zp_reject)
+        return None, _rejection(
+            "zero_point", "zero_point_unstable",
+            f"comparison stars disagree by {zp_scatter:.2f} mag",
+            fits_path, target_name, comparison_stars=comp_audit)
 
     target_mag = target_instr + zero_point
 
@@ -1002,6 +1028,7 @@ EMPTY_FIELD_REASON_CODES = frozenset({
     "too_few_comparison_stars",
     "no_comparison_stars",
     "target_off_frame",
+    "comparison_stars_undetected",
 })
 
 

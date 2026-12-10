@@ -248,7 +248,7 @@ def cross_validate(target_name: str, bjd: float,
 # ── Light curves ───────────────────────────────────────────────────────────────
 
 def light_curve(target_name: str, days: float = 365.0) -> list:
-    """All non-outlier measurements of a target, time-ordered, for the API."""
+    """Usable (not poor, not outlier) measurements of a target, time-ordered."""
     rows = db.query(
         """SELECT node_id, bjd, magnitude, uncertainty, filter, airmass, snr,
                   quality_flag, validation_status, aavso_submitted, received_at,
@@ -256,6 +256,7 @@ def light_curve(target_name: str, days: float = 365.0) -> list:
                   calibration_model_version, magnitude_system
            FROM measurements
            WHERE target_name = %s AND validation_status != 'outlier'
+             AND quality_flag IN ('good', 'acceptable')
            ORDER BY bjd""",
         (target_name,),
     )

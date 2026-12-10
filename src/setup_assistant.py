@@ -106,6 +106,9 @@ def register(app, *, telescope_state, load_config, cloud, set_observer,
         node._config.setdefault("observatory", {}).update(latitude=lat, longitude=lon)
         node_id, api_key = node.credentials()
         if not (node_id and api_key):
+            # A guest has no password to repair a lost key with, so running
+            # setup is how such a computer gets going again.
+            node.forget_lost_identity()
             node._register_next_attempt = 0.0
             node._ensure_registered()
             node_id, api_key = node.credentials()

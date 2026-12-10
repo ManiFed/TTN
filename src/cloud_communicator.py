@@ -313,6 +313,11 @@ class CloudCommunicator:
         if self._node_id and self._api_key:
             # Another thread registered while we were waiting for the lock.
             return True
+        if self._node_id:
+            # We have an identity but no key. Registering would only mint a
+            # different node_id, which install_credentials refuses: that left
+            # nodes retrying forever and piling up empty rows in the cloud.
+            return self._recover_lost_key()
 
         # Back off between failed attempts (60 s → 2 min → … → 15 min) so an
         # invalid activation code doesn't hammer the API forever, while still
@@ -365,6 +370,57 @@ class CloudCommunicator:
                     self._node_id)
         self._telemetry_event("registered", "info", {"node_id": self._node_id})
         return True
+
+    def _recover_lost_key(self) -> bool:
+        """Get a key back for the identity we already hold (lock held)."""
+        now = time.monotonic()
+        if now < self._register_next_attempt:
+            return False
+        try:
+            # The keychain may only have been locked when we started.
+            api_key = credential_store.get_password(_KEYRING_ACCOUNT) or ""
+            recovery = self._recovery_token or credential_store.get_password(
+                _KEYRING_ACCOUNT_RECOVERY) or ""
+        except keyring.errors.KeyringError as exc:
+            logger.warning("Could not read the credential store: %s", exc)
+            api_key, recovery = "", self._recovery_token
+        if api_key:
+            self.install_credentials(self._node_id, api_key)
+            return True
+        self._recovery_token = recovery
+        if recovery and self._rekey():
+            return True
+        self._register_failures += 1
+        self._register_next_attempt = now + min(
+            60.0 * (2 ** min(self._register_failures - 1, 4)), 900.0)
+        self.status["registered"] = False
+        self.status["error"] = (
+            "This telescope's saved sign-in was lost. Run setup again to "
+            "reconnect it.")
+        if self._register_failures == 1:
+            logger.error("No API key or recovery token for %s — it needs to be "
+                         "reconnected through setup", self._node_id)
+            self._telemetry_event("credentials_lost", "error",
+                                  {"node_id": self._node_id})
+        return False
+
+    @property
+    def node_id(self) -> str:
+        return self._node_id
+
+    def forget_lost_identity(self) -> None:
+        """Let the node register afresh. Only for a setup the user started,
+        and only once its key is gone: a working identity is never dropped."""
+        with self._creds_lock:
+            if self._api_key or not self._node_id:
+                return
+            if self._recover_lost_key():
+                return
+            logger.warning("Starting a new identity in place of %s", self._node_id)
+            self._node_id = ""
+            self._register_failures = 0
+            self._register_next_attempt = 0.0
+            self._save_state()
 
     def credentials(self) -> tuple:
         """Current (node_id, api_key). Either may be "" when unregistered.
@@ -853,7 +909,11 @@ class CloudCommunicator:
                     node_id = data.get("node_id")
                     api_key = data.get("api_key")
                     if node_id and api_key:
-                        self.install_credentials(node_id, api_key)
+                        # The member pushed these on purpose; with no key of
+                        # our own there is no working identity to protect.
+                        self.install_credentials(
+                            node_id, api_key,
+                            allow_identity_change=not self._api_key)
                         logger.info("Credentials received via pairing → %s", node_id)
                         break
             except Exception as exc:
