@@ -37,6 +37,7 @@ from werkzeug.utils import safe_join
 from pyongc.ongc import listObjects as _ongc_list
 from alpaca.client import AlpacaError, NOT_IMPLEMENTED
 from alpaca.discovery import discover_servers
+import src.science_preload  # noqa: F401  (must precede any thread; #238)
 from alpaca.safety_manager import SafetyManager
 from alpaca.telescope import Telescope
 from alpaca.camera import Camera, ExposureCancelled

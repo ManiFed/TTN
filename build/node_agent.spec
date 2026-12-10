@@ -200,6 +200,7 @@ hidden_imports = [
     "src.dashboard",
     "src.shared_models",
     "src.photometry",
+    "src.science_preload",
     "src.stacking",
     "src.image_watcher",
     "src.cloud_communicator",
@@ -291,6 +292,15 @@ try:
 except Exception:
     _photutils_metadata = []
 
+# photutils.psf and photutils.background check scipy's version through its
+# dist-info; without it both fail to import in the bundle.
+_scipy_metadata = copy_metadata("scipy")
+
+# pyvo (imported by astroquery.vizier) opens data files at import time. When
+# they are missing astropy tries to download them, gets a 404, and the Vizier
+# comparison-star lookup cannot be imported at all.
+_pyvo_datas = collect_data_files("pyvo")
+
 # D05 star catalog (macOS only) — build.py downloads and expands ASTAP's own
 # D05 .pkg into build/binaries/astap_db_d05/ before this spec runs (see
 # download_default_star_catalog()). Bundling it lets connect_my_telescope
@@ -321,6 +331,8 @@ datas = (
     + _certifi_datas
     + _astroquery_datas
     + _photutils_metadata
+    + _scipy_metadata
+    + _pyvo_datas
     + _astap_db_datas
     + [(str(ROOT / "src" / "setup_ui" / "index.html"), "src/setup_ui")]
 )
