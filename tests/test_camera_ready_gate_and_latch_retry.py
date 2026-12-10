@@ -41,11 +41,36 @@ class ImageReadyGateTest(unittest.TestCase):
                        cancel_check=cancel,
                        on_image_ready=lambda: calls.append("ready"))
         self.assertEqual(calls, ["ready"])
-        self.assertEqual(cancel.call_count, 2)
+        self.assertEqual(cancel.call_count, 1)
         cam.abort_exposure.assert_not_called()
 
+    def test_image_ready_wins_when_the_mount_moves_in_the_same_poll(self):
+        """ImageReady turned true and the mount moved within one poll: the
+        frame goes to the caller's at-ImageReady check, not an abort."""
+        cam = _camera([_STATE_IDLE, _STATE_IDLE], [True])
+        ready = MagicMock()
+        with patch("alpaca.camera.time.sleep"):
+            cam.expose(1.0, light=True, readout_timeout=10.0,
+                       cancel_check=MagicMock(return_value=True),
+                       on_image_ready=ready)
+        ready.assert_called_once()
+        cam.abort_exposure.assert_not_called()
+
+    def test_user_stop_still_lands_during_readout(self):
+        """A stop the user asked for is honoured after ImageReady, while the
+        camera still says EXPOSING; only the pointing check stops there."""
+        cam = _camera([_STATE_IDLE, _STATE_EXPOSING, _STATE_EXPOSING],
+                      [True, True])
+        stop = MagicMock(side_effect=[False, False, True])
+        with patch("alpaca.camera.time.sleep"):
+            with self.assertRaises(ExposureCancelled):
+                cam.expose(1.0, light=True, readout_timeout=10.0,
+                           cancel_check=MagicMock(return_value=True),
+                           stop_check=stop)
+        cam.abort_exposure.assert_called_once()
+
     def test_cancel_before_image_ready_still_aborts(self):
-        cam = _camera([_STATE_IDLE, _STATE_EXPOSING], [False])
+        cam = _camera([_STATE_IDLE, _STATE_EXPOSING], [False, False])
         with patch("alpaca.camera.time.sleep"):
             with self.assertRaises(ExposureCancelled):
                 cam.expose(1.0, light=True, readout_timeout=10.0,

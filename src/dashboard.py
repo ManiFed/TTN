@@ -6298,6 +6298,7 @@ def api_expose():
                     readout_timeout=readout_timeout,
                     cancel_check=_cancel_if_parked_or_abort,
                     on_image_ready=_gate_at_image_ready,
+                    stop_check=_expose_cancel.is_set,
                 )
                 if "on_target" not in at_ready:
                     _gate_at_image_ready()
@@ -8319,6 +8320,8 @@ def _run_schedule_observation(idx: int, item: dict) -> None:
                         duration=exp_dur, light=True,
                         cancel_check=_cancel_if_off_target,
                         on_image_ready=_gate_at_image_ready,
+                        stop_check=lambda: (_sched_cancelled()
+                                            or _expose_cancel.is_set()),
                     )
                     # Before the slow imagearray pull.
                     if "on_target" not in at_ready:

@@ -137,6 +137,7 @@ class Camera:
         readout_timeout: float = 120.0,
         cancel_check: Optional[Callable[[], bool]] = None,
         on_image_ready: Optional[Callable[[], None]] = None,
+        stop_check: Optional[Callable[[], bool]] = None,
     ) -> None:
         """
         Start an exposure and wait until the image is ready in the download buffer.
@@ -157,6 +158,10 @@ class Camera:
                           ImageReady first turns true, so a caller can check
                           the pointing then rather than after the readout,
                           when the mount may already have jumped (#120).
+        stop_check      – optional zero-arg callable for a stop the user asked
+                          for. Unlike cancel_check it is polled until the
+                          image is ready to download, so a stop still lands
+                          while the camera finishes its readout.
         """
         logger.info("Starting %.2f s %s exposure", duration, "light" if light else "dark")
         # Pre-flight: reclaim a leftover firmware capture-active latch so the
@@ -204,18 +209,24 @@ class Camera:
         idle_since: Optional[float] = None
         ready_seen = False
         while time.monotonic() < deadline:
-            if (not ready_seen and cancel_check is not None
-                    and cancel_check()):
+            if stop_check is not None and stop_check():
                 self.abort_exposure()
-                raise ExposureCancelled("Exposure cancelled")
-            state = self.camera_state()
-            if state == _STATE_ERROR:
-                raise RuntimeError("Camera entered error state during exposure")
-            if self.image_ready():
-                if not ready_seen:
+                raise ExposureCancelled("Exposure stopped")
+            if not ready_seen:
+                # ImageReady first: if it turned true and the mount moved in
+                # the same poll interval, the light is already in, and the
+                # caller's at-ImageReady check decides about the frame.
+                if self.image_ready():
                     ready_seen = True
                     if on_image_ready is not None:
                         on_image_ready()
+                elif cancel_check is not None and cancel_check():
+                    self.abort_exposure()
+                    raise ExposureCancelled("Exposure cancelled")
+            state = self.camera_state()
+            if state == _STATE_ERROR:
+                raise RuntimeError("Camera entered error state during exposure")
+            if ready_seen:
                 # Seestar can flip ImageReady while still reporting EXPOSING (2);
                 # imagearray then returns "no image available" (Starfront 2026-09-16).
                 # Accept ImageReady in IDLE/READING/DOWNLOAD; keep waiting if still
