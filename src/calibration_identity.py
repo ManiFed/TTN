@@ -6,25 +6,84 @@ import hashlib
 import json
 
 
+#: Slot names that mean "no colour filter", only an IR (or UV/IR) blocker or
+#: nothing at all. A frame through one of these is a clear frame, which AAVSO
+#: takes as CV when its comparison stars are V magnitudes. Compared after
+#: dropping case, spaces and the characters ``-_/.`` ("UV/IR Cut" -> "uvircut").
+CLEAR_SLOT_NAMES = frozenset({
+    "clear", "none", "open", "empty", "nofilter", "unfiltered",
+    "l", "lum", "luminance",
+    "ir", "ircut", "irc", "irblock", "irblocker", "irfilter",
+    "uvir", "uvircut", "uvirblock", "uvirblocker", "ircutfilter",
+})
+
+#: The band a clear slot is reported under.
+CLEAR_BAND = "CV"
+
+
+def _squash(name: str) -> str:
+    return "".join(ch for ch in name.lower() if ch not in " -_/.")
+
+
+def is_clear_slot(name: str | None) -> bool:
+    """True when a wheel slot's name says it holds no colour filter."""
+    return _squash(str(name or "")) in CLEAR_SLOT_NAMES
+
+
 def resolve_band(phot: dict, frame_filter: str | None) -> tuple[str, str] | None:
     """Map a frame's FILTER to ``(reporting_band, physical_filter)``.
 
     Comparison magnitudes are catalogued in the configured band, so a frame
-    may only be reported under a band they actually support: the configured
-    ``filter_name`` itself, or a wheel slot listed in ``photometry.filter_bands``
-    (``{"LP": "CV"}``). Anything else returns ``None`` (unsupported).
+    may only be reported under a band they actually support. In order:
+
+    1. ``photometry.filter_bands`` (``{"LP": "CV"}``) wins for any slot it
+       names. A slot mapped to null or "" is never measured.
+    2. The configured ``filter_name`` itself (or no FILTER at all).
+    3. A clear slot (no colour filter, or only an IR blocker: "IR Cut",
+       "UV/IR Cut", "Clear", "L") when the configured band is CV, the band for
+       clear frames reduced with V comparison stars. This is what a Seestar's
+       IR-cut slot is, whatever its driver calls it.
+
+    Anything else, such as a light-pollution or narrowband slot, a dark slot
+    or a real colour filter, returns ``None`` (unsupported): it would be
+    misreported under the configured band.
     """
     configured = str(phot.get("filter_name") or "CV")
     name = str(frame_filter or "").strip()
+    mapping = {str(k).strip().lower(): v
+               for k, v in (phot.get("filter_bands") or {}).items()}
+    if name and name.lower() in mapping:
+        band = mapping[name.lower()]
+        band = str(band).strip() if band is not None else ""
+        if not band or band.lower() in ("none", "null"):
+            return None
+        return band, name  # mapped slot: its own physical identity
     if not name or name.lower() == configured.lower():
         # Same band as configured: keep the configured physical identity.
         return configured, str(phot.get("filter_id") or configured)
-    mapping = {str(k).lower(): str(v)
-               for k, v in (phot.get("filter_bands") or {}).items()}
-    band = mapping.get(name.lower())
-    if band is None:
-        return None
-    return band, name  # mapped slot: its own physical identity
+    if configured.upper() == CLEAR_BAND and is_clear_slot(name):
+        return CLEAR_BAND, name
+    return None
+
+
+def describe_slots(phot: dict, names) -> dict:
+    """``{slot: band or None}``: what each wheel slot's frames are reported as."""
+    out = {}
+    for n in names or []:
+        resolved = resolve_band(phot, str(n))
+        out[str(n)] = resolved[0] if resolved else None
+    return out
+
+
+def unsupported_filter_message(phot: dict, frame_filter: str) -> str:
+    """Why a frame's filter is refused, and the config line that would fix it."""
+    configured = str(phot.get("filter_name") or "CV")
+    return (f"frame FILTER '{frame_filter}' has no comparison-star calibration: "
+            f"comparison stars are in '{configured}', and '{frame_filter}' is "
+            f"not known to be the same band, so it would be misreported. If this "
+            f"slot really is {configured} (for example a clear or IR-cut slot "
+            f"under another name), add it to photometry.filter_bands, e.g. "
+            f"filter_bands: {{'{frame_filter}': {configured}}}")
 
 
 def with_filter(config: dict, filter_name: str | None) -> dict:
