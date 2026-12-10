@@ -306,3 +306,25 @@ def test_rejections_are_machine_readable(tmp_path):
     assert rej["rejected"] is True
     import json
     json.dumps(rej)  # must serialise for incident/audit storage
+
+
+def test_wildly_disagreeing_comparison_stars_give_no_measurement(tmp_path):
+    scene = make_scene(
+        str(tmp_path), seed=9,
+        comp_mag_offsets={f"SYN-{i:03d}": (1.5 if i % 2 else -1.5)
+                          for i in range(0, 30)})
+    res, rej = run_pipeline_ex(scene.fits_path, scene.config())
+    assert res is None
+    assert rej["reason_code"] == "zero_point_unstable"
+
+
+def test_undetected_comparison_stars_are_not_used(tmp_path):
+    scene = make_scene(str(tmp_path), seed=9)
+    cfg = scene.config()
+    cfg["photometry"]["comp_snr_min"] = 1e9
+    res, rej = run_pipeline_ex(scene.fits_path, cfg)
+    assert res is None
+    assert rej["reason_code"] == "comparison_stars_undetected"
+    assert photometry.is_empty_field_rejection(rej)
+    assert any(c["reject_reason"] == "low_snr"
+               for c in rej["detail"]["comparison_stars"])

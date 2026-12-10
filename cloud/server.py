@@ -1292,6 +1292,7 @@ def api_network_activity():
         """SELECT node_id, target_name, magnitude, uncertainty, filter,
                   aavso_submitted, received_at
            FROM measurements WHERE received_at > %s
+             AND quality_flag IN ('good', 'acceptable')
            ORDER BY received_at DESC LIMIT %s""",
         (since, limit),
     ):

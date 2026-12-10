@@ -6401,7 +6401,9 @@ def api_cloud_identity():
         return jsonify({"registered": False})
     node_id, api_key = _cloud.credentials()
     if not (node_id and api_key):
-        return jsonify({"registered": False})
+        # An id without a key lets the app ask the cloud to reissue one.
+        return jsonify({"registered": False, "node_id": node_id}
+                       if node_id else {"registered": False})
     return jsonify({"registered": True, "node_id": node_id, "api_key": api_key})
 
 

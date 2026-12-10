@@ -174,7 +174,8 @@ class CloudCommunicator:
         # token) gets rejected and clears the credentials the first thread
         # just installed -- an unbounded reject/repair/reject thrash observed
         # live in production.
-        self._creds_lock = threading.Lock()
+        # Re-entrant: install_credentials takes it too, and recovery calls that.
+        self._creds_lock = threading.RLock()
         cloud_cfg = config.get("cloud") or {}
         self._outbox = DurableOutbox(
             _OUTBOX_FILE,
@@ -193,6 +194,7 @@ class CloudCommunicator:
         self._threads: list[threading.Thread] = []
         self._register_failures = 0
         self._register_next_attempt = 0.0  # monotonic
+        self._recovery_unreachable = False
         self._credential_rejections = 0
 
         # Status surface for the dashboard (keep credential_store_* from _load_state)
@@ -313,6 +315,11 @@ class CloudCommunicator:
         if self._node_id and self._api_key:
             # Another thread registered while we were waiting for the lock.
             return True
+        if self._node_id:
+            # We have an identity but no key. Registering would only mint a
+            # different node_id, which install_credentials refuses: that left
+            # nodes retrying forever and piling up empty rows in the cloud.
+            return self._recover_lost_key()
 
         # Back off between failed attempts (60 s → 2 min → … → 15 min) so an
         # invalid activation code doesn't hammer the API forever, while still
@@ -366,6 +373,68 @@ class CloudCommunicator:
         self._telemetry_event("registered", "info", {"node_id": self._node_id})
         return True
 
+    def _recover_lost_key(self) -> bool:
+        """Get a key back for the identity we already hold (lock held)."""
+        now = time.monotonic()
+        if now < self._register_next_attempt:
+            return False
+        self._recovery_unreachable = False
+        try:
+            # The keychain may only have been locked when we started.
+            api_key = credential_store.get_password(_KEYRING_ACCOUNT) or ""
+            recovery = self._recovery_token or credential_store.get_password(
+                _KEYRING_ACCOUNT_RECOVERY) or ""
+        except keyring.errors.KeyringError as exc:
+            logger.warning("Could not read the credential store: %s", exc)
+            api_key, recovery = "", self._recovery_token
+            self._recovery_unreachable = True
+        if api_key:
+            self.install_credentials(self._node_id, api_key)
+            return True
+        # Passed straight through: a successful rekey stores the new token,
+        # and a failed one reads the keychain again next time.
+        if recovery and self._rekey(recovery):
+            return True
+        self._register_failures += 1
+        self._register_next_attempt = now + min(
+            60.0 * (2 ** min(self._register_failures - 1, 4)), 900.0)
+        self.status["registered"] = False
+        self.status["error"] = (
+            "This telescope's saved sign-in was lost. Run setup again to "
+            "reconnect it.")
+        if self._register_failures == 1:
+            logger.error("No API key or recovery token for %s — it needs to be "
+                         "reconnected through setup", self._node_id)
+            self._telemetry_event("credentials_lost", "error",
+                                  {"node_id": self._node_id})
+        return False
+
+    @property
+    def node_id(self) -> str:
+        return self._node_id
+
+    def forget_lost_identity(self) -> bool:
+        """Let the node register afresh. Only for a setup the user started,
+        and only once its key is gone: a working identity is never dropped.
+
+        False means recovery could not be tried (keychain or network
+        trouble), so the identity was kept and setup should be run again."""
+        with self._creds_lock:
+            if self._api_key or not self._node_id:
+                return True
+            self._register_next_attempt = 0.0  # try now, whatever the backoff
+            if self._recover_lost_key():
+                return True
+            if self._recovery_unreachable:
+                return False
+            logger.warning("Starting a new identity in place of %s", self._node_id)
+            self._node_id = ""
+            self._recovery_token = ""
+            self._register_failures = 0
+            self._register_next_attempt = 0.0
+            self._save_state()
+            return True
+
     def credentials(self) -> tuple:
         """Current (node_id, api_key). Either may be "" when unregistered.
 
@@ -391,23 +460,24 @@ class CloudCommunicator:
         handed a different node_id back (e.g. from a cloud-side bug) would
         silently rename this instrument's identity to someone else's --
         subsequent heartbeats/observations would be misattributed."""
-        node_id = str(node_id or "").strip()
-        api_key = str(api_key or "").strip()
-        if (self._node_id and node_id and node_id != self._node_id
-                and not allow_identity_change):
-            raise ValueError(
-                f"refusing to install credentials for node_id {node_id!r}: "
-                f"this node is already identified as {self._node_id!r}")
-        self._node_id = node_id
-        self._api_key = api_key
-        if recovery_token:
-            self._recovery_token = str(recovery_token).strip()
-        self._save_state()
-        self.status["registered"] = bool(self._node_id and self._api_key)
-        self.status["node_id"] = self._node_id
-        self.status["error"] = None
-        self._register_failures = 0
-        self._register_next_attempt = 0.0
+        with self._creds_lock:
+            node_id = str(node_id or "").strip()
+            api_key = str(api_key or "").strip()
+            if (self._node_id and node_id and node_id != self._node_id
+                    and not allow_identity_change):
+                raise ValueError(
+                    f"refusing to install credentials for node_id {node_id!r}: "
+                    f"this node is already identified as {self._node_id!r}")
+            self._node_id = node_id
+            self._api_key = api_key
+            if recovery_token:
+                self._recovery_token = str(recovery_token).strip()
+            self._save_state()
+            self.status["registered"] = bool(self._node_id and self._api_key)
+            self.status["node_id"] = self._node_id
+            self.status["error"] = None
+            self._register_failures = 0
+            self._register_next_attempt = 0.0
 
     def _maybe_store_recovery_token(self, token, used_key: str) -> None:
         """Keep a replacement recovery token the cloud sent with a heartbeat."""
@@ -613,21 +683,26 @@ class CloudCommunicator:
                 return
             self._clear_credentials("invalid node credentials")
 
-    def _rekey(self) -> bool:
+    def _rekey(self, token: str = "") -> bool:
         """POST the recovery_token to trade it for a fresh api_key without
         losing node_id (see cloud/registry.py rekey_node). Deliberately not
         routed through _post()/_get() -- those call _handle_unauthorized on
         401, which would recurse back into this method."""
         import requests
+        self._recovery_unreachable = False
         try:
             resp = requests.post(
                 self._url + "/api/v1/nodes/rekey",
-                json={"node_id": self._node_id, "recovery_token": self._recovery_token},
+                json={"node_id": self._node_id,
+                      "recovery_token": token or self._recovery_token},
                 timeout=30)
         except requests.RequestException as exc:
             logger.warning("Recovery-token rekey request failed: %s", exc)
+            self._recovery_unreachable = True
             return False
         if resp.status_code != 200:
+            self._recovery_unreachable = (resp.status_code == 429
+                                          or resp.status_code >= 500)
             logger.warning("Recovery-token rekey rejected (HTTP %d) — "
                             "falling back to fresh registration", resp.status_code)
             return False
@@ -853,8 +928,18 @@ class CloudCommunicator:
                     node_id = data.get("node_id")
                     api_key = data.get("api_key")
                     if node_id and api_key:
-                        self.install_credentials(node_id, api_key)
-                        logger.info("Credentials received via pairing → %s", node_id)
+                        # The member pushed these on purpose; with no key of
+                        # our own there is no working identity to protect.
+                        # Locked so a recovery in flight cannot land its
+                        # key on the identity we are about to install.
+                        with self._creds_lock:
+                            if not self._api_key:
+                                self.install_credentials(
+                                    node_id, api_key,
+                                    allow_identity_change=True)
+                                logger.info(
+                                    "Credentials received via pairing → %s",
+                                    node_id)
                         break
             except Exception as exc:
                 logger.debug("Pair poll failed: %s", exc)

@@ -142,6 +142,22 @@ def _needs_confirmation(steps: list, servers: list) -> dict:
     }
 
 
+def _saved_location(agent: AgentClient) -> dict:
+    """Latitude/longitude from the node's config, or {} if never set."""
+    try:
+        cfg = agent.get("/api/config/parsed", timeout=8.0)
+        obs = (cfg or {}).get("observatory") or {}
+        lat, lon = float(obs["latitude"]), float(obs["longitude"])
+    except (ApiError, AttributeError, KeyError, TypeError, ValueError):
+        return {}
+    if lat == 0.0 and lon == 0.0:
+        return {}
+    out = {"latitude": lat, "longitude": lon}
+    if obs.get("telescope"):
+        out["telescope_model"] = str(obs["telescope"])
+    return out
+
+
 def register(server, agent: AgentClient, client: CloudClient) -> None:
 
     @server.tool()
@@ -246,19 +262,22 @@ def register(server, agent: AgentClient, client: CloudClient) -> None:
                     "detail": "Found the telescope but could not connect to it."}
 
         # 3. Reuse this computer's identity rather than creating a second node.
-        existing_id = existing_key = ""
+        existing_id = existing_key = lost_id = ""
         try:
             identity = agent.get("/api/cloud/identity", timeout=8.0)
             if isinstance(identity, dict) and identity.get("registered"):
                 existing_id = str(identity.get("node_id") or "")
                 existing_key = str(identity.get("api_key") or "")
+            elif isinstance(identity, dict):
+                lost_id = str(identity.get("node_id") or "")
         except ApiError:
             pass
         steps.append(_step(
             "existing_identity", True,
             f"Reusing existing node {existing_id}." if existing_id
+            else f"Restoring the sign-in for node {lost_id}." if lost_id
             else "No existing registration; a new node will be created.",
-            node_id=existing_id or None))
+            node_id=existing_id or lost_id or None))
 
         # 4. Claim it against the member's account.
         body: dict = {}
@@ -271,8 +290,27 @@ def register(server, agent: AgentClient, client: CloudClient) -> None:
         if existing_id and existing_key:
             body["node_id"] = existing_id
             body["api_key"] = existing_key
+        elif lost_id:
+            body["node_id"] = lost_id
         try:
-            attached = client.post("/me/nodes/attach", body)
+            try:
+                attached = client.post("/me/nodes/attach", body)
+            except ApiError as exc:
+                if not (lost_id and exc.status == 404):
+                    raise
+                # Not this account's node, so it cannot be restored.
+                body.pop("node_id")
+                where = _saved_location(agent)
+                if not where:
+                    steps.append(_step("attach", False,
+                                       "No saved location for this telescope."))
+                    return {"connected": False, "steps": steps,
+                            "detail": "The old sign-in belongs to another "
+                                      "account, and a new one needs the "
+                                      "telescope's location. Set the latitude "
+                                      "and longitude in the dashboard, then "
+                                      "try again."}
+                attached = client.post("/me/nodes/attach", {**body, **where})
         except ApiError as exc:
             steps.append(_step("attach", False, exc.message))
             return {"connected": False, "steps": steps,
@@ -285,8 +323,10 @@ def register(server, agent: AgentClient, client: CloudClient) -> None:
         # 5. Write the credentials back to the agent.
         if api_key:
             try:
-                agent.post("/api/cloud/credentials",
-                           {"node_id": node_id, "api_key": api_key}, timeout=20.0)
+                creds = {"node_id": node_id, "api_key": api_key}
+                if lost_id and node_id != lost_id:
+                    creds["allow_identity_change"] = True
+                agent.post("/api/cloud/credentials", creds, timeout=20.0)
                 steps.append(_step("install_credentials", True,
                                    "Credentials installed on this computer."))
             except ApiError as exc:
