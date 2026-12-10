@@ -157,11 +157,24 @@ class MountModel:
             return a1, (seg.start[1] + seg.rates[1] * dt) % 360.0
         # slew
         if t >= seg.t1:
+            # A goto that ends in tracking follows the sky from the moment it
+            # arrives, whether or not anyone has polled Slewing since.
+            if seg.then == "track" and not self.tracking_ignored and self.target is not None:
+                return self.believed_axes_for(self.target[0], self.target[1], t)
             return seg.end
         f = (t - seg.t0) / max(seg.t1 - seg.t0, 1e-9)
         d2 = _wrap180(seg.end[1] - seg.start[1])
         return (seg.start[0] + f * (seg.end[0] - seg.start[0]),
                 (seg.start[1] + f * d2) % 360.0)
+
+    def _anchor_target(self, here: tuple, t: float) -> None:
+        """Make the sky position under the axes ``here`` the tracked target,
+        so starting to track holds the field where it is."""
+        ra, dec = axes_to_radec(here[0] + self.correction[0],
+                                here[1] + self.correction[1],
+                                self.believed_lat, self.believed_lon,
+                                self._believed_t(t), self.mount_type)
+        self.target = (ra, dec)
 
     def _advance(self) -> None:
         """Finish a slew whose time is up."""
@@ -209,6 +222,7 @@ class MountModel:
     def true_pointing(self, t: Optional[float] = None) -> tuple:
         """(ra_deg, dec_deg, roll_deg) of the real optical axis at ``t``."""
         with self.lock:
+            self._advance()
             t = self._now() if t is None else t
             e = self._axes_at(t)
             a1 = e[0] + self.axis_error[0]
@@ -288,6 +302,9 @@ class MountModel:
             t = self._now()
             here = self._axes_at(t)
             kind = "track" if self.tracking and self.target else "hold"
+            if kind == "track":
+                # Stop where the axes are and track that, not the old goal.
+                self._anchor_target(here, t)
             self._seg = _Segment(kind, t, start=here)
             self._log("abort_slew")
 
@@ -302,11 +319,7 @@ class MountModel:
                 kind = "track" if self.tracking and self.target else "hold"
                 if kind == "track":
                     # Re-anchor the target where the axes stopped.
-                    ra, dec = axes_to_radec(here[0] + self.correction[0],
-                                            here[1] + self.correction[1],
-                                            self.believed_lat, self.believed_lon,
-                                            self._believed_t(t), self.mount_type)
-                    self.target = (ra, dec)
+                    self._anchor_target(here, t)
                 self._seg = _Segment(kind, t, start=here)
                 return
             # Axis 0 is the primary (az / RA), 1 the secondary (alt / Dec).
@@ -333,14 +346,13 @@ class MountModel:
         with self.lock:
             if on:
                 self._require_unparked("Tracking")
+            self._advance()
             t = self._now()
             here = self._axes_at(t)
-            if on and self.target is None:
-                ra, dec = axes_to_radec(here[0] + self.correction[0],
-                                        here[1] + self.correction[1],
-                                        self.believed_lat, self.believed_lon,
-                                        self._believed_t(t), self.mount_type)
-                self.target = (ra, dec)
+            if on and (self.target is None or self._seg.kind == "hold"):
+                # Turning tracking on holds today's field; it never swings
+                # back to an earlier goto's target.
+                self._anchor_target(here, t)
             self.tracking = bool(on)
             if self._seg.kind in ("hold", "track"):
                 self._seg = _Segment("track" if on else "hold", t, start=here)

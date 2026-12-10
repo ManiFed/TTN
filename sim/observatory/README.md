@@ -181,7 +181,8 @@ The simulator names itself like a Seestar (`Seestar S50 (TTN sim)`, serial
 `SIM-...`) so the NodeAgent's identity check accepts it. To keep a real
 NodeAgent on a real observing network from picking it up, it listens on
 `127.0.0.1` and does not answer UDP discovery unless you pass `--host` and
-`--discovery`. Use AAVSO `dry_run: true` with it: its variables are made up.
+`--discovery`, and discovery listens only on the address the API serves.
+Use AAVSO `dry_run: true` with it: its variables are made up.
 
 ## Tests
 

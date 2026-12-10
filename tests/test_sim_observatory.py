@@ -148,6 +148,52 @@ def test_sync_corrects_a_misaligned_mount_nearby():
     assert m.snapshot()["true_error_deg"] < off / 10
 
 
+def _sep_arcsec(a, b):
+    return skymath.angular_separation_deg(a[0], a[1], b[0], b[1]) * 3600
+
+
+def test_goto_tracks_even_if_nobody_polls_slewing():
+    """A client that waits out a blocking goto and starts exposing must get
+    round stars: the mount tracks from arrival, not from the next poll."""
+    m, t = _mount()
+    ra = _overhead(-99.2)
+    d = m.slew_to_radec(ra, 45.0)
+    t[0] += d + 0.5                              # inside the settle time
+    a = m.true_pointing()
+    t[0] += 600
+    b = m.true_pointing()
+    assert _sep_arcsec(a, b) < 1
+    assert _sep_arcsec(b, (ra * 15.0, 45.0)) < 1
+
+
+def test_abort_slew_stops_where_the_mount_is():
+    m, t = _mount()
+    ra = _overhead(-99.2, ahead_deg=-40)
+    d = m.slew_to_radec(ra, 10.0)
+    t[0] += d / 2
+    m.abort_slew()
+    here = m.true_pointing()
+    t[0] += 60
+    later = m.true_pointing()
+    assert not m.slewing
+    assert _sep_arcsec(here, later) < 1          # holds the field it stopped on
+    assert _sep_arcsec(later, (ra * 15.0, 10.0)) > 3600
+
+
+def test_tracking_back_on_does_not_jump_to_an_old_target():
+    m, t = _mount()
+    t[0] += m.slew_to_radec(_overhead(-99.2), 45.0) + 2
+    m.set_tracking(False)
+    t[0] += 900                                  # the sky drifts 3.75 degrees
+    before = m.true_pointing()
+    m.set_tracking(True)
+    after = m.true_pointing()
+    t[0] += 300
+    later = m.true_pointing()
+    assert _sep_arcsec(before, after) < 1
+    assert _sep_arcsec(after, later) < 1
+
+
 def test_tracking_ignored_trails_at_the_sidereal_rate():
     m, t = _mount()
     m.tracking_ignored = True
@@ -201,6 +247,69 @@ def test_solver_writes_an_accurate_wcs(tmp_path):
                                S50.scale_deg, S50.width, S50.height)
     assert skymath.angular_separation_deg(float(ra), float(dec),
                                           float(ra_t), float(dec_t)) * 3600 < 5
+
+
+def _cd_pixel_to_sky(h, col, row):
+    """Pixel (0-based) to sky through the header's CD matrix, as astropy would."""
+    from sim.observatory.render import deproject
+    dx, dy = col + 1 - h["CRPIX1"], row + 1 - h["CRPIX2"]
+    xi = h["CD1_1"] * dx + h["CD1_2"] * dy
+    eta = h["CD2_1"] * dx + h["CD2_2"] * dy
+    ra, dec = deproject(xi, eta, h["CRVAL1"], h["CRVAL2"])
+    return float(ra), float(dec)
+
+
+def _astap_fov(path, ra_deg, dec_deg, radius, fov):
+    return subprocess.run(
+        [sys.executable, "-m", "sim.observatory.solver", "-f", str(path),
+         "-ra", f"{ra_deg / 15:.6f}", "-spd", f"{90 + dec_deg:.4f}",
+         "-r", str(radius), "-update", "-fov", f"{fov:.4f}"],
+        capture_output=True, text=True, timeout=120)
+
+
+def test_solver_cd_matrix_matches_the_render(tmp_path):
+    path = _frame(tmp_path)
+    assert _astap(path, 287.3, 43.1, 0.52).returncode == 0
+    _, h = fits_lite.read_image(str(path))
+    for col, row in ((100, 200), (900, 1700), (540, 960)):
+        got = _cd_pixel_to_sky(h, col, row)
+        want = pixel_to_sky(col, row, 287.3, 43.1, -61.0,
+                            S50.scale_deg, S50.width, S50.height)
+        assert skymath.angular_separation_deg(*got, float(want[0]), float(want[1])) * 3600 < 5
+
+
+def test_solver_solves_a_transposed_frame(tmp_path):
+    """NodeAgent's centring path (alpaca/platesolve.solve_image_array)
+    transposes the Alpaca image before it writes the FITS it solves, so the
+    solver sees a mirrored field. Real ASTAP solves it; so must the double."""
+    sky = SkyModel(seed=1)
+    stars = sky.stars_in_cone(287.3, 43.1, S50.half_diagonal_deg + 0.05)
+    img = render_frame(S50, [Pointing(287.3, 43.1, -61.0)], stars,
+                       Conditions(exposure_s=10, seed=3, light=True))
+    path = tmp_path / "transposed.fits"
+    fits_lite.write_image(str(path), np.ascontiguousarray(img.T), {})
+    rows = img.T.shape[0]
+    out = _astap_fov(path, 287.3 + 0.2, 43.1 - 0.1, 0.52, rows * S50.scale_deg)
+    assert out.returncode == 0, out.stdout + out.stderr
+    _, h = fits_lite.read_image(str(path))
+    assert h["CD1_1"] * h["CD2_2"] - h["CD1_2"] * h["CD2_1"] > 0   # flipped parity
+    for col, row in ((100, 200), (900, 1700)):
+        # Pixel (col, row) of the original is (row, col) of the transposed frame.
+        got = _cd_pixel_to_sky(h, row, col)
+        want = pixel_to_sky(col, row, 287.3, 43.1, -61.0,
+                            S50.scale_deg, S50.width, S50.height)
+        assert skymath.angular_separation_deg(*got, float(want[0]), float(want[1])) * 3600 < 5
+
+
+def test_solver_respects_the_search_radius(tmp_path):
+    path = _frame(tmp_path)
+    # The field is 1.3 degrees from the hint: beyond a 0.8 degree search plus
+    # half a field, so ASTAP would not report it, but inside a 2 degree one.
+    out = _astap(path, 287.3, 43.1 + 1.3, 0.8)
+    assert out.returncode == 1 and "No solution found!" in out.stdout
+    assert _astap(path, 287.3, 43.1 + 1.3, 2.0).returncode == 0
+    # A small radius still solves a frame centred on the hint.
+    assert _astap(path, 287.3, 43.1, 0.3).returncode == 0
 
 
 def test_solver_fails_like_astap(tmp_path):
@@ -271,9 +380,31 @@ def _wait(pred, timeout=20.0):
     return False
 
 
+def test_discovery_answers_on_the_api_address(tmp_path):
+    import json
+    import socket
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    probe.bind(("127.0.0.1", 0))
+    udp_port = probe.getsockname()[1]
+    probe.close()
+    srv = ObservatoryServer(ObservatoryConfig(lon=midnight_longitude()), port=0,
+                            discovery=True, discovery_port=udp_port).start()
+    try:
+        c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        c.settimeout(5)
+        c.sendto(b"alpacadiscovery1", ("127.0.0.1", udp_port))
+        reply, _ = c.recvfrom(1024)
+        c.close()
+        assert json.loads(reply) == {"AlpacaPort": srv.port}
+        assert srv._udp.getsockname()[0] == "127.0.0.1"
+    finally:
+        srv.stop()
+
+
 def test_management_identity_passes_the_node_seestar_check(sim):
     from alpaca.discovery import is_verified_seestar
-    devs = requests.get(sim.base_url + "/management/v1/configureddevices").json()["Value"]
+    devs = requests.get(sim.base_url + "/management/v1/configureddevices",
+                        timeout=30).json()["Value"]
     tel = [d for d in devs if d["DeviceType"] == "Telescope"][0]
     assert is_verified_seestar(tel["DeviceName"])
     assert tel["UniqueID"].startswith("SIM-")
@@ -342,6 +473,7 @@ def test_imageready_race_and_truncated_frame(sim):
                                       "truncated_image": {"rows": 590}}})
     api.put("camera", "startexposure", Duration=0.5, Light="true")
     assert _wait(lambda: api.get("camera", "imageready"))
+    assert api.get("camera", "camerastate") == 2          # still "exposing"
     early = api.call("GET", "camera", "imagearray")
     if early["ErrorNumber"]:
         assert "no image" in early["ErrorMessage"]

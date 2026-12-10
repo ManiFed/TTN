@@ -703,7 +703,9 @@ class ObservatoryServer:
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
             except OSError:
                 pass
-        s.bind(("", self.discovery_port))
+        # Listen only where the API itself is served: --host 127.0.0.1 keeps
+        # discovery on loopback, --host 0.0.0.0 opens it to the LAN.
+        s.bind((self.host, self.discovery_port))
         s.settimeout(0.5)
         self._udp = s
 
