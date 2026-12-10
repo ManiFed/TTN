@@ -68,6 +68,9 @@ from src.blank_frame import inspect_frame
 
 logger = logging.getLogger("photometry")
 
+# Re-centring passes after the first, wide centroid box (see Step 5a).
+_CENTROID_REFINE_PASSES = 3
+
 
 # Version stamp recorded in every measurement's provenance block, so a stored
 # measurement can always be traced to the algorithm that produced it.
@@ -501,6 +504,8 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
         # off diagonally by up to the box corner.
         search_r = int(max(15, fwhm_px * 3))
         max_shift = math.inf
+    # The box the re-centring passes use: about a PSF either side of the star.
+    fine_r = int(max(4, round(2 * fwhm_px)))
     peak_threshold = 5.0 * bkg_std   # a real source must rise this far above sky
 
     raw_positions = [(tx, ty)] + [(cs["x_px"], cs["y_px"]) for cs in comp_in_field]
@@ -512,6 +517,24 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
                 box_size=2 * search_r + 1,
             )
             cx, cy = float(np.atleast_1d(cx_arr)[0]), float(np.atleast_1d(cy_arr)[0])
+            # One centre-of-mass pass over a wide box mostly measures the box:
+            # sky noise across ~1000 pixels drags the answer toward the box
+            # centre, up to a pixel off for a star 11 px out, and the aperture
+            # then loses flux (0.16 mag in the diagonal-offset validation
+            # test). Re-centre a small box on the answer until it settles.
+            for _ in range(_CENTROID_REFINE_PASSES):
+                if not (math.isfinite(cx) and math.isfinite(cy)):
+                    break
+                fx_arr, fy_arr = centroid_sources(
+                    bkg_sub, cx, cy, box_size=2 * fine_r + 1,
+                )
+                fx, fy = float(np.atleast_1d(fx_arr)[0]), float(np.atleast_1d(fy_arr)[0])
+                if not (math.isfinite(fx) and math.isfinite(fy)):
+                    break
+                settled = math.hypot(fx - cx, fy - cy) < 0.01
+                cx, cy = fx, fy
+                if settled:
+                    break
             dx, dy = cx - rx, cy - ry
             if abs(dx) > search_r or abs(dy) > search_r:
                 raise ValueError("centroid drifted out of search box")
