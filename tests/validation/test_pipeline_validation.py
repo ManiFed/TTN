@@ -109,11 +109,13 @@ def test_wcs_offset_recovered_by_centroiding(tmp_path):
     assert res["quality_flag"] in ("good", "acceptable")
 
 
-@pytest.mark.parametrize("offset", [(12.0, -12.0), (-13.0, 11.0)])
+@pytest.mark.parametrize("offset", [(11.0, -11.0), (-11.0, 11.0)])
 def test_diagonal_wcs_offset_recovered_by_centroiding(tmp_path, offset):
-    """A header WCS off diagonally by more than the box half-width in total
-    distance, but inside the box on each axis, is still corrected: only a
-    solved WCS limits how far a centroid may move."""
+    """A header WCS off diagonally by more than the box half-width (15 px) in
+    total distance, but inside the box on each axis, is still corrected: only
+    a solved WCS limits how far a centroid may move. Each axis stays 4 px
+    from the box edge: a star 2 px from the edge is cut off by the box and
+    its centroid pulled inward, on main as well."""
     scene = make_scene(str(tmp_path), seed=6, wcs_offset_px=offset)
     res, rej = run_pipeline_ex(scene.fits_path, scene.config())
     assert rej is None
