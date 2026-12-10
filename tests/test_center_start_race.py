@@ -20,6 +20,13 @@ class CenterStartRaceTest(unittest.TestCase):
     def setUp(self):
         self.release = threading.Event()
         self.entered = threading.Event()
+        self.gate = threading.Event()
+        self.real_bg = dash._run_centering_bg
+
+        def held_worker(*args, **kwargs):
+            self.gate.wait(10)
+            return self.real_bg(*args, **kwargs)
+
         prev = dict(dash._center_state)
         self.addCleanup(lambda: (dash._center_state.clear(), dash._center_state.update(prev)))
         with dash._center_lock:
@@ -41,14 +48,27 @@ class CenterStartRaceTest(unittest.TestCase):
             patch.object(dash, "_preview_commands_allowed", lambda: True),
             patch.object(dash, "_slew_rejection", lambda *a, **k: None),
             patch.object(dash, "_center_run_body", slow_body),
+            # Hold each worker before it does anything, so the tests see what
+            # the request alone has done by the time it returns.
+            patch.object(dash, "_run_centering_bg", held_worker),
             # A fresh lock, so no other test's holder refuses these requests.
             patch.object(dash, "_control_lock", ControlLock()),
         ]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
-        self.addCleanup(self.release.set)
+        # Runs first: let every started worker finish before the patches and
+        # the shared state are restored, so no late write leaks into the
+        # next test.
+        self.addCleanup(self._finish_workers)
         self.client = dash.app.test_client()
+
+    def _finish_workers(self):
+        self.gate.set()
+        self.release.set()
+        for t in threading.enumerate():
+            if t.name == "auto-center":
+                t.join(10)
 
     def _status(self):
         return self.client.get("/api/center/status").get_json()
@@ -63,6 +83,7 @@ class CenterStartRaceTest(unittest.TestCase):
         self.assertEqual(st["run_id"], run_id)
         self.assertTrue(st["running"])
         self.assertIsNone(st["result"], "the last run's result must not show as this run's")
+        self.gate.set()
         self.release.set()
         end = time.monotonic() + 5
         while self._status()["running"] and time.monotonic() < end:
@@ -76,6 +97,7 @@ class CenterStartRaceTest(unittest.TestCase):
         r2 = self.client.post("/api/center/run", json={"ra": 6.0, "dec": 20.0, "force": True})
         self.assertEqual(r1.status_code, 200)
         self.assertEqual(r2.status_code, 409, r2.get_json())
+        self.gate.set()
         self.assertTrue(self.entered.wait(5))
 
     def test_a_crash_before_the_solver_still_ends_the_run_with_a_reason(self):
@@ -83,7 +105,7 @@ class CenterStartRaceTest(unittest.TestCase):
             raise RuntimeError("config unreadable")
 
         with patch.object(dash, "_center_run_body", broken_body):
-            dash._run_centering_bg(75.0, 20.0, 3.0, 3.0, 4, 0.0)
+            self.real_bg(75.0, 20.0, 3.0, 3.0, 4, 0.0)
         st = self._status()
         self.assertFalse(st["running"])
         self.assertIn("config unreadable", st["error"])
@@ -105,7 +127,7 @@ class CenterStartRaceTest(unittest.TestCase):
             dash._center_state["running"] = False
             old = dash._claim_center_run(75.0, 20.0)
         with patch.object(dash, "_center_run_body", quick_body):
-            dash._run_centering_bg(75.0, 20.0, 3.0, 3.0, 4, 0.0, claimed_run_id=old)
+            self.real_bg(75.0, 20.0, 3.0, 3.0, 4, 0.0, claimed_run_id=old)
         st = self._status()
         self.assertEqual(st["run_id"], old + 1)
         self.assertTrue(st["running"], "the older run cleared the newer run's flag")
