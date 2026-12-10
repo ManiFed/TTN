@@ -154,6 +154,7 @@ def make_scene(
     comp_mag_range: tuple = (10.5, 13.5),
     comp_cat_err: float = 0.02,
     comp_mag_offsets: dict | None = None,   # auid -> catalog error to inject (mag)
+    neighbours: dict | None = None,         # auid -> (dx_px, dy_px, mag) uncatalogued star
     n_field_stars: int = 12,
     clip_adu: float | None = None,          # hard-clip the image (saturation)
     wcs_offset_px: tuple = (0.0, 0.0),      # header-WCS error vs. true sky
@@ -223,6 +224,11 @@ def make_scene(
             "source":  "synthetic_truth",
         })
         comp_true_flux[auid] = flux
+        if auid in (neighbours or {}):
+            ndx, ndy, nmag = neighbours[auid]
+            _render_star(img, cx + ndx, cy + ndy,
+                         10.0 ** (-0.4 * (nmag - zero_point)), sigma)
+            placed.append((cx + ndx, cy + ndy))
         i += 1
 
     # Anonymous field stars so FWHM estimation has sources to measure

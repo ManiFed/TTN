@@ -156,7 +156,16 @@ def _match_field(img_uv: np.ndarray, cat_xy: np.ndarray, tol_deg: float):
     for b in np.argsort(-hist)[:3]:
         if hist[b] < 3:
             break
+        # The bin edge is only good to a bin width (2 degrees), and 2 degrees
+        # moves a star at the frame's edge by tens of pixels, far more than
+        # the translation vote below tolerates. Take the median of the pair
+        # angles that voted for this peak instead: true pairs agree to a
+        # fraction of a degree, chance pairs are spread evenly across it.
         th = float(edges[b])
+        near = (th_all - th + math.pi) % (2 * math.pi) - math.pi
+        near = near[np.abs(near) <= 2 * math.pi / bins]
+        if len(near):
+            th = (th + float(np.median(near))) % (2 * math.pi)
         c, s = math.cos(th), math.sin(th)
         rot_img = img_uv @ np.array([[c, -s], [s, c]])   # rows: M @ p
         diff = cat_xy[None, :, :] - rot_img[:, None, :]
