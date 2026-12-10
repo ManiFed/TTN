@@ -134,6 +134,10 @@ def test_stand_down_leaves_the_mount_still(night):
     """After a stand-down nothing moves the mount or starts an exposure (#135),
     even while a parked Seestar reports a fixed 1.03h +61° position."""
     s = night("--scenario", "seestar_stock")
+    # Start tracking first, so the check below shows the stand-down stopped it.
+    r = requests.post(s.node + "/api/telescope/tracking", json={"enabled": True}, timeout=30)
+    assert r.status_code < 400, r.text
+    assert _wait(lambda: _alpaca(s.sim, "GET", "telescope", "tracking"), 30), s.log()
     r = requests.post(s.node + "/api/standdown",
                       json={"reason": "sim fault test", "disable_auto_run": False}, timeout=30)
     assert r.status_code < 400, r.text
