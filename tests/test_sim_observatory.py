@@ -249,6 +249,30 @@ def test_solver_writes_an_accurate_wcs(tmp_path):
                                           float(ra_t), float(dec_t)) * 3600 < 5
 
 
+# Fields and camera rolls the solver double used to miss: the rotation vote
+# took a 2-degree bin edge as the angle, which moves stars at the frame's edge
+# far more than the translation vote tolerates. The pipeline then fell back to
+# a pointing WCS with no roll and measured comparison stars on blank sky.
+@pytest.mark.parametrize("ra0,dec0,roll", [
+    (75.62, 3.5, -29.0), (86.87, 11.5, 25.0), (77.0, 21.5, 25.0),
+    (87.67, 24.89, 52.7), (78.81, 10.27, -46.9), (81.41, 13.09, 67.1),
+])
+def test_solver_solves_any_roll(ra0, dec0, roll):
+    sky = SkyModel(seed=1)
+    stars = sky.stars_in_cone(ra0, dec0, S50.half_diagonal_deg + 0.05)
+    img = render_frame(S50, [Pointing(ra0, dec0, roll)], stars,
+                       Conditions(exposure_s=10, seed=0))
+    sol = solver.solve(img, ra0, dec0, 3.0, S50.scale_deg, sky, bayer=True)
+    assert sol["ok"], sol
+    col, row, _ = sky_to_pixel(stars["ra"][:40], stars["dec"][:40], ra0, dec0, roll,
+                               S50.scale_deg, S50.width, S50.height)
+    got_c, got_r, _ = sky_to_pixel(stars["ra"][:40], stars["dec"][:40], sol["ra_deg"],
+                                   sol["dec_deg"], sol["roll_deg"], S50.scale_deg,
+                                   S50.width, S50.height)
+    inside = (col > 0) & (col < S50.width) & (row > 0) & (row < S50.height)
+    assert float(np.hypot(col - got_c, row - got_r)[inside].max()) < 1.0
+
+
 def _cd_pixel_to_sky(h, col, row):
     """Pixel (0-based) to sky through the header's CD matrix, as astropy would."""
     from sim.observatory.render import deproject

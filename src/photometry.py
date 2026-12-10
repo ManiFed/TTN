@@ -482,7 +482,19 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
 
     _, bkg_med, bkg_std = _scs(data, sigma=3.0)
     bkg_sub = data - bkg_med
-    search_r = int(max(15, fwhm_px * 3))
+    # A plate-solved WCS already puts every star within a pixel or so, so the
+    # wide search box is only for a pointing or header WCS. With a solve, a
+    # 31 px box lets a catalog star's centroid slide onto a brighter
+    # neighbour, and that comparison star then reports the neighbour's flux:
+    # one such star moved the zero point by several magnitudes (sim flow
+    # test, Dec 2026). So keep the box small and refuse a large move.
+    wcs_solved = isinstance(wcs_source, str) and wcs_source.startswith("solved")
+    if wcs_solved:
+        search_r = int(max(4, round(2 * fwhm_px)))
+        max_shift = max(2.0, float(fwhm_px))
+    else:
+        search_r = int(max(15, fwhm_px * 3))
+        max_shift = float(search_r)
     peak_threshold = 5.0 * bkg_std   # a real source must rise this far above sky
 
     raw_positions = [(tx, ty)] + [(cs["x_px"], cs["y_px"]) for cs in comp_in_field]
@@ -497,6 +509,8 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
             dx, dy = cx - rx, cy - ry
             if abs(dx) > search_r or abs(dy) > search_r:
                 raise ValueError("centroid drifted out of search box")
+            if math.hypot(dx, dy) > max_shift:
+                raise ValueError(f"centroid moved {math.hypot(dx, dy):.1f} px from a solved position")
             # Guard against the centroid snapping onto noise or a hot pixel: the
             # local peak around the refined position must be a significant source.
             # If not, keep the WCS position rather than measure a phantom star.
@@ -2467,8 +2481,10 @@ def _aperture_photometry(
         apertures = CircularAperture(positions, r=ap_radius)
         annuli    = CircularAnnulus(positions, r_in=ann_inner, r_out=ann_outer)
 
-        # Per-aperture sky background from sigma-clipped annulus median
+        # Per-aperture sky background from sigma-clipped annulus median, and
+        # the annulus scatter, which measures the per-pixel sky noise directly.
         bkg_per_px = np.zeros(len(positions))
+        bkg_var_px = np.zeros(len(positions))
         for i, mask in enumerate(annuli.to_mask(method="center")):
             ann_data = mask.multiply(data)
             if ann_data is None:
@@ -2476,8 +2492,9 @@ def _aperture_photometry(
             ann_1d = ann_data[mask.data > 0]
             if len(ann_1d) < 5:
                 continue
-            _, bkg_median, _ = sigma_clipped_stats(ann_1d, sigma=3.0)
+            _, bkg_median, bkg_sd = sigma_clipped_stats(ann_1d, sigma=3.0)
             bkg_per_px[i] = float(bkg_median)
+            bkg_var_px[i] = float(bkg_sd) ** 2
 
         phot_table = phot_ap(data, apertures)
         ap_area    = math.pi * ap_radius ** 2
@@ -2486,13 +2503,23 @@ def _aperture_photometry(
         net_flux   = raw_sum - bkg_per_px * ap_area
 
         # CCD noise model in ADU²:
-        #   sigma² = (source_ADU + sky_ADU) / gain   [Poisson, converted to ADU]
-        #          + N_pix * (read_noise_e / gain)²   [read noise per pixel]
-        # read_noise is in electrons; gain is e⁻/ADU.
-        flux_var = (
-            (np.maximum(net_flux, 0) + ap_area * bkg_per_px) / gain
-            + ap_area * (read_noise / gain) ** 2
-        )
+        #   sigma² = source_ADU / gain                [Poisson, converted to ADU]
+        #          + N_pix * sky_var                   [sky + read noise per pixel]
+        # with sky_var = sky_ADU / gain + (read_noise_e / gain)². read_noise
+        # is in electrons; gain is e⁻/ADU.
+        #
+        # The CCD equation treats the whole annulus level as sky photons. In
+        # an uncalibrated frame part of that level is the camera's bias
+        # offset, which adds no Poisson noise, so under a dark sky the
+        # equation can overstate the error several times over and push good
+        # comparison stars below the SNR cut. The annulus scatter measures
+        # the real per-pixel noise, so use it when it is the smaller of the
+        # two; a star or hot pixel in the annulus only raises the scatter,
+        # so this never shrinks the error below the measured noise.
+        sky_var_ccd = bkg_per_px / gain + (read_noise / gain) ** 2
+        sky_var = np.where((bkg_var_px > 0) & (bkg_var_px < sky_var_ccd),
+                           bkg_var_px, sky_var_ccd)
+        flux_var = np.maximum(net_flux, 0) / gain + ap_area * sky_var
         flux_errors = np.sqrt(np.maximum(flux_var, 1.0))
 
         return net_flux, flux_errors

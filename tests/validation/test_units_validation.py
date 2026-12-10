@@ -79,6 +79,28 @@ def test_empirical_flux_scatter_matches_reported_error():
     assert 0.75 < empirical / float(np.mean(reported)) < 1.25
 
 
+def test_bias_offset_does_not_inflate_error():
+    """An uncalibrated frame's bias offset adds no photon noise.
+
+    Under a dark sky most of the annulus level is the camera's offset (here
+    200 ADU over a 6 ADU sky). The reported error must still match the real
+    scatter, not count the offset as sky photons: before the annulus-scatter
+    term it came out about four times too large, and good comparison stars
+    fell below the SNR cut.
+    """
+    flux, pedestal, sky, rn = 1500.0, 200.0, 6.0, 2.0
+    measured, reported = [], []
+    for seed in range(40):
+        img = _single_star_frame(flux=flux, sky=sky, seed=seed, read_noise=rn)
+        f, e = P._aperture_photometry(img + pedestal, [(60.0, 60.0)], 6.0, 12.0, 18.0,
+                                      read_noise=rn)
+        measured.append(f[0])
+        reported.append(e[0])
+    empirical = float(np.std(measured))
+    assert abs(np.mean(measured) - flux) / flux < 0.02
+    assert 0.75 < empirical / float(np.mean(reported)) < 1.25
+
+
 # ── FWHM estimation ────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("true_fwhm", [2.5, 4.0, 6.0, 8.0])
