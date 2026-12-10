@@ -10,6 +10,7 @@ it is skipped where the NodeAgent's own packages are not installed.
 import argparse
 import json
 import math
+import os
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -262,84 +263,143 @@ def _needs_node_stack():
         pytest.importorskip(mod)
 
 
+def _start_node_session(rig):
+    """Connect the rig's first NodeAgent to its simulated Seestar and unpark.
+
+    Returns a small namespace of helpers the flow tests share.
+    """
+    inst = rig.instances[0]
+    node, sim = inst.agent_base, inst.sim.base_url
+    log = inst.tail_log
+
+    def status():
+        return requests.get(node + "/api/status", timeout=10).json()
+
+    # The supervisor connects to the configured server by itself; connect
+    # explicitly if it has not got there yet.
+    if not _wait(lambda: (status().get("telescope") or {}).get("connected"), 20):
+        r = requests.post(node + "/api/connect",
+                          json={"host": "127.0.0.1", "port": inst.sim.port},
+                          timeout=60)
+        assert r.status_code < 400, r.text + "\n" + log()
+    assert _wait(lambda: (status().get("camera") or {}).get("connected"), 30), log()
+    requests.post(node + "/api/standdown/rearm",
+                  json={"enable_auto_run": False, "reason": "sim-rig-test"}, timeout=10)
+
+    # The simulated Seestar starts parked, like a real one in the morning,
+    # and refuses a goto until it is unparked.
+    if _alpaca(sim, "GET", "telescope", "atpark"):
+        r = requests.post(node + "/api/telescope/unpark", json={}, timeout=30)
+        assert r.status_code < 400, r.text + "\n" + log()
+        assert _wait(lambda: not _alpaca(sim, "GET", "telescope", "atpark"), 30), log()
+    return argparse.Namespace(inst=inst, node=node, sim=sim, log=log, status=status)
+
+
+def _measure_at(s, ra_h, dec):
+    """Slew, expose 10 s on the planted variable, and photometer the frame.
+
+    Returns (result, var, mag_now, diag): the node's full photometry result,
+    the simulator's variable, its true magnitude, and what a failure message
+    needs to explain itself.
+    """
+    node, sim, log, status = s.node, s.sim, s.log, s.status
+
+    def sim_errors():
+        return requests.get(sim + "/sim/v1/errors", timeout=10).json()["errors"][-5:]
+
+    r = requests.post(node + "/api/slew", json={"ra": ra_h, "dec": dec}, timeout=120)
+    assert r.status_code < 400, f"{r.text}\n{sim_errors()}\n{log(80)}"
+    assert _wait(lambda: not _alpaca(sim, "GET", "telescope", "slewing"), 60)
+    truth = requests.get(sim + "/sim/v1/state", timeout=10).json()
+    assert truth["mount"]["true_error_deg"] < 0.01
+    var = min(truth["variables"],
+              key=lambda v: skymath.angular_separation_deg(
+                  v["ra_deg"], v["dec_deg"], ra_h * 15.0, dec))
+
+    before = (requests.get(node + "/api/photometry", timeout=10).json()
+              .get("last_result") or {}).get("fits_file")
+    r = requests.post(node + "/api/camera/expose",
+                      json={"seconds": 10, "target_name": var["name"]}, timeout=60)
+    assert r.status_code < 400, r.text + "\n" + log()
+    req_id = r.json().get("request_id")
+    mount_at_expose = requests.get(sim + "/sim/v1/state", timeout=10).json()["mount"]
+
+    def exposure():
+        last = (status().get("camera") or {}).get("last_exposure") or {}
+        return last if last.get("request_id") == req_id and last.get("done") else None
+
+    assert _wait(exposure, 90), log()
+    last = exposure()
+    assert not last.get("error") and last.get("fits_written"), last
+    fits_path = last["fits_written"][0]
+    # The NodeAgent reports paths relative to its working directory, the repo.
+    local_path = fits_path if os.path.isabs(fits_path) else str(rig_mod.REPO / fits_path)
+    try:
+        header = fits_lite.header_dict(fits_lite.read_header(local_path)[0])
+    except OSError as exc:
+        header = {"unreadable": str(exc)}
+
+    r = requests.post(node + "/api/photometry/enqueue",
+                      json={"path": fits_path, "target_name": var["name"]}, timeout=30)
+    assert r.status_code < 400, r.text
+
+    def outcome():
+        phot = requests.get(node + "/api/photometry", timeout=10).json()
+        res = phot.get("last_result") or {}
+        if res.get("fits_file") == os.path.basename(fits_path) != before:
+            return res
+        rej = (status().get("photometry") or {}).get("last_rejection")
+        if rej and rej.get("fits_file") == os.path.basename(fits_path):
+            return {"rejection": rej}
+        return None
+
+    assert _wait(outcome, 300), log(80)
+    result = outcome()
+    assert "rejection" not in result, (
+        f"photometry rejected the frame: {result['rejection']}\n{log(80)}")
+    truth = requests.get(sim + "/sim/v1/state", timeout=10).json()
+    mag_now = next(v["mag_now"] for v in truth["variables"] if v["name"] == var["name"])
+    prov = result.get("provenance") or {}
+    comps = prov.get("comparison_stars") or []
+    diag = {
+        "field": (round(ra_h, 4), round(dec, 3)),
+        "variable": {k: var.get(k) for k in ("name", "ra_deg", "dec_deg", "mean_mag",
+                                              "amplitude")},
+        "mag_now": mag_now,
+        "measured": {k: result.get(k) for k in (
+            "magnitude", "uncertainty", "snr", "fwhm", "zero_point", "zp_scatter",
+            "comparison_stars", "quality_flag", "quality_reasons", "ra_deg", "dec_deg",
+            "instrumental_magnitude", "filter")},
+        "target_offset_arcsec": round(3600.0 * skymath.angular_separation_deg(
+            float(result.get("ra_deg") or 0), float(result.get("dec_deg") or 0),
+            var["ra_deg"], var["dec_deg"]), 1),
+        "header_radec": (header.get("RA"), header.get("DEC"), header.get("OBJECT"),
+                         header.get("FILTER")),
+        "mount_at_expose": {k: mount_at_expose.get(k) for k in (
+            "reported", "true", "target", "true_error_deg", "slewing")},
+        "provenance": {k: prov.get(k) for k in (
+            "wcs_source", "astap_message", "target_xy_px", "target_peak_adu",
+            "target_blended", "target_saturated", "aperture_px", "fwhm_px",
+            "sky_median_adu", "sky_std_adu", "n_comp_candidates", "n_comp_in_field",
+            "n_comp_used")},
+        "comps": [{k: c.get(k) for k in ("cat_mag", "zp", "used", "reject_reason",
+                                          "x_px", "y_px", "flux")} for c in comps[:25]],
+    }
+    return result, var, mag_now, diag
+
+
 def test_nightly_flow_through_a_real_node_agent(tmp_path):
     _needs_node_stack()
     args = _args(tmp_path, "--log-level", "INFO")
     with rig_mod.Rig(args) as rig:
-        inst = rig.instances[0]
-        node, sim = inst.agent_base, inst.sim.base_url
-        log = inst.tail_log
-
-        def status():
-            return requests.get(node + "/api/status", timeout=10).json()
-
-        # The supervisor connects to the configured server by itself; connect
-        # explicitly if it has not got there yet.
-        if not _wait(lambda: (status().get("telescope") or {}).get("connected"), 20):
-            r = requests.post(node + "/api/connect",
-                              json={"host": "127.0.0.1", "port": inst.sim.port},
-                              timeout=60)
-            assert r.status_code < 400, r.text + "\n" + log()
-        assert _wait(lambda: (status().get("camera") or {}).get("connected"), 30), log()
-        requests.post(node + "/api/standdown/rearm",
-                      json={"enable_auto_run": False, "reason": "sim-rig-test"}, timeout=10)
-
-        def sim_errors():
-            return requests.get(sim + "/sim/v1/errors", timeout=10).json()["errors"][-5:]
-
-        # The simulated Seestar starts parked, like a real one in the morning,
-        # and refuses a goto until it is unparked.
-        if _alpaca(sim, "GET", "telescope", "atpark"):
-            r = requests.post(node + "/api/telescope/unpark", json={}, timeout=30)
-            assert r.status_code < 400, r.text + "\n" + log()
-            assert _wait(lambda: not _alpaca(sim, "GET", "telescope", "atpark"), 30), log()
-
+        s = _start_node_session(rig)
+        inst, log = s.inst, s.log
         ra_h, dec = _high_in_the_south(inst.sim.cfg.lat, inst.sim.cfg.lon)
-        r = requests.post(node + "/api/slew", json={"ra": ra_h, "dec": dec}, timeout=120)
-        assert r.status_code < 400, f"{r.text}\n{sim_errors()}\n{log(80)}"
-        assert _wait(lambda: not _alpaca(sim, "GET", "telescope", "slewing"), 60)
-        truth = requests.get(sim + "/sim/v1/state", timeout=10).json()
-        assert truth["mount"]["true_error_deg"] < 0.01
-        var = min(truth["variables"],
-                  key=lambda v: skymath.angular_separation_deg(
-                      v["ra_deg"], v["dec_deg"], ra_h * 15.0, dec))
-
-        r = requests.post(node + "/api/camera/expose",
-                          json={"seconds": 10, "target_name": var["name"]}, timeout=60)
-        assert r.status_code < 400, r.text + "\n" + log()
-        req_id = r.json().get("request_id")
-
-        def exposure():
-            last = (status().get("camera") or {}).get("last_exposure") or {}
-            return last if last.get("request_id") == req_id and last.get("done") else None
-
-        assert _wait(exposure, 90), log()
-        last = exposure()
-        assert not last.get("error") and last.get("fits_written"), last
-        fits_path = last["fits_written"][0]
-
-        r = requests.post(node + "/api/photometry/enqueue",
-                          json={"path": fits_path, "target_name": var["name"]}, timeout=30)
-        assert r.status_code < 400, r.text
-
-        def outcome():
-            phot = status().get("photometry") or {}
-            if phot.get("history"):
-                return phot
-            if phot.get("last_rejection"):
-                return phot
-            return None
-
-        assert _wait(outcome, 300), log(80)
-        phot = outcome()
-        assert phot.get("history"), (
-            f"photometry rejected the frame: {phot.get('last_rejection')}\n{log(80)}")
-        measured = phot["history"][-1]
-        truth = requests.get(sim + "/sim/v1/state", timeout=10).json()
-        mag_now = next(v["mag_now"] for v in truth["variables"] if v["name"] == var["name"])
+        measured, var, mag_now, diag = _measure_at(s, ra_h, dec)
         assert measured["target_name"] == var["name"]
         assert math.isfinite(measured["magnitude"])
-        assert abs(measured["magnitude"] - mag_now) < 0.3, (measured, mag_now)
+        assert abs(measured["magnitude"] - mag_now) < 0.3, (
+            json.dumps(diag, indent=1, default=str) + "\n" + log(120))
 
         # AAVSO is a dry run: the file is saved in the rig, nothing is sent.
         if measured.get("quality_flag") != "poor":
