@@ -332,8 +332,9 @@ def _measure_at(s, ra_h, dec):
     last = exposure()
     assert not last.get("error") and last.get("fits_written"), last
     fits_path = last["fits_written"][0]
-    # The NodeAgent reports paths relative to its working directory, the repo.
-    local_path = fits_path if os.path.isabs(fits_path) else str(rig_mod.REPO / fits_path)
+    # The NodeAgent reports paths relative to its working directory, which
+    # main_service sets to its --data-dir: the instance's work directory.
+    local_path = fits_path if os.path.isabs(fits_path) else str(s.inst.workdir / fits_path)
     try:
         header = fits_lite.header_dict(fits_lite.read_header(local_path)[0])
     except OSError as exc:
