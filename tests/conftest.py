@@ -20,3 +20,25 @@ def _free_control_lock():
     if lock is not None and hasattr(lock, "reset"):
         lock.reset()
     yield
+
+
+@pytest.fixture(autouse=True)
+def _stop_leftover_poller():
+    """Stop the NodeAgent's background device poller when a test leaves it running.
+
+    Connecting (the in-process MCP end-to-end tests do) starts a daemon
+    thread that reads the module-global ``_tel``/``_cam`` every second for
+    the rest of the process. A later test that patches one of those with a
+    MagicMock then has the mock's return values written into ``_state``,
+    where they stay and make ``/api/status`` fail to serialise in unrelated
+    tests further on. Which tests break depends on when a tick lands, so the
+    failures come and go. Only touches the module if a test already
+    imported it.
+    """
+    yield
+    dash = sys.modules.get("src.dashboard")
+    thread = getattr(dash, "_poller_thread", None) if dash is not None else None
+    if thread is not None and thread.is_alive():
+        dash._poller_stop.set()
+        # A hung device call can take its full HTTP timeout, as in _start_poller.
+        thread.join(timeout=15)
