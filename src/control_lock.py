@@ -214,6 +214,16 @@ class ControlLock:
         self.enabled = bool(settings.get("enabled", True))
         self.default_ttl_s = clamp_ttl(settings.get("ttl_s"), DEFAULT_TTL_S)
 
+    def reset(self) -> None:
+        """Forget the holder and the last event, as a fresh start would.
+
+        The lock lives for the whole NodeAgent process, so tests that share
+        one process call this to start each test from a free scope.
+        """
+        with self._mutex:
+            self._holder = None
+            self._last_event = None
+
     def status(self, client: str = "") -> dict:
         with self._mutex:
             self._expire_locked()

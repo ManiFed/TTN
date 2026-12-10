@@ -102,6 +102,8 @@ def test_two_agents_take_turns_on_one_scope(tmp_path):
             assert "'grok' (evening test)" in refused.value.message
             assert "Nothing was sent to the telescope" in refused.value.message
         assert mount()["target"] == here and not mount()["slewing"]
+        commanded = grok.get("/api/status").get("last_commanded_slew") or {}
+        assert commanded.get("ra") == pytest.approx(ra1, abs=1e-6), commanded
         with pytest.raises(ApiError) as refused:
             claude.post("/api/control/acquire", {})
         assert refused.value.status == 423
@@ -130,9 +132,13 @@ def test_two_agents_take_turns_on_one_scope(tmp_path):
         released = grok.post("/api/control/release", {})
         assert released["released"] and released["previous_holder"] == "grok"
         claude.post("/api/slew", {"ra": ra2, "dec": dec2}, timeout=120)
-        assert _wait(lambda: not mount()["slewing"], 60), log()
         assert lock_status()["holder"] == "claude"
-        assert mount()["target"] != here
+        # The node took Claude's goto and sent it on to the mount.
+        commanded = claude.get("/api/status").get("last_commanded_slew") or {}
+        assert commanded.get("label") == "api_slew", commanded
+        assert commanded.get("ra") == pytest.approx(ra2, abs=1e-6), (commanded, mount())
+        assert commanded.get("dec") == pytest.approx(dec2, abs=1e-6), (commanded, mount())
+        assert _wait(lambda: not mount()["slewing"], 60), log()
         with pytest.raises(ApiError) as refused:
             grok.post("/api/slew", {"ra": ra1, "dec": dec1}, timeout=30)
         assert refused.value.status == 423 and "'claude'" in refused.value.message
