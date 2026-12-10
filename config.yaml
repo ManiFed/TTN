@@ -47,6 +47,13 @@ cloud:
 commissioning:
   enabled: true
   interval_s: 10
+# One client drives the scope at a time (src/control_lock.py). A client names
+# itself with the X-Telescope-Client header; the MCP server sends
+# TELESCOPE_MCP_CLIENT_ID. The lock runs out ttl_s seconds after its holder's
+# last request. Reads and stops (park, abort, stand down) are never refused.
+control_lock:
+  enabled: true
+  ttl_s: 600
 devices:
   camera:
     device_number: 0

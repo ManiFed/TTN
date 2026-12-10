@@ -43,6 +43,47 @@ def register(server, agent: AgentClient) -> None:
         """
         return agent.get("/api/status")
 
+    # ── Control lock: one agent drives the scope at a time ───────────────
+
+    @server.tool()
+    def node_control_lock() -> dict:
+        """Who is driving this telescope right now, if anyone.
+
+        Only one agent or app may drive the scope at a time. The first command
+        that moves it (slew, expose, run a program) takes the control lock for
+        this chat, and every later request keeps it; it runs out by itself a
+        while after the last one. While someone else holds it, commands are
+        refused and say who holds it. Reading status always works.
+        """
+        return agent.get("/api/control")
+
+    @server.tool()
+    def node_take_control(minutes: float = 10.0, label: str = "") -> dict:
+        """Take the control lock before starting a run, or renew it.
+
+        Fails, naming the holder, when another agent is driving: wait for it
+        to finish rather than working around it. ``minutes`` is how long the
+        lock lasts after your last request (5 s to 4 h); pick one longer than
+        the longest gap between your calls. ``label`` says what you are doing.
+        """
+        return agent.post("/api/control/acquire",
+                          {"ttl_s": float(minutes) * 60.0, "label": label})
+
+    @server.tool()
+    def node_release_control(force: bool = False, reason: str = "",
+                             confirm: bool = False) -> dict:
+        """Release the control lock when your run is done, so another agent
+        can drive.
+
+        ``force=true`` breaks a lock that someone else holds. Only do that when
+        the person at the telescope asks for it, and pass confirm=true; it can
+        ruin the other agent's run.
+        """
+        if force:
+            require_confirmation(confirm, "break another client's control lock")
+        return agent.post("/api/control/release",
+                          {"force": bool(force), "reason": reason})
+
     @server.tool()
     def node_logs(lines: int = 200) -> dict:
         """Recent node agent log lines — the first thing to read when something broke."""

@@ -93,6 +93,26 @@ sends neither, so it is unaffected — same as `curl`.
 | `TELESCOPE_MCP_ADMIN_KEY` | — | `X-Admin-Key`. Use `CLOUD_ADMIN_READONLY_KEY` for monitoring; the full key only when admin tools are actually needed |
 | `TELESCOPE_MCP_ENV` | `sim` | `sim` \| `staging` \| `production` |
 | `TELESCOPE_MCP_ALLOW_PRODUCTION_WRITES` | unset | opt in to hardware writes on production |
+| `TELESCOPE_MCP_CLIENT_ID` | `mcp-<pid>` | this agent's name for the node's control lock. Give each agent that shares a telescope its own fixed name (`grok`, `claude`), so a restarted MCP server keeps the lock it held |
+
+## One agent at a time
+
+The node gives the scope to one client at a time (`src/control_lock.py`).
+Every request from this server names it in `X-Telescope-Client`. The first
+command that changes something (slew, expose, start a run) takes the control
+lock, and every later request from the same client, status polls included,
+keeps it. It runs out `control_lock.ttl_s` seconds (default 600) after the
+holder's last request.
+
+While another client holds it, a command is refused with HTTP 423 and a
+message that names the holder; nothing reaches the telescope. Reads always
+work, and so do stops (park, abort, close the arm, stand down, cancel a run).
+`node_control_lock` shows the holder, `node_take_control` takes or renews it
+before a run, and `node_release_control` gives it back. `force=true` breaks
+someone else's lock, for a person at the telescope taking over.
+
+A client that sends no name (the desktop app, `curl`) still drives while
+nobody holds the lock, and is refused while somebody does.
 
 ## When the tools do not appear
 

@@ -64,6 +64,8 @@ from src import setup_assistant
 from src.commissioning import CommissioningManager
 from src import seestar_smb
 from src.atomic_write import atomic_write_text
+from src.control_lock import (CLIENT_HEADER, ControlLock, InvalidClient,
+                              normalise_client)
 
 
 app = Flask(__name__)
@@ -96,6 +98,82 @@ def _reject_cross_origin():
             o_host = ""
         if o_host not in _LOCAL_HOSTNAMES:
             return jsonify({"error": "cross-origin request rejected"}), 403
+
+
+#: One driver at a time (src/control_lock.py). Registered after the origin
+#: check, so a refused cross-origin request never touches the lock.
+_control_lock = ControlLock()
+
+
+def _request_client() -> str:
+    """The name the caller gave in X-Telescope-Client ("" for none)."""
+    return normalise_client(request.headers.get(CLIENT_HEADER))
+
+
+@app.before_request
+def _enforce_control_lock():
+    """Refuse a request that would drive the scope while another client holds
+    the control lock. Reads and stops always go through."""
+    try:
+        client = _request_client()
+    except InvalidClient as exc:
+        return jsonify({"error": str(exc), "code": "bad_client"}), 400
+    refusal = _control_lock.check(request.method, request.path, client)
+    if refusal is not None:
+        logger.warning("Refused %s %s from %s: control lock held by '%s'",
+                       request.method, request.path,
+                       client or "an unnamed client",
+                       refusal["control_lock"].get("holder"))
+        return jsonify(refusal), 423
+    return None
+
+
+@app.route("/api/control", methods=["GET"])
+def api_control_status():
+    """Who holds the control lock, if anyone, and when it runs out."""
+    try:
+        client = _request_client()
+    except InvalidClient as exc:
+        return jsonify({"error": str(exc), "code": "bad_client"}), 400
+    return jsonify(_control_lock.status(client))
+
+
+@app.route("/api/control/acquire", methods=["POST"])
+def api_control_acquire():
+    """Take the control lock, or renew it. Body: {ttl_s?, label?}.
+
+    423 when another client holds it. A client that drives without calling
+    this takes the lock on its first command anyway; calling it first lets an
+    agent find out it must wait before it starts a run.
+    """
+    data = request.get_json(silent=True) or {}
+    try:
+        client = _request_client()
+    except InvalidClient as exc:
+        return jsonify({"error": str(exc), "code": "bad_client"}), 400
+    ok, body = _control_lock.acquire(client, label=str(data.get("label") or ""),
+                                     ttl_s=data.get("ttl_s"))
+    if ok:
+        return jsonify(body)
+    return jsonify(body), (400 if body.get("code") == "client_required" else 423)
+
+
+@app.route("/api/control/release", methods=["POST"])
+def api_control_release():
+    """Release the control lock. Body: {force?, reason?}.
+
+    Only the holder can release it, unless force is true: that is the way for
+    a person at the telescope to take over from an agent.
+    """
+    data = request.get_json(silent=True) or {}
+    try:
+        client = _request_client()
+    except InvalidClient as exc:
+        return jsonify({"error": str(exc), "code": "bad_client"}), 400
+    force = data.get("force") is True or str(data.get("force")).lower() == "true"
+    ok, body = _control_lock.release(client, force=force,
+                                     reason=str(data.get("reason") or ""))
+    return (jsonify(body), 200) if ok else (jsonify(body), 409)
 
 
 # ── Shared state ───────────────────────────────────────────────────────────────
@@ -4780,6 +4858,10 @@ def api_status():
         snapshot = copy.deepcopy(_state)
         gen_at_check = _safety_error_gen
     _add_telescope_age(snapshot)
+    try:
+        snapshot["control_lock"] = _control_lock.status(_request_client())
+    except InvalidClient:
+        snapshot["control_lock"] = _control_lock.status()
     if _commissioning is not None:
         snapshot["commissioning"] = _commissioning.status()
     # _state["error"] is written by _on_safety_unsafe() when a stop trips.
@@ -9070,6 +9152,7 @@ def launch(port: int = 5173) -> None:
         sys.exit(1)
 
     cfg = _load_config()
+    _control_lock.configure(cfg.get("control_lock"))
     log_cfg = cfg.get("logging", {})
     log_fmt = log_cfg.get("format", "%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     handlers: list = [logging.StreamHandler()]
