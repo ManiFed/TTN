@@ -77,8 +77,17 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
                     help="stop after this many seconds (0: run until Ctrl-C)")
 
 
-def build_servers(args) -> list:
-    lon = midnight_longitude() if str(args.lon) == "midnight" else float(args.lon)
+def resolve_longitude(value) -> float:
+    return midnight_longitude() if str(value) == "midnight" else float(value)
+
+
+def build_servers(args, comparison_files: Optional[list] = None) -> list:
+    """One ObservatoryServer per instance, faults applied, not yet started.
+
+    ``comparison_files`` (one path per instance) overrides the numbered
+    names derived from ``--comparison-file``.
+    """
+    lon = resolve_longitude(args.lon)
     servers = []
     for i in range(args.instances):
         n = i + 1
@@ -86,6 +95,8 @@ def build_servers(args) -> list:
         if cfile and i:
             stem, dot, ext = cfile.rpartition(".")
             cfile = f"{stem}-{n}.{ext}" if dot else f"{cfile}-{n}"
+        if comparison_files is not None:
+            cfile = comparison_files[i]
         model = PROFILES[args.profile].model.replace("ZWO ", "")
         cfg = ObservatoryConfig(
             name=f"{model} (TTN sim {n})" if args.instances > 1 else f"{model} (TTN sim)",

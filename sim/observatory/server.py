@@ -569,15 +569,30 @@ class _Handler(BaseHTTPRequestHandler):
                     return self._json({"active": obs.faults.active(),
                                        **faults_mod.catalog_json()})
                 if verb == "POST":
+                    enable = body.get("enable") or {}
+                    if isinstance(enable, str):
+                        enable = {enable: {}}
+                    elif isinstance(enable, list):
+                        enable = {name: {} for name in enable}
+                    disable = body.get("disable") or []
+                    if isinstance(disable, str):
+                        disable = [disable]
+                    names = list(enable) + ([body["name"]] if body.get("name") else [])
+                    unknown = [n for n in names if n not in faults_mod.CATALOG]
+                    if body.get("scenario") and body["scenario"] not in faults_mod.SCENARIOS:
+                        unknown.append(body["scenario"])
+                    if unknown:
+                        return self._json({"error": "unknown fault or scenario",
+                                           "unknown": unknown}, 400)
                     if body.get("clear"):
                         obs.faults.clear()
                     if body.get("scenario"):
                         obs.faults.apply_scenario(body["scenario"])
-                    for name, p in (body.get("enable") or {}).items():
+                    for name, p in enable.items():
                         obs.faults.enable(name, **(p or {}))
                     if body.get("name"):
                         obs.faults.enable(body["name"], **(body.get("params") or {}))
-                    for name in body.get("disable") or []:
+                    for name in disable:
                         obs.faults.disable(name)
                     obs.sync_faults()
                     obs.log("faults_changed", active=sorted(obs.faults.active()))

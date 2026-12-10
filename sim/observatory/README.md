@@ -22,13 +22,61 @@ python -m sim observatory --list-faults          # catalogue + scenarios
 ```
 
 Point a NodeAgent at it like a real Seestar (`node_connect_alpaca` with host
-`127.0.0.1` and the port), or set `alpaca.host`/`alpaca.port` in its
-`config.yaml`. Only numpy is needed to run the simulator itself.
+`127.0.0.1` and the port), or set `alpaca.default_server.address`/`port` in
+its `config.yaml`. Only numpy is needed to run the simulator itself. To get
+the NodeAgent set up too, use a rig (next section).
 
 By default the site is wherever it is **midnight right now** (`--lon
 midnight`), at latitude 31.5° N. The NodeAgent's dawn watchdog and the
 photometry airmass checks use the real sun, so a daytime test needs a site
 where it is night. Pass `--lon -99.2` for a fixed site.
+
+## Rigs: a NodeAgent on every simulated Seestar
+
+```bash
+python -m sim rig                                    # 1 Seestar + 1 NodeAgent
+python -m sim rig --instances 3 --scenario starfront_2026_11_12
+python -m sim rig --no-connect                       # the agent has to connect it
+python -m sim rig --mcp-config rigs.json             # mcpServers file for the agents
+python -m sim rig --json --duration 3600             # machine-readable, stops after an hour
+```
+
+A rig is a simulated Seestar plus the real NodeAgent from `src/`
+(`python -m src.main_service --data-dir <rig folder> --port <port>`),
+connected to it. Each rig has its own folder (`config.yaml`, `node.out`,
+`logs/`, FITS, `aavso_submissions/`) and its own ports, so several AI agents
+can each run the whole nightly flow at once without touching each other.
+NodeAgent ports start at **5180**, so a NodeAgent already running on 5173 is
+never touched; `--node-port` moves them.
+
+The launcher prints, for each rig, the MCP command an agent runs:
+
+```bash
+cd <repo> && TELESCOPE_MCP_AGENT_BASE=http://127.0.0.1:5180 TELESCOPE_MCP_ENV=sim \
+    python -m telescope_mcp.local_server
+```
+
+`--mcp-config FILE` writes the same as an `mcpServers` JSON file
+(`ttn-sim-1`, `ttn-sim-2`, ...) for Claude Desktop, Claude Code or any other
+MCP client.
+
+What the rig's NodeAgent config changes from the repository's `config.yaml`:
+
+| Setting | Rig value | Why |
+|---|---|---|
+| `cloud.enabled` | `false`, no key | nothing reaches the Telescope Net cloud |
+| `aavso.dry_run`, `submit_from_node` | `true`, `false`; no credentials; observer code `XSIMU` | the AAVSO step runs and saves its file in the rig folder, and never posts |
+| `photometry.astap_path` | the rig's `astap-sim` script | plate solving against the simulated sky (below) |
+| `photometry.comparison_catalogs` | `["file"]`, the simulator's comparison file | comparison stars for the planted variables, no catalog service |
+| `photometry.survey_enabled` | `false` | no Gaia queries |
+| `observatory`, `safety.observer` | the simulator's site | the dawn watchdog sees the same night as the sky |
+| `commissioning`, `image_watcher`, `pier_cam` | off | no hardware to watch |
+
+`--no-node` writes the configs and starts only the simulators, for running
+the NodeAgent yourself (for example the packaged app with `--data-dir`).
+
+The NodeAgent needs its own packages (`pip install -r requirements.txt`); the
+simulators still need only numpy.
 
 ## What is simulated
 
@@ -88,6 +136,8 @@ curl -X POST localhost:32323/sim/v1/faults -H 'Content-Type: application/json' \
      -d '{"enable": {"pointing_offset": {"az_deg": 30}}}'
 curl -X POST localhost:32323/sim/v1/faults -d '{"scenario": "starfront_2026_11_12"}' \
      -H 'Content-Type: application/json'
+curl -X POST localhost:32323/sim/v1/faults -d '{"enable": ["tracking_ignored", "solver_no_solution"]}' \
+     -H 'Content-Type: application/json'                # names alone take the defaults
 curl -X POST localhost:32323/sim/v1/faults -d '{"clear": true}' -H 'Content-Type: application/json'
 curl -X POST localhost:32323/sim/v1/weather -d '{"transparency": 0.4}' -H 'Content-Type: application/json'
 curl localhost:32323/sim/v1/variables        # planted variables and their light curves
@@ -114,7 +164,7 @@ exec python -m sim.observatory.solver --seed 1 --control http://127.0.0.1:32323 
 ```
 
 `--seed` must match the observatory's. `--control` lets the solver faults
-apply.
+apply. A rig writes this script for you (`<rig folder>/astap-sim`).
 
 ## Comparison stars
 
@@ -122,7 +172,8 @@ Photometry needs comparison stars with known magnitudes. Start the
 observatory with `--comparison-file comps.json` and set the NodeAgent's
 `photometry.comparison_star_file` to the same path with
 `comparison_catalogs: ["file"]`. Each new goto target adds its field's stars
-to the file (V 9 to 14.5, none within 30″ of a variable).
+to the file (V 9 to 14.5, none within 30″ of a variable). A rig sets this
+up on its own.
 
 ## Safety
 
@@ -135,8 +186,13 @@ NodeAgent on a real observing network from picking it up, it listens on
 ## Tests
 
 ```bash
-python -m pytest tests/test_sim_observatory.py -q
+python -m pytest tests/test_sim_observatory.py tests/test_sim_rig.py -q
 ```
+
+`test_sim_rig.py` ends with the whole nightly flow through a real NodeAgent
+(connect, slew, expose, plate solve, photometry against the planted
+variable's true magnitude, AAVSO dry-run file). It is skipped where the
+NodeAgent's packages are not installed.
 
 They include the NodeAgent's own Alpaca client running a frame and the
 Seestar park fallback against the simulator.

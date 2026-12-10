@@ -1,0 +1,259 @@
+"""
+Tests for ``python -m sim rig`` (sim/observatory/rig.py).
+
+The first group needs only numpy, requests and yaml. The last test starts a
+real NodeAgent against the simulated Seestar and runs the nightly flow
+through it (connect, slew, expose, plate solve, photometry, AAVSO dry run);
+it is skipped where the NodeAgent's own packages are not installed.
+"""
+
+import argparse
+import json
+import math
+import subprocess
+import time
+from datetime import datetime, timezone
+
+import numpy as np
+import pytest
+import requests
+
+from sim import skymath
+from sim.observatory import fits_lite
+from sim.observatory import rig as rig_mod
+
+yaml = pytest.importorskip("yaml")
+
+
+def _args(tmp_path, *extra):
+    ap = argparse.ArgumentParser()
+    rig_mod.add_arguments(ap)
+    return ap.parse_args(["--port", "0", "--node-port", "0",
+                          "--workdir", str(tmp_path), *extra])
+
+
+def _alpaca(base, verb, dev, attr, **params):
+    url = f"{base}/api/v1/{dev}/0/{attr}"
+    if verb == "GET":
+        r = requests.get(url, params=params, timeout=30)
+    else:
+        r = requests.put(url, data=params, timeout=30)
+    r.raise_for_status()
+    body = r.json()
+    assert body["ErrorNumber"] == 0, body
+    return body.get("Value")
+
+
+def _wait(pred, timeout):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if pred():
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def _high_in_the_south(lat, lon, alt=70.0):
+    """(ra_hours, dec_deg) on the meridian at ``alt``, right now."""
+    lst = skymath.lst_deg(datetime.now(timezone.utc), lon)
+    return (lst % 360.0) / 15.0, lat - (90.0 - alt)
+
+
+# ── Config ────────────────────────────────────────────────────────────────────
+
+def test_node_config_keeps_everything_local_and_dry():
+    base = {"cloud": {"enabled": True, "api_key": "secret", "url": "https://x"},
+            "aavso": {"observer_code": "REAL", "password": "${AAVSO_PASSWORD}",
+                      "submit_url": "https://example.invalid", "dry_run": False},
+            "photometry": {"comparison_catalogs": ["aavso", "gaia"], "solver": "astrometry",
+                           "target": {"name": "T CrB"}, "survey_enabled": True}}
+    cfg = rig_mod.node_config(
+        sim_host="127.0.0.1", sim_port=40000, lat=31.5, lon=-99.2, elevation=500,
+        profile="seestar_s50", solver_path="/tmp/astap-sim",
+        comparison_file="/tmp/c.json", n=2, base=base)
+    assert cfg["cloud"]["enabled"] is False and not cfg["cloud"]["api_key"]
+    aavso = cfg["aavso"]
+    assert aavso["dry_run"] is True and aavso["submit_from_node"] is False
+    assert not aavso["password"] and "submit_url" not in aavso
+    assert aavso["observer_code"] != "REAL"
+    phot = cfg["photometry"]
+    assert phot["comparison_catalogs"] == ["file"]
+    assert phot["comparison_star_file"] == "/tmp/c.json"
+    assert phot["solver"] == "astap" and phot["astap_path"] == "/tmp/astap-sim"
+    assert phot["survey_enabled"] is False and not phot["target"]["name"]
+    assert phot["pixel_scale"] == pytest.approx(2.393, abs=0.01)
+    assert cfg["alpaca"]["default_server"] == {"address": "127.0.0.1", "port": 40000}
+    assert cfg["safety"]["observer"] == {"latitude": 31.5, "longitude": -99.2}
+    assert cfg["observatory"]["telescope"] == "ZWO Seestar S50"
+    assert base["cloud"]["enabled"] is True        # the base is not changed
+
+    loose = rig_mod.node_config(
+        sim_host="127.0.0.1", sim_port=40000, lat=0, lon=0, elevation=0,
+        profile="seestar_s50", solver_path="s", comparison_file="c", n=1,
+        connect=False, base={})
+    assert loose["alpaca"]["default_server"]["address"] == ""
+
+
+def test_repository_config_is_a_usable_base():
+    cfg = rig_mod.node_config(
+        sim_host="127.0.0.1", sim_port=40000, lat=31.5, lon=-99.2, elevation=500,
+        profile="seestar_s50", solver_path="s", comparison_file="c", n=1)
+    assert cfg["photometry"]["filter_name"]          # carried over from config.yaml
+    assert cfg["cloud"]["enabled"] is False
+    assert cfg["aavso"]["dry_run"] is True
+
+
+# ── Rig without a NodeAgent ───────────────────────────────────────────────────
+
+def test_rig_writes_configs_and_a_working_solver(tmp_path):
+    args = _args(tmp_path, "--instances", "2", "--no-node")
+    with rig_mod.Rig(args) as rig:
+        assert len(rig.instances) == 2
+        a, b = rig.instances
+        assert a.sim.port != b.sim.port and a.node_port != b.node_port
+        assert a.sim.cfg.serial != b.sim.cfg.serial
+        cfg = yaml.safe_load((a.workdir / "config.yaml").read_text())
+        assert cfg["alpaca"]["default_server"]["port"] == a.sim.port
+        assert cfg["photometry"]["astap_path"] == str(a.workdir / "astap-sim")
+        servers = rig.mcp_config()["mcpServers"]
+        assert servers["ttn-sim-2"]["env"]["TELESCOPE_MCP_AGENT_BASE"] == b.agent_base
+        assert servers["ttn-sim-1"]["env"]["TELESCOPE_MCP_ENV"] == "sim"
+        json.dumps(rig.describe())
+
+        # Point rig 1 somewhere, take a frame, and solve it the way the
+        # NodeAgent would: by running the configured "astap".
+        base = a.sim.base_url
+        for dev in ("telescope", "camera"):
+            _alpaca(base, "PUT", dev, "connected", Connected="true")
+        _alpaca(base, "PUT", "telescope", "unpark")
+        ra_h, dec = _high_in_the_south(a.sim.cfg.lat, a.sim.cfg.lon)
+        _alpaca(base, "PUT", "telescope", "slewtocoordinatesasync",
+                RightAscension=ra_h, Declination=dec)
+        assert _wait(lambda: not _alpaca(base, "GET", "telescope", "slewing"), 60)
+        _alpaca(base, "PUT", "camera", "startexposure", Duration=5.0, Light="true")
+        assert _wait(lambda: _alpaca(base, "GET", "camera", "imageready"), 60)
+        img = np.asarray(_alpaca(base, "GET", "camera", "imagearray"), dtype=np.float32)
+        path = tmp_path / "frame.fits"
+        fits_lite.write_image(str(path), img, {"BAYERPAT": "RGGB", "EXPTIME": 5.0})
+
+        comps = json.loads(open(a.sim.cfg.comparison_file).read())
+        assert len(comps) >= 5 and all(c["source"] == "ttn-sim" for c in comps)
+
+        def astap(radius):
+            return subprocess.run(
+                [str(a.workdir / "astap-sim"), "-f", str(path),
+                 "-ra", f"{ra_h:.6f}", "-spd", f"{90 + dec:.4f}",
+                 "-r", str(radius), "-update"],
+                capture_output=True, text=True, timeout=180, cwd="/")
+
+        out = astap(2)
+        assert out.returncode == 0, out.stdout + out.stderr
+        _, h = fits_lite.read_image(str(path))
+        sep = skymath.angular_separation_deg(h["CRVAL1"], h["CRVAL2"], ra_h * 15.0, dec)
+        assert sep * 3600 < 30
+
+        # The solver reads its faults from this rig's simulator.
+        requests.post(base + "/sim/v1/faults", json={"enable": "solver_no_solution"},
+                      timeout=10).raise_for_status()
+        failed = astap(2)
+        assert failed.returncode == 1 and "No solution found!" in failed.stdout
+        bad = requests.post(base + "/sim/v1/faults", json={"enable": ["no_such_fault"]},
+                            timeout=10)
+        assert bad.status_code == 400 and bad.json()["unknown"] == ["no_such_fault"]
+
+
+def test_rig_refuses_a_busy_node_port(tmp_path):
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        s.listen(1)
+        busy = s.getsockname()[1]
+        ap = argparse.ArgumentParser()
+        rig_mod.add_arguments(ap)
+        args = ap.parse_args(["--port", "0", "--node-port", str(busy),
+                              "--workdir", str(tmp_path), "--no-node"])
+        with pytest.raises(RuntimeError, match="already in use"):
+            rig_mod.Rig(args).start()
+
+
+# ── The whole flow through a real NodeAgent ───────────────────────────────────
+
+def _needs_node_stack():
+    for mod in ("flask", "astropy", "photutils"):
+        pytest.importorskip(mod)
+
+
+def test_nightly_flow_through_a_real_node_agent(tmp_path):
+    _needs_node_stack()
+    args = _args(tmp_path, "--log-level", "INFO")
+    with rig_mod.Rig(args) as rig:
+        inst = rig.instances[0]
+        node, sim = inst.agent_base, inst.sim.base_url
+        log = inst.tail_log
+
+        def status():
+            return requests.get(node + "/api/status", timeout=10).json()
+
+        # The supervisor connects to the configured server by itself; connect
+        # explicitly if it has not got there yet.
+        if not _wait(lambda: (status().get("telescope") or {}).get("connected"), 20):
+            r = requests.post(node + "/api/connect",
+                              json={"host": "127.0.0.1", "port": inst.sim.port},
+                              timeout=60)
+            assert r.status_code < 400, r.text + "\n" + log()
+        assert _wait(lambda: (status().get("camera") or {}).get("connected"), 30), log()
+        requests.post(node + "/api/standdown/rearm",
+                      json={"enable_auto_run": False, "reason": "sim-rig-test"}, timeout=10)
+
+        ra_h, dec = _high_in_the_south(inst.sim.cfg.lat, inst.sim.cfg.lon)
+        r = requests.post(node + "/api/slew", json={"ra": ra_h, "dec": dec}, timeout=120)
+        assert r.status_code < 400, r.text + "\n" + log()
+        assert _wait(lambda: not _alpaca(sim, "GET", "telescope", "slewing"), 60)
+        truth = requests.get(sim + "/sim/v1/state", timeout=10).json()
+        assert truth["mount"]["true_error_deg"] < 0.01
+        var = min(truth["variables"],
+                  key=lambda v: skymath.angular_separation_deg(
+                      v["ra_deg"], v["dec_deg"], ra_h * 15.0, dec))
+
+        r = requests.post(node + "/api/camera/expose",
+                          json={"seconds": 10, "target_name": var["name"]}, timeout=60)
+        assert r.status_code < 400, r.text + "\n" + log()
+        req_id = r.json().get("request_id")
+
+        def exposure():
+            last = (status().get("camera") or {}).get("last_exposure") or {}
+            return last if last.get("request_id") == req_id and last.get("done") else None
+
+        assert _wait(exposure, 90), log()
+        last = exposure()
+        assert not last.get("error") and last.get("fits_written"), last
+        fits_path = last["fits_written"][0]
+
+        r = requests.post(node + "/api/photometry/enqueue",
+                          json={"path": fits_path, "target_name": var["name"]}, timeout=30)
+        assert r.status_code < 400, r.text
+
+        def outcome():
+            phot = status().get("photometry") or {}
+            if phot.get("history"):
+                return phot
+            if phot.get("last_rejection"):
+                return phot
+            return None
+
+        assert _wait(outcome, 300), log(80)
+        phot = outcome()
+        assert phot.get("history"), (
+            f"photometry rejected the frame: {phot.get('last_rejection')}\n{log(80)}")
+        measured = phot["history"][-1]
+        truth = requests.get(sim + "/sim/v1/state", timeout=10).json()
+        mag_now = next(v["mag_now"] for v in truth["variables"] if v["name"] == var["name"])
+        assert measured["target_name"] == var["name"]
+        assert math.isfinite(measured["magnitude"])
+        assert abs(measured["magnitude"] - mag_now) < 0.3, (measured, mag_now)
+
+        # AAVSO is a dry run: the file is saved in the rig, nothing is sent.
+        if measured.get("quality_flag") != "poor":
+            files = list((inst.workdir / "aavso_submissions").rglob("*.txt"))
+            assert _wait(lambda: list((inst.workdir / "aavso_submissions").rglob("*.txt")), 30) \
+                or files, log()
