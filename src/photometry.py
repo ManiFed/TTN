@@ -495,8 +495,10 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
         search_r = int(max(4, round(2 * fwhm_px)))
         max_shift = max(2.0, float(fwhm_px))
     else:
+        # Only the box limits the move here, as before: a pointing WCS can be
+        # off diagonally by up to the box corner.
         search_r = int(max(15, fwhm_px * 3))
-        max_shift = float(search_r)
+        max_shift = math.inf
     peak_threshold = 5.0 * bkg_std   # a real source must rise this far above sky
 
     raw_positions = [(tx, ty)] + [(cs["x_px"], cs["y_px"]) for cs in comp_in_field]
