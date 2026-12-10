@@ -77,8 +77,17 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
                     help="stop after this many seconds (0: run until Ctrl-C)")
 
 
-def build_servers(args) -> list:
-    lon = midnight_longitude() if str(args.lon) == "midnight" else float(args.lon)
+def resolve_longitude(value) -> float:
+    return midnight_longitude() if str(value) == "midnight" else float(value)
+
+
+def build_servers(args, comparison_files: Optional[list] = None) -> list:
+    """One ObservatoryServer per instance, faults applied, not yet started.
+
+    ``comparison_files`` (one path per instance) overrides the numbered
+    names derived from ``--comparison-file``.
+    """
+    lon = resolve_longitude(args.lon)
     servers = []
     for i in range(args.instances):
         n = i + 1
@@ -86,6 +95,8 @@ def build_servers(args) -> list:
         if cfile and i:
             stem, dot, ext = cfile.rpartition(".")
             cfile = f"{stem}-{n}.{ext}" if dot else f"{cfile}-{n}"
+        if comparison_files is not None:
+            cfile = comparison_files[i]
         model = PROFILES[args.profile].model.replace("ZWO ", "")
         cfg = ObservatoryConfig(
             name=f"{model} (TTN sim {n})" if args.instances > 1 else f"{model} (TTN sim)",
@@ -94,7 +105,9 @@ def build_servers(args) -> list:
             elevation=args.elevation, seed=args.seed,
             slew_rate_deg_s=args.slew_rate, plant_variables=not args.no_plant,
             comparison_file=cfile)
-        srv = ObservatoryServer(cfg, host=args.host, port=args.port + i,
+        # --port 0 means "any free port" for every instance, not 0, 1, 2...
+        port = args.port + i if args.port else 0
+        srv = ObservatoryServer(cfg, host=args.host, port=port,
                                 discovery=args.discovery and i == 0)
         if args.scenario:
             srv.obs.faults.apply_scenario(args.scenario)
