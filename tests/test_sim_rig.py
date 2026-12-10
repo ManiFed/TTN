@@ -206,6 +206,38 @@ def test_rig_refuses_a_busy_node_port(tmp_path):
         assert rig.instances == []          # nothing was started, nothing leaks
 
 
+def test_ctrl_c_while_nodes_boot_stops_everything(tmp_path, monkeypatch):
+    stopped = []
+    monkeypatch.setattr(rig_mod.RigInstance, "start_node", lambda self, *a, **k: None)
+    monkeypatch.setattr(rig_mod.RigInstance, "stop_node",
+                        lambda self, *a, **k: stopped.append(self.n))
+
+    def interrupted(self, timeout):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(rig_mod.Rig, "wait_ready", interrupted)
+    args = _args(tmp_path, "--instances", "2")
+    assert rig_mod.run(args) == 130
+    assert sorted(stopped) == [1, 2]
+    # The simulators were closed too: their ports accept nothing.
+    for d in ("rig1", "rig2"):
+        cfg = yaml.safe_load((tmp_path / d / "config.yaml").read_text())
+        port = cfg["alpaca"]["default_server"]["port"]
+        with pytest.raises(requests.ConnectionError):
+            requests.get(f"http://127.0.0.1:{port}/sim/v1/state", timeout=5)
+
+
+def test_printed_mcp_command_survives_spaces(monkeypatch):
+    import shlex
+    monkeypatch.setattr(rig_mod, "REPO", rig_mod.Path("/Users/me/My Code/TTN"))
+    row = {"mcp": {"env": {"TELESCOPE_MCP_AGENT_BASE": "http://127.0.0.1:5001"},
+                   "command": ["/Applications/Py Thon/bin/python3", "-m",
+                               "telescope_mcp.local_server", "--local"]}}
+    words = shlex.split(rig_mod.mcp_shell_command(row))
+    assert words[:3] == ["cd", "/Users/me/My Code/TTN", "&&"]
+    assert words[4] == "/Applications/Py Thon/bin/python3"
+
+
 # ── The whole flow through a real NodeAgent ───────────────────────────────────
 
 def _needs_node_stack():

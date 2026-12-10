@@ -330,15 +330,17 @@ class Rig:
             a, comparison_files=[str(d / "sim_comparison_stars.json") for d in dirs])
         try:
             self._configure(servers, dirs, ports)
+            if not a.no_node:
+                self.wait_ready(timeout)
         except BaseException:
+            # Includes Ctrl-C while the NodeAgents boot: they run in their
+            # own sessions, so nothing else would stop them.
             started = {id(inst.sim) for inst in self.instances}
             self.stop()
             for srv in servers:
                 if id(srv) not in started:
                     srv._httpd.server_close()   # built but never served
             raise
-        if not a.no_node:
-            self.wait_ready(timeout)
         return self
 
     def _configure(self, servers: list, dirs: list, ports: list) -> None:
@@ -435,6 +437,13 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
                     help="also write an mcpServers JSON file for the rigs here")
 
 
+def mcp_shell_command(row: dict) -> str:
+    """A copy-and-paste shell line that starts one rig's MCP server, quoted
+    so a checkout or Python path with spaces still works."""
+    env = " ".join(f"{k}={shlex.quote(str(v))}" for k, v in row["mcp"]["env"].items())
+    return f"cd {shlex.quote(str(REPO))} && {env} {shlex.join(row['mcp']['command'])}"
+
+
 def _print_human(rig: Rig) -> None:
     rows = rig.describe()
     first = rig.instances[0].sim
@@ -448,8 +457,7 @@ def _print_human(rig: Rig) -> None:
             print(f"    NodeAgent   {row['node_agent']}  (log: {row['workdir']}/node.out)")
         else:
             print(f"    NodeAgent   not started; config in {row['workdir']}/config.yaml")
-        env = " ".join(f"{k}={v}" for k, v in row["mcp"]["env"].items())
-        print(f"    MCP server  cd {REPO} && {env} {' '.join(row['mcp']['command'])}")
+        print(f"    MCP server  {mcp_shell_command(row)}")
         print(f"    truth       {row['ground_truth']}")
     print("\nAAVSO submission is a dry run and the cloud is off on every rig.")
     print("Ctrl-C to stop.", flush=True)
@@ -465,6 +473,17 @@ def run(args) -> int:
     except RuntimeError as exc:
         print(f"[sim rig] {exc}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        return 130          # start() has already stopped what it started
+    try:
+        return _serve(rig, args)
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        rig.stop()
+
+
+def _serve(rig: Rig, args) -> int:
     if args.mcp_config:
         Path(args.mcp_config).write_text(json.dumps(rig.mcp_config(), indent=2))
     if args.json:
@@ -487,7 +506,6 @@ def run(args) -> int:
                   file=sys.stderr)
             break
         stop.wait(1.0)
-    rig.stop()
     return 0
 
 
