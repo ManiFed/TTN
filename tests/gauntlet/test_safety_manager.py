@@ -210,6 +210,35 @@ class DisconnectParkTest(unittest.TestCase):
         self.assertTrue(tel.device_connected)
         self.assertEqual(status["reason"], "")
 
+    def test_stop_after_live_heartbeat_recovery_parks_again(self):
+        """A recovered unreachable stop must not swallow the next stop."""
+        tel = FakeTelescope()
+        mgr = _mgr(tel)
+        mgr.emergency_park("telescope unreachable for 606s (timeout=600s)")
+        tel.device_connected = True
+        tel.at_park = False
+
+        mgr._run_connection_check()      # live heartbeat clears the latch
+        self.assertTrue(mgr.is_safe())
+
+        mgr.emergency_park("high wind")
+        self.assertFalse(mgr.is_safe())
+        self.assertEqual(mgr.status()["reason"], "high wind")
+        self.assertEqual(tel.park_calls, 2)
+
+    def test_stop_after_reconnect_recovery_parks_again(self):
+        tel = FakeTelescope()
+        mgr = _mgr(tel)
+        mgr.emergency_park("telescope unreachable for 606s (timeout=600s)")
+        tel.reconnectable = True
+
+        mgr._run_connection_check()      # reconnect clears the latch
+        self.assertTrue(mgr.is_safe())
+
+        mgr.emergency_park("dawn — sun 5.0° > threshold -6.0° (civil)")
+        self.assertFalse(mgr.is_safe())
+        self.assertEqual(tel.park_calls, 2)
+
     def test_live_heartbeat_does_not_clear_other_safety_latches(self):
         tel = FakeTelescope()
         mgr = _mgr(tel)

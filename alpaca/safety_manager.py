@@ -503,6 +503,7 @@ class SafetyManager:
                 if stale_latch:
                     self._safe = True
                     self._parked = False
+                    self._park_latched = False
                     self._reason = ""
             self._sync_parked_from_mount()
             if was_lost:
@@ -526,6 +527,7 @@ class SafetyManager:
                 if stale_latch:
                     self._safe = True
                     self._parked = False
+                    self._park_latched = False
                     self._reason = ""
             self._sync_parked_from_mount()
             if stale_latch:
