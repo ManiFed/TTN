@@ -57,7 +57,7 @@ _SOFTWARE_ID = "The Telescope Net Node v1"
 
 # ── Preflight (gate research nights before they burn clear sky) ────────────────
 
-def preflight(config: dict) -> dict:
+def preflight(config: dict, *, cloud_connected: bool = False) -> dict:
     """
     Whether AAVSO submission is configured for a real research night.
 
@@ -73,6 +73,10 @@ def preflight(config: dict) -> dict:
     a browser cookie (``aavso.session_cookie``) is as good as a username and
     password: the WebObs 2.0 route the network uses is cookie-only.
     ``dry_run`` and ``observer_code`` are always required for AAVSO-aimed runs.
+
+    ``cloud_connected`` is whether this process still has a live cloud link.
+    Turning ``cloud.enabled`` off in config.yaml takes effect at restart, so
+    a node can have it off in the file and still be uploading.
     """
     aavso_cfg = config.get("aavso") or {}
     if not isinstance(aavso_cfg, dict):
@@ -93,23 +97,37 @@ def preflight(config: dict) -> dict:
     # can never make a real night submit, and only with the cloud off: the
     # node's dry_run doesn't reach the cloud's upload and batch path, so a
     # cloud-connected rehearsal could put its measurements in a live batch.
-    rehearsal = (bool(aavso_cfg.get("rehearsal", False)) and dry_run
-                 and not cloud_enabled)
+    # The live link counts too: switching the cloud off in config.yaml
+    # leaves a running cloud link uploading until NodeAgent restarts.
+    rehearsal_asked = bool(aavso_cfg.get("rehearsal", False)) and dry_run
+    rehearsal = rehearsal_asked and not cloud_enabled and not cloud_connected
 
     problems: list[str] = []
     if dry_run and not rehearsal:
-        problems.append("aavso.dry_run: true")
+        if rehearsal_asked and not cloud_enabled:
+            problems.append("cloud still connected (restart NodeAgent)")
+        else:
+            problems.append("aavso.dry_run: true")
     if not observer_code:
         problems.append("aavso.observer_code")
     if submit_from_node and not signed_in:
         problems.append("aavso.username/password")
 
-    how = (
-        "Set aavso.observer_code to your AAVSO OBSCODE, set aavso.username and "
-        "aavso.password (or export AAVSO_USERNAME / AAVSO_PASSWORD) or export "
-        "AAVSO_SESSION_COOKIE from a signed-in browser, and set "
-        "aavso.dry_run: false in config.yaml — then accept or start again."
-    )
+    if rehearsal_asked and not cloud_enabled:
+        # Never tell a rehearsal to turn dry_run off: with credentials set,
+        # that would make its next run a live submission.
+        how = (
+            "For a rehearsal, keep aavso.dry_run: true and cloud.enabled: false, "
+            "set aavso.observer_code, and restart NodeAgent if the cloud was "
+            "on — then accept or start again."
+        )
+    else:
+        how = (
+            "Set aavso.observer_code to your AAVSO OBSCODE, set aavso.username and "
+            "aavso.password (or export AAVSO_USERNAME / AAVSO_PASSWORD) or export "
+            "AAVSO_SESSION_COOKIE from a signed-in browser, and set "
+            "aavso.dry_run: false in config.yaml — then accept or start again."
+        )
     if problems:
         named = "; ".join(problems)
         message = f"AAVSO research blocked — {named}. {how}"

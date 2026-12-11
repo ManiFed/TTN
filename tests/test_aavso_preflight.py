@@ -79,6 +79,27 @@ def test_rehearsal_is_refused_with_the_cloud_on():
     assert "aavso.dry_run: true" in pf["problems"]
 
 
+def test_rehearsal_is_refused_while_a_cloud_link_is_still_live():
+    """cloud.enabled off in config.yaml takes effect at restart; until then
+    the running cloud link still uploads measurements."""
+    cfg = _cfg(dry_run=True, rehearsal=True, username="", password="",
+               submit_from_node=False)
+    cfg["cloud"] = {"enabled": False}
+    pf = preflight(cfg, cloud_connected=True)
+    assert pf["rehearsal"] is False and pf["ok"] is False
+    assert pf["problems"] == ["cloud still connected (restart NodeAgent)"]
+    assert "restart NodeAgent" in pf["message"]
+    assert preflight(cfg, cloud_connected=False)["rehearsal"] is True
+
+
+def test_blocked_rehearsal_is_never_told_to_turn_dry_run_off():
+    """With credentials set, dry_run: false would make the next run live."""
+    pf = preflight(_cfg(dry_run=True, rehearsal=True, observer_code=""))
+    assert pf["ok"] is False
+    assert "dry_run: false" not in pf["message"]
+    assert "keep aavso.dry_run: true" in pf["message"]
+
+
 def test_rehearsal_without_dry_run_is_an_ordinary_night():
     """rehearsal alone can't turn a real night into one that skips checks or
     one that silently stops submitting."""
@@ -345,3 +366,21 @@ class ScheduleAavsoPreflightTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_node_passes_its_live_cloud_link_to_preflight():
+    from unittest.mock import patch
+
+    import src.dashboard as dash
+
+    cfg = _cfg(dry_run=True, rehearsal=True, username="", password="",
+               submit_from_node=False)
+    cfg["cloud"] = {"enabled": False}
+    with patch.object(dash, "_load_config", return_value=cfg), \
+            patch.object(dash, "_cloud", object()):
+        body = dash.app.test_client().get("/api/aavso").get_json()
+    assert body["rehearsal"] is False and body["ok"] is False
+    with patch.object(dash, "_load_config", return_value=cfg), \
+            patch.object(dash, "_cloud", None):
+        body = dash.app.test_client().get("/api/aavso").get_json()
+    assert body["rehearsal"] is True

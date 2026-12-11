@@ -7056,7 +7056,7 @@ def api_aavso():
     with _state_lock:
         snap = dict(_state["aavso"])
     try:
-        snap.update(_aavso_preflight(_load_config()))
+        snap.update(_aavso_preflight(_load_config(), cloud_connected=_cloud is not None))
     except Exception as exc:
         logger.warning("AAVSO preflight failed while serving /api/aavso: %s", exc)
         snap.setdefault("ok", False)
@@ -8565,7 +8565,7 @@ def _aavso_research_block_reason(source: str = "manual") -> Optional[str]:
     if source == "interrupt":
         return None
     try:
-        pf = _aavso_preflight(_load_config())
+        pf = _aavso_preflight(_load_config(), cloud_connected=_cloud is not None)
     except Exception as exc:
         logger.error("AAVSO preflight raised — refusing schedule: %s", exc)
         return ("AAVSO research blocked — could not read aavso config. "
