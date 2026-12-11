@@ -257,6 +257,11 @@ class Telescope:
         not change — the command was not acted on (issue #265).
         """
         start_ra, start_dec = self.ra(), self.dec()
+        start_time = time.monotonic()
+        try:
+            tracking = self.is_tracking()
+        except Exception:
+            tracking = False
         logger.info("Current position  RA=%.4f h  Dec=%.4f °", start_ra, start_dec)
         logger.info("Slewing to        RA=%.4f h  Dec=%.4f °", ra, dec)
 
@@ -264,23 +269,41 @@ class Telescope:
 
         # Some drivers return from the async PUT before the mount has begun
         # moving, so is_slewing() may read False for a brief window right after
-        # the command is accepted.  Wait up to 5 s for slewing to go True first;
-        # if it never does the mount either didn't move or was already there.
+        # the command is accepted. Wait up to 5 s for slewing to go True first.
         slew_started = self._c.wait_for_either(
             lambda: self.is_slewing(), timeout=5, label="slew start"
         )
         if not slew_started:
             end_ra, end_dec = self.ra(), self.dec()
-            moved = (abs(end_ra - start_ra) > 0.001          # 0.001 h ≈ 54″
-                     or abs(end_dec - start_dec) > 0.01)     # 0.01° ≈ 36″
+            elapsed = max(0.0, time.monotonic() - start_time)
+            # An already-reached destination (or a completed fast slew) is
+            # success even when the driver never raises Slewing=True.
+            ra_to_target = ((end_ra - ra + 12.0) % 24.0) - 12.0
+            target_error_deg = math.hypot(
+                ra_to_target * 15.0 * math.cos(math.radians(end_dec)),
+                end_dec - dec,
+            )
+            at_target = target_error_deg <= 0.03  # 1.8 arcmin
+
+            ra_motion = ((end_ra - start_ra + 12.0) % 24.0) - 12.0
+            motion_deg = math.hypot(
+                ra_motion * 15.0 * math.cos(math.radians((start_dec + end_dec) / 2.0)),
+                end_dec - start_dec,
+            )
+            # With tracking off, a stationary mount can show up to one
+            # sidereal-rate of apparent sky drift in reported coordinates.
+            drift_deg = 15.041 / 3600.0 * elapsed if not tracking else 0.0
+            moved = motion_deg > drift_deg + 0.01  # plus 36 arcsec tolerance
+            succeeded = at_target or moved
             logger.warning(
                 "Mount never reported Slewing=True — %s. "
                 "Commanded RA=%.4f h Dec=%.4f °; position after command: "
                 "RA=%.4f h  Dec=%.4f °",
-                "it moved anyway" if moved else "it did not move",
+                "it reached the target" if at_target else
+                "it moved beyond expected sky drift" if moved else "it did not move",
                 ra, dec, end_ra, end_dec,
             )
-            return moved
+            return succeeded
 
         self._c.wait_for(lambda: not self.is_slewing(), timeout=120, label="slew complete")
         end_ra, end_dec = self.ra(), self.dec()
