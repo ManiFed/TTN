@@ -242,23 +242,37 @@ class AgentClient:
                      f"failed before it was answered.")
         else:
             state = (f"A read of {self.PROBE_PATH} on a new connection also "
-                     f"failed ({answer}), so this chat cannot reach the node "
-                     f"software at all.")
+                     f"failed ({answer}), so this chat cannot confirm the node "
+                     f"software is reachable.")
         return (f"Could not reach the node software at {self.base} ({path}): "
                 f"{_reason(exc)}. {state} The command may still have arrived — "
                 f"check node_status and where the telescope is pointing before "
                 f"you send it again.")
 
     def _probe(self) -> str | None:
-        """Read PROBE_PATH on a fresh connection. None means the node answered."""
+        """Read PROBE_PATH on a fresh connection. None means the node answered.
+
+        Only a 2xx counts as the node answering. Any other status might be a
+        proxy or something else in between, and saying "the node is running"
+        on the strength of a gateway's 502 would send the member to the wrong
+        cause, which is the mistake this whole report exists to avoid.
+        """
         self._drop_session()
         try:
-            self._session.get(f"{self.base}{self.PROBE_PATH}", timeout=5.0)
+            resp = self._session.get(f"{self.base}{self.PROBE_PATH}", timeout=5.0)
         except requests.Timeout:
             return "no answer within 5s"
         except requests.RequestException as exc:
             return _reason(exc)
-        return None
+        if 200 <= resp.status_code < 300:
+            return None
+        reason = ""
+        try:
+            reason = str(json.loads(resp.text or "{}").get("error") or "")
+        except (ValueError, AttributeError):
+            reason = " ".join((resp.text or "").split())[:120]
+        detail = f": {reason}" if reason else ""
+        return f"HTTP {resp.status_code}{detail}"
 
     def _drop_session(self) -> None:
         """Close the pool that just failed, so the next call starts clean."""

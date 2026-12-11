@@ -127,12 +127,28 @@ class TransportTest(_ScriptedClient):
                       "the OS reason is the only evidence of why it failed")
         self.assertIn("/api/status", text,
                       "the probe result must be in the message, or it is a guess")
-        self.assertIn("cannot reach the node software at all", text)
+        self.assertIn("cannot confirm the node software is reachable", text)
 
     def test_the_read_probe_failing_says_the_node_is_down_not_busy(self):
         agent = self.make([refused()], [requests.Timeout("slow")])
         exc = self.failed(agent, lambda a: a.get("/api/status"))
         self.assertIn("no answer within 5s", exc.message)
+
+    def test_a_probe_answered_with_an_error_does_not_report_a_healthy_node(self):
+        """A gateway's 502 means the node is not confirmed up, not that it is."""
+        for script, expected in (
+                ([_Response(502, "<html><h1>Bad gateway</h1></html>")], "HTTP 502"),
+                ([_Response(503, '{"error": "node is starting"}')],
+                 "HTTP 503: node is starting")):
+            agent = self.make([refused()], script)
+            exc = self.failed(agent, lambda a: a.post("/api/slew",
+                                                      {"ra": 5.5, "dec": 22.0}))
+            text = exc.message
+            self.assertIn(expected, text)
+            self.assertNotIn("answers now", text,
+                             "an error page is not the node answering")
+            self.assertNotIn("node is running", text)
+            self.assertIn("cannot confirm the node software is reachable", text)
 
     def test_a_node_that_answers_reads_is_reported_as_running(self):
         """The #267 case: the write fails while the node is up and answering."""
