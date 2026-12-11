@@ -3276,6 +3276,13 @@ def _center_run_body(
     )
     radius   = float(phot.get("astap_search_radius", 10))
 
+    # Centering commands gotos to this target, so it becomes the pointing a
+    # later manual expose guards. Without this the expose kept the previous
+    # /api/slew target, saw the mount "leave" it at once and reslewed back
+    # there, taking frames named for this target on the old field.
+    _remember_commanded_slew(target_ra_deg / 15.0, target_dec_deg,
+                             label="center")
+
     def _cancelled() -> bool:
         with _center_lock:
             return _center_state["cancelled"]
@@ -6113,6 +6120,7 @@ def api_nudge():
     try:
         with _device_lock:
             _tel.begin_slew(new_ra, new_dec)
+        _remember_commanded_slew(new_ra, new_dec, label="nudge")
     except Exception as exc:
         logger.error("Nudge slew failed: %s", exc)
         logger.exception("Nudge slew failed")
@@ -6141,6 +6149,10 @@ def api_move_axis():
         with _device_lock:
             _tel.move_axis(0, ra_rate)
             _tel.move_axis(1, dec_rate)
+        # A hand-driven move has no target to return to, so drop the old one;
+        # the next manual expose then guards wherever the mount ends up.
+        with _state_lock:
+            _state["last_commanded_slew"] = None
         return jsonify({"ok": True})
     except Exception as exc:
         logger.error("MoveAxis failed: %s", exc)
