@@ -715,15 +715,37 @@ def _camera_unreachable_exc(exc: BaseException) -> bool:
     return any(n in text for n in needles)
 
 
-def _remember_commanded_slew(ra_h: float, dec_deg: float, *, label: str = "") -> None:
-    """Persist the last operator/schedule commanded RA/Dec for mid-expose gates."""
+def _remember_commanded_slew(ra_h: float, dec_deg: float, *, label: str = "",
+                             sky_ra_h: Optional[float] = None,
+                             sky_dec_deg: Optional[float] = None) -> None:
+    """Persist the last operator/schedule commanded RA/Dec for mid-expose gates.
+
+    ``ra``/``dec`` are mount coordinates (what the guard compares with).
+    ``sky_ra``/``sky_dec`` are the celestial target when it differs, e.g.
+    after an offset-corrected centering; FITS headers and photometry use it.
+    """
+    entry = {
+        "ra": float(ra_h),
+        "dec": float(dec_deg),
+        "label": str(label or ""),
+        "ts": time.time(),
+    }
+    if sky_ra_h is not None and sky_dec_deg is not None:
+        entry["sky_ra"] = float(sky_ra_h)
+        entry["sky_dec"] = float(sky_dec_deg)
     with _state_lock:
-        _state["last_commanded_slew"] = {
-            "ra": float(ra_h),
-            "dec": float(dec_deg),
-            "label": str(label or ""),
-            "ts": time.time(),
-        }
+        _state["last_commanded_slew"] = entry
+
+
+def _commanded_sky_radec() -> tuple:
+    """Celestial (ra_h, dec_deg) of the last commanded pointing, or (None, None)."""
+    with _state_lock:
+        last = _state.get("last_commanded_slew") or {}
+        ra = last.get("sky_ra", last.get("ra"))
+        dec = last.get("sky_dec", last.get("dec"))
+    if ra is None or dec is None:
+        return None, None
+    return float(ra), float(dec)
 
 
 
@@ -3335,7 +3357,10 @@ def _center_run_body(
             },
             after_call={
                 "slew_to_coordinates": lambda ra_h, dec, *a, **k:
-                    _remember_commanded_slew(ra_h, dec, label="center"),
+                    _remember_commanded_slew(
+                        ra_h, dec, label="center",
+                        sky_ra_h=target_ra_deg / 15.0,
+                        sky_dec_deg=target_dec_deg),
             })
         result = center_on_target_device(
             mount, _LockedDeviceProxy(_cam),
@@ -6234,6 +6259,13 @@ def api_expose():
     # human to run node_abort_exposure + node_schedule_abort and restart the
     # process before the camera became usable again (issue #95).  Detect that
     # case here and reclaim the lock instead of rejecting the request.
+    # Auto-centering moves the mount and uses the camera; an expose started
+    # now would capture an intermediate pointing as its guard.
+    with _center_lock:
+        if _center_state.get("running"):
+            return jsonify({"error": "Auto-centering in progress — expose "
+                                     "once it finishes"}), 409
+
     stale_reclaim = False
     with _state_lock:
         if _state["camera"]["exposing"]:
@@ -7524,7 +7556,8 @@ def _export_live_stack_science(
         cards.setdefault("SATURATE", full_scale)
     if target_name:
         cards.setdefault("OBJECT", str(target_name)[:68])
-    cmd_ra, cmd_dec = _commanded_slew_radec()
+    # The sky target, not the mount's offset-corrected coordinates.
+    cmd_ra, cmd_dec = _commanded_sky_radec()
     if cmd_ra is not None and cmd_dec is not None:
         cards.setdefault("RA", round(float(cmd_ra) * 15.0, 6))
         cards.setdefault("DEC", round(float(cmd_dec), 6))

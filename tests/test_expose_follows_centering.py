@@ -142,3 +142,24 @@ def test_move_axis_forgets_the_old_target_even_if_one_axis_fails():
                         json={"ra_rate": 0.5, "dec_rate": 0.5})
     assert r.status_code == 500
     assert dash._commanded_slew_radec() == (None, None)
+
+
+def test_offset_centering_keeps_the_sky_target_for_fits_and_photometry():
+    sky = (109.32363 / 15.0, -3.5)
+    _run(_centering([sky, (sky[0], -5.5)]))
+    assert dash._commanded_slew_radec() == (sky[0], -5.5)   # guard: mount
+    ra_h, dec = dash._commanded_sky_radec()                  # headers: sky
+    assert abs(ra_h - sky[0]) < 1e-9 and dec == -3.5
+
+
+def test_expose_is_refused_while_centering_runs():
+    with dash._center_lock:
+        dash._center_state["running"] = True
+    try:
+        with patch.object(dash, "_cam", SimpleNamespace()):
+            r = dash.app.test_client().post("/api/camera/expose",
+                                            json={"duration": 2})
+    finally:
+        with dash._center_lock:
+            dash._center_state["running"] = False
+    assert r.status_code == 409

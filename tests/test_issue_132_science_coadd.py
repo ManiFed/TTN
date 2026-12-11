@@ -68,7 +68,7 @@ class StackExportApiContractTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             with patch.object(dash, "_fits_export_dir", return_value=td), \
                  patch.object(dash, "_fits_export_night_utc", return_value="2026-09-17"), \
-                 patch.object(dash, "_commanded_slew_radec", return_value=(21.71, 43.58)), \
+                 patch.object(dash, "_commanded_sky_radec", return_value=(21.71, 43.58)), \
                  patch.object(dash, "_enqueue_photometry",
                               side_effect=lambda *a, **k: enqueued.append((a, k))):
                 path = dash._export_live_stack_science(
