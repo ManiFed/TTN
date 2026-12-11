@@ -205,9 +205,6 @@ def center_on_target(
     last_error: Optional[float] = None
     last_solve_error: Optional[str] = None
     synced = False
-    # Set when the mount refused the sync: the big solved miss is then real
-    # and is corrected in full rather than in clamped steps (issue #148).
-    sync_refused = False
     # Secant (Broyden) model of where the mount really points near the
     # target, solved ~= prev_solved + jac @ (commanded - prev_commanded).
     # It starts as "a constant offset" (identity) and learns how the error
@@ -328,7 +325,6 @@ def center_on_target(
                 prev_pair = None
                 continue
             except Exception as exc:
-                sync_refused = True
                 logger.warning("Mount sync failed (%s) — correcting by offset", exc)
 
         # Apply correction in commanded-space: command_next = command + step,
@@ -348,7 +344,7 @@ def center_on_target(
             jac = [[1.0, 0.0], [0.0, 1.0]]    # a bad solve taught it nonsense
         else:
             d_ra, d_dec = step
-        if not sync_refused:
+        if error <= max_correction_deg * 60.0:
             d_ra = _clamp(d_ra, -max_correction_deg, max_correction_deg)
             d_dec = _clamp(d_dec, -max_correction_deg, max_correction_deg)
         commanded_ra = (commanded_ra + d_ra) % 360.0
