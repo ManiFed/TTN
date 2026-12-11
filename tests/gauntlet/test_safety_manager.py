@@ -212,6 +212,39 @@ class DisconnectParkTest(unittest.TestCase):
         self.assertTrue(tel.device_connected)
         self.assertEqual(status["reason"], "")
 
+    def test_stop_after_heartbeat_recovery_parks_again(self):
+        """Review #279: recovery must rearm the park latch for the next stop."""
+        tel = FakeTelescope()
+        mgr = _mgr(tel)
+        mgr.emergency_park("telescope unreachable for 606s (timeout=600s)")
+        tel.device_connected = True
+        mgr._run_connection_check()          # heartbeat recovery clears the stop
+        self.assertTrue(mgr.is_safe())
+        self.assertFalse(mgr.status()["park_attempted"])
+
+        with patch("alpaca.safety_manager._solar_elevation", return_value=+5.0):
+            mgr._run_dawn_check()            # next stop must not be swallowed
+
+        self.assertFalse(mgr.is_safe())
+        self.assertEqual(tel.park_calls, 2)
+        self.assertTrue(mgr.status()["park_attempted"])
+
+    def test_stop_after_reconnect_recovery_parks_again(self):
+        tel = FakeTelescope()
+        mgr = _mgr(tel)
+        mgr.emergency_park("telescope unreachable for 606s (timeout=600s)")
+        tel.reachable = False
+        tel.reconnectable = True
+        mgr._run_connection_check()          # reconnect recovery clears the stop
+        self.assertTrue(mgr.is_safe())
+        self.assertFalse(mgr.status()["park_attempted"])
+
+        mgr.emergency_park("high wind")      # next stop must not be swallowed
+
+        self.assertFalse(mgr.is_safe())
+        self.assertEqual(tel.park_calls, 2)
+        self.assertIn("high wind", mgr.status()["reason"])
+
     def test_live_heartbeat_does_not_clear_other_safety_latches(self):
         tel = FakeTelescope()
         mgr = _mgr(tel)

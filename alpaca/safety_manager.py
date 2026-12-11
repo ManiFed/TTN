@@ -499,6 +499,8 @@ class SafetyManager:
                 if stale_latch:
                     self._safe = True
                     self._parked = False
+                    self._park_attempted = False
+                    self._park_result = None
                     self._reason = ""
             if was_lost:
                 logger.info("SafetyManager: telescope connection restored")
@@ -521,6 +523,8 @@ class SafetyManager:
                 if stale_latch:
                     self._safe = True
                     self._parked = False
+                    self._park_attempted = False
+                    self._park_result = None
                     self._reason = ""
             if stale_latch:
                 logger.warning(
