@@ -123,7 +123,7 @@ class CloudClient:
         except requests.RequestException as exc:
             raise ApiError(0, f"Could not reach the cloud API: {exc}")
         try:
-            return _decode(resp)
+            return _decode(resp, "The cloud API")
         except ApiError as exc:
             # Admin endpoints 401 for a missing/wrong X-Admin-Key even when
             # the member bearer is still valid. Only a non-admin 401 means
@@ -180,14 +180,30 @@ class AgentClient:
     Every request names this client in X-Telescope-Client, so the node gives
     the scope to one agent at a time; a command refused because another agent
     holds the lock comes back as an ApiError (status 423) that names it.
+
+    "Could not reach the node" is a claim about this process, not about the
+    telescope. Issue #267 was a night where every slew failed with that
+    sentence while reads answered and the node log showed nothing, so a
+    transport failure now carries the OS-level reason, says whether
+    /api/status answers on a fresh connection, and throws away the connection
+    pool that just failed. A command the node refused is reported as a
+    refusal, with the HTTP status and body, because that is a different fault
+    with a different fix.
     """
+
+    #: A read that proves the node software is listening. Always allowed.
+    PROBE_PATH = "/api/status"
 
     def __init__(self, base: str | None = None, client_id: str | None = None):
         self.base = (base or os.environ.get("TELESCOPE_MCP_AGENT_BASE")
                      or DEFAULT_AGENT_BASE).rstrip("/")
         self.client_id = (client_id or default_client_id()).strip()
-        self._session = requests.Session()
-        self._session.headers[CLIENT_HEADER] = self.client_id
+        self._session = self._new_session()
+
+    def _new_session(self) -> requests.Session:
+        session = requests.Session()
+        session.headers[CLIENT_HEADER] = self.client_id
+        return session
 
     def _request(self, method: str, path: str, *, body: Optional[dict] = None,
                  params: Optional[dict] = None, timeout: float = 8.0) -> Any:
@@ -202,15 +218,55 @@ class AgentClient:
             )
         except requests.Timeout:
             raise ApiError(504, (
-                f"The node software on this computer did not respond in time "
-                f"({path}). It may still be starting up — try again in a moment."
+                f"The node software on this computer did not answer within "
+                f"{timeout:.0f}s ({path}). A long command such as a slew or an "
+                f"exposure can still be running on the node — check "
+                f"node_status before you send it again."
             ))
-        except requests.RequestException:
-            raise ApiError(0, (
-                f"Could not reach the node software on this computer ({path}). "
-                f"Make sure it is running, then try again."
-            ))
-        return _decode(resp)
+        except requests.RequestException as exc:
+            raise ApiError(0, self._unreachable(path, exc))
+        return _decode(resp, "The node software")
+
+    def _unreachable(self, path: str, exc: Exception) -> str:
+        """Say which side failed, and what to check, without guessing.
+
+        A connection error only says this MCP process got no answer. It does
+        not say whether the node is down, refused the connection, or took the
+        command and lost the reply. A status read tells those apart, and it runs
+        on a new connection, which also drops the pool entry that just failed.
+        """
+        answer = self._probe()
+        if answer is None:
+            state = (f"A read of {self.PROBE_PATH} on a new connection answers "
+                     f"now, so the node is running; this command's own request "
+                     f"failed before it was answered.")
+        else:
+            state = (f"A read of {self.PROBE_PATH} on a new connection also "
+                     f"failed ({answer}), so this chat cannot reach the node "
+                     f"software at all.")
+        return (f"Could not reach the node software at {self.base} ({path}): "
+                f"{_reason(exc)}. {state} The command may still have arrived — "
+                f"check node_status and where the telescope is pointing before "
+                f"you send it again.")
+
+    def _probe(self) -> str | None:
+        """Read PROBE_PATH on a fresh connection. None means the node answered."""
+        self._drop_session()
+        try:
+            self._session.get(f"{self.base}{self.PROBE_PATH}", timeout=5.0)
+        except requests.Timeout:
+            return "no answer within 5s"
+        except requests.RequestException as exc:
+            return _reason(exc)
+        return None
+
+    def _drop_session(self) -> None:
+        """Close the pool that just failed, so the next call starts clean."""
+        try:
+            self._session.close()
+        except Exception:
+            pass
+        self._session = self._new_session()
 
     def get(self, path: str, params: dict | None = None, timeout: float = 8.0) -> Any:
         return self._request("GET", path, params=params, timeout=timeout)
@@ -233,8 +289,10 @@ class AgentClient:
             resp = self._session.get(url, timeout=timeout)
         except requests.Timeout:
             raise ApiError(504, f"The node did not send the image in time ({path}).")
-        except requests.RequestException:
-            raise ApiError(0, f"Could not reach the node software ({path}).")
+        except requests.RequestException as exc:
+            # Same transport, same report as every other tool: an image read
+            # and a slew must not fail with two different stories (#267).
+            raise ApiError(0, self._unreachable(path, exc))
         if resp.status_code == 404:
             reason = "Not available yet."
             try:
@@ -243,12 +301,41 @@ class AgentClient:
                 pass
             raise ApiError(404, reason)
         if not (200 <= resp.status_code < 300):
-            raise ApiError(resp.status_code, f"Request failed ({resp.status_code}).")
+            raise ApiError(resp.status_code, (
+                f"The node software refused the image request "
+                f"(HTTP {resp.status_code})."
+            ))
         return resp.content, resp.headers.get("Content-Type", "image/png")
 
 
-def _decode(resp) -> Any:
-    """Turn a response into JSON, or into an ApiError carrying a readable reason."""
+def _reason(exc: BaseException) -> str:
+    """The innermost reason a request failed, without urllib3's object addresses.
+
+    requests wraps the useful line several layers down, e.g.
+    ConnectionError(MaxRetryError(NewConnectionError("Failed to establish a
+    new connection: [Errno 61] Connection refused"))). Read that sentence, not
+    the wrapper, because it is the one that says which side said no.
+    """
+    cause = exc
+    for _ in range(6):
+        nested = getattr(cause, "reason", None)
+        if not isinstance(nested, BaseException):
+            first = cause.args[0] if cause.args else None
+            nested = first if isinstance(first, BaseException) else None
+        if nested is None or nested is cause:
+            break
+        cause = nested
+    text = " ".join(str(cause).split()) or cause.__class__.__name__
+    return text
+
+
+def _decode(resp, peer: str = "The server") -> Any:
+    """Turn a response into JSON, or into an ApiError carrying a readable reason.
+
+    A refusal keeps the HTTP status and the body the far end sent, because
+    that text is what says who said no and why. Dropping it, as this did
+    before issue #267, left "Request failed" and no evidence.
+    """
     text = resp.text or ""
     try:
         payload = json.loads(text) if text.strip() else {}
@@ -257,10 +344,17 @@ def _decode(resp) -> Any:
             raise ApiError(resp.status_code, "Unexpected response from server.")
         payload = {}
     if not (200 <= resp.status_code < 300):
-        message = ""
+        reason = ""
         if isinstance(payload, dict):
-            message = str(payload.get("error") or "")
-        raise ApiError(resp.status_code, message or f"Request failed ({resp.status_code}).")
+            reason = str(payload.get("error") or "")
+        if not reason:
+            # A proxy error page, or a traceback the node did not wrap: keep
+            # the first line or so rather than replacing it with the status.
+            reason = " ".join(text.split())[:200]
+        detail = f": {reason}" if reason else "."
+        raise ApiError(resp.status_code,
+                       f"{peer} refused the request "
+                       f"(HTTP {resp.status_code}){detail}")
     return payload
 
 
