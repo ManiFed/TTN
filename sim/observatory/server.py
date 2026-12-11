@@ -736,7 +736,12 @@ class ObservatoryServer:
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
             except OSError:
                 pass
-        s.bind((discovery_bind_address(self.host), self.discovery_port))
+        # Binding to every interface ('') is required for an exposed server:
+        # NodeAgent announces itself with a 255.255.255.255 broadcast, which
+        # a socket bound to one LAN address never receives. Only the HTTP API
+        # is pinned to self.host; discovery stays opt-in (--discovery).
+        s.bind((discovery_bind_address(self.host),
+                self.discovery_port))  # lgtm[py/bind-socket-all-network-interfaces]
         s.settimeout(0.5)
         self._udp = s
 
