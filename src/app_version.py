@@ -33,19 +33,47 @@ def bundle_path(executable: Optional[str] = None) -> Optional[Path]:
     return None
 
 
-def bundle_version(app: Path) -> Optional[str]:
+def _info_plist(app: Path) -> dict:
     try:
         with open(app / "Contents" / "Info.plist", "rb") as fh:
-            info = plistlib.load(fh)
+            return plistlib.load(fh)
     except (OSError, plistlib.InvalidFileException, ValueError):
-        return None
-    version = str(info.get("CFBundleShortVersionString") or "").strip()
+        return {}
+
+
+def bundle_version(app: Path) -> Optional[str]:
+    version = str(_info_plist(app).get("CFBundleShortVersionString") or "").strip()
     return version or None
+
+
+def bundle_build(app: Optional[Path]) -> Optional[str]:
+    """CFBundleVersion of the bundle, when it says more than the version."""
+    if app is None:
+        return None
+    return str(_info_plist(app).get("CFBundleVersion") or "").strip() or None
 
 
 def current_version() -> str:
     app = bundle_path()
     return (bundle_version(app) if app else None) or DEV_VERSION
+
+
+def info() -> dict:
+    """Which build of the agent is running, and from where.
+
+    Read from this process rather than from the installed files: after a
+    failed update the process can be an older copy than the files on disk,
+    and that is exactly when someone needs to know which build is live
+    (issue #274).
+    """
+    app = bundle_path()
+    return {
+        "version": current_version(),
+        "build": bundle_build(app),
+        "bundle": str(app) if app else None,
+        "executable": str(Path(sys.executable).resolve()),
+        "frozen": bool(getattr(sys, "frozen", False)),
+    }
 
 
 def parse(version: str) -> Optional[tuple]:
