@@ -7,9 +7,10 @@ the check methods the monitor thread runs, with a programmable telescope.
 
 import time
 import unittest
+from datetime import datetime, timezone
 from unittest.mock import patch
 
-from alpaca.safety_manager import SafetyManager
+from alpaca.safety_manager import SafetyManager, sun_is_rising
 
 
 class FakeTelescope:
@@ -20,6 +21,9 @@ class FakeTelescope:
         self.reconnectable = False
         self.park_calls = 0
         self.park_raises = False
+        # Mirrors Telescope.park(): "parked", or "tracking_stopped" when the
+        # driver has no Park (Seestar).
+        self.park_result = "parked"
         # Mirrors ALPACA Connected: HTTP can succeed while Value=false.
         self.device_connected = True
         self._c = self  # SafetyManager pings via tel._c.ping()
@@ -43,6 +47,7 @@ class FakeTelescope:
         if self.park_raises:
             raise RuntimeError("park command failed")
         self.park_calls += 1
+        return self.park_result
 
 
 def _mgr(tel, **safety_over) -> SafetyManager:
@@ -99,9 +104,44 @@ class DisconnectParkTest(unittest.TestCase):
         tel.park_raises = True
         mgr = _mgr(tel)
         mgr.emergency_park("test failure")
-        self.assertFalse(mgr.is_safe())
-        self.assertTrue(mgr.status()["parked"])  # latched even though park raised
+        status = mgr.status()
+        self.assertFalse(status["safe"])
+        self.assertTrue(status["park_attempted"])   # latched: no retry storm
+        self.assertFalse(status["parked"])           # but the mount never parked
+        self.assertEqual(status["park_state"], "failed")
 
+    def test_parked_false_when_driver_only_stopped_tracking(self):
+        """#273: a Seestar cannot Park, so safety must not claim it did."""
+        tel = FakeTelescope()
+        tel.park_result = "tracking_stopped"
+        mgr = _mgr(tel)
+        mgr.emergency_park("twilight (evening) — sun -4.2° > threshold -6.0° (civil)")
+        status = mgr.status()
+        self.assertFalse(status["safe"])
+        self.assertFalse(status["parked"])           # agrees with the mount
+        self.assertTrue(status["park_attempted"])
+        self.assertEqual(status["park_state"], "tracking_stopped")
+
+    def test_parked_true_when_mount_really_parks(self):
+        tel = FakeTelescope()
+        mgr = _mgr(tel)
+        mgr.emergency_park("twilight (evening)")
+        status = mgr.status()
+        self.assertTrue(status["parked"])
+        self.assertEqual(status["park_state"], "parked")
+
+    def test_failed_park_can_be_retried_after_dusk_clear(self):
+        tel = FakeTelescope()
+        tel.park_result = "tracking_stopped"
+        mgr = _mgr(tel)
+        mgr.emergency_park("twilight (evening)")
+        with patch("alpaca.safety_manager._solar_elevation", return_value=-25.0):
+            mgr._run_dawn_clear()
+        self.assertTrue(mgr.is_safe())
+        # A new stop on the next evening must park again, not be swallowed by
+        # the previous attempt latch.
+        mgr.emergency_park("twilight (evening)")
+        self.assertEqual(tel.park_calls, 2)
     def test_emergency_park_is_idempotent(self):
         tel = FakeTelescope()
         mgr = _mgr(tel)
@@ -188,11 +228,45 @@ class DawnParkTest(unittest.TestCase):
     def test_sun_above_threshold_parks(self):
         tel = FakeTelescope()
         mgr = _mgr(tel)
-        with patch("alpaca.safety_manager._solar_elevation", return_value=+5.0):
+        with patch("alpaca.safety_manager._solar_elevation", return_value=+5.0), \
+                patch("alpaca.safety_manager.sun_is_rising", return_value=True):
             mgr._run_dawn_check()
         self.assertFalse(mgr.is_safe())
         self.assertTrue(mgr.status()["reason"].startswith("dawn"))
         self.assertEqual(tel.park_calls, 1)
+
+    def test_evening_label_when_sun_is_falling(self):
+        """#273: an evening stop must read "twilight (evening)", not "dawn"."""
+        tel = FakeTelescope()
+        mgr = _mgr(tel)
+        with patch("alpaca.safety_manager._solar_elevation", return_value=-4.2), \
+                patch("alpaca.safety_manager.sun_is_rising", return_value=False):
+            mgr._run_dawn_check()
+        reason = mgr.status()["reason"]
+        self.assertFalse(mgr.is_safe())
+        self.assertTrue(reason.startswith("twilight (evening)"), reason)
+        self.assertIn("-4.2", reason)
+        self.assertEqual(tel.park_calls, 1)
+
+    def test_evening_label_still_autoclears_at_dusk(self):
+        tel = FakeTelescope()
+        mgr = _mgr(tel)
+        with patch("alpaca.safety_manager._solar_elevation", return_value=-4.2), \
+                patch("alpaca.safety_manager.sun_is_rising", return_value=False):
+            mgr._run_dawn_check()
+        self.assertFalse(mgr.is_safe())
+        with patch("alpaca.safety_manager._solar_elevation", return_value=-6.75):
+            mgr._run_dawn_clear()
+        self.assertTrue(mgr.is_safe())
+        self.assertEqual(mgr.status()["reason"], "")
+
+    def test_sun_is_rising_tracks_the_real_sun(self):
+        """Real NOAA math: descending in the evening, climbing in the morning."""
+        austin = (30.27, -97.74)
+        evening = datetime(2026, 12, 11, 0, 30, tzinfo=timezone.utc).timestamp()
+        morning = datetime(2026, 12, 11, 13, 0, tzinfo=timezone.utc).timestamp()
+        self.assertFalse(sun_is_rising(*austin, utc_unix=evening))
+        self.assertTrue(sun_is_rising(*austin, utc_unix=morning))
 
     def test_dawn_latch_autoclears_at_dusk(self):
         tel = FakeTelescope()
