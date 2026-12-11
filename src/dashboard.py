@@ -2253,6 +2253,15 @@ def _recenter_and_retry_target(target: str, result: dict, cfg: dict,
     except Exception as exc:
         logger.error("Recenter after SNR collapse failed for %s: %s", target, exc)
         return
+    with _center_lock:
+        center_result = _center_state.get("result") or {}
+        center_error = _center_state.get("error")
+    if center_error or not center_result.get("success"):
+        logger.warning(
+            "Retry exposure for %s skipped — recentering did not reach target%s",
+            target, f": {center_error}" if center_error else "",
+        )
+        return
 
     exp_dur = float(retry_exp_dur or 30.0)
     safe_tgt = "".join(
@@ -3311,8 +3320,8 @@ def _center_run_body(
             pixel_scale=float(phot.get("pixel_scale") or 0) or None,
             fallback_search_radius=float(
                 phot.get("astap_fallback_search_radius", 60)),
-            sync_on_large_error=bool(
-                (cfg.get("centering", {}) or {}).get("sync_on_large_error", False)),
+            sync_on_large_error=(
+                (cfg.get("centering", {}) or {}).get("sync_on_large_error") is True),
             cancel_check=_cancelled,
             progress_cb=_progress,
         )
