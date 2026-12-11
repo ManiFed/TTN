@@ -4933,6 +4933,12 @@ def api_status():
             with _state_lock:
                 _clear_safety_stop_if_current(live, gen_at_check=gen_at_check)
                 snapshot["error"] = _state.get("error")
+    # Issue #274: the running agent's own version, build and paths. Read from
+    # this process rather than from the files on disk, because after a failed
+    # update those disagree -- and that is when someone needs this.
+    from src.app_version import info as _agent_info
+    snapshot.update(_agent_info())
+    snapshot["data_dir"] = str(pathlib.Path.cwd().resolve())
     return jsonify(snapshot)
 
 
