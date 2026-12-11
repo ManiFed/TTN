@@ -510,6 +510,7 @@ class SafetyManager:
                     self._safe = True
                     self._parked = False
                     self._park_latched = False
+                    self._park_generation += 1  # invalidate stale in-flight park commits
                     self._reason = ""
             self._sync_parked_from_mount()
             if was_lost:
@@ -534,6 +535,7 @@ class SafetyManager:
                     self._safe = True
                     self._parked = False
                     self._park_latched = False
+                    self._park_generation += 1  # invalidate stale in-flight park commits
                     self._reason = ""
             self._sync_parked_from_mount()
             if stale_latch:
@@ -665,7 +667,12 @@ class SafetyManager:
                 logger.debug("SafetyManager: atpark read failed: %s", exc)
             else:
                 with self._lock:
-                    if tel is self._tel and generation == self._park_generation:
+                    # Only commit if the same telescope/generation is still
+                    # current and no park operation is in flight. A stale
+                    # pre-park False read must not overwrite a completed park.
+                    if (tel is self._tel
+                            and generation == self._park_generation
+                            and self._park_in_flight_count == 0):
                         self._parked = parked
             finally:
                 with self._lock:
@@ -823,6 +830,7 @@ class SafetyManager:
             with self._park_condition:
                 if tel is self._tel and generation == self._park_generation:
                     self._parked = parked
-                    self._park_generation += 1
+                    # Do not bump generation here; a post-park atpark refresh
+                    # for the same attachment/generation is still valid.
                 self._park_in_flight_count = max(0, self._park_in_flight_count - 1)
                 self._park_condition.notify_all()
