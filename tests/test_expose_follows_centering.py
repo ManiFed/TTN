@@ -22,16 +22,26 @@ def _fake_result():
 class _Mount:
     def __init__(self):
         self.slews = []
+        self.syncs = []
 
     def slew_to_coordinates(self, ra_h, dec):
         self.slews.append((ra_h, dec))
 
+    def sync_to_coordinates(self, ra_h, dec):
+        self.syncs.append((ra_h, dec))
+
 
 def _centering(gotos, *, raises=None):
-    """A centering run that issues ``gotos`` (mount coords) and then ends."""
+    """A centering run that issues ``gotos`` (mount coords) and then ends.
+
+    A ``("sync", ra_h, dec)`` entry syncs the mount instead of slewing it.
+    """
     def fake(telescope, camera, *a, **k):
-        for ra_h, dec in gotos:
-            telescope.slew_to_coordinates(ra_h, dec)
+        for step in gotos:
+            if step[0] == "sync":
+                telescope.sync_to_coordinates(step[1], step[2])
+            else:
+                telescope.slew_to_coordinates(*step)
         if raises is not None:
             raise raises
         return _fake_result()
@@ -63,6 +73,17 @@ def test_guard_keeps_the_offset_corrected_mount_position():
     corrected = (sky[0], -5.5)  # mount commanded 2 deg south to land on target
     _run(_centering([sky, corrected]))
     assert dash._commanded_slew_radec() == corrected
+
+
+def test_sync_with_no_later_goto_falls_back_to_the_live_position():
+    """A sync moves the mount's frame; the goto before it is stale."""
+    _run(_centering([(8.0, 0.0), ("sync", 8.0, 10.0)]))
+    assert dash._state["last_commanded_slew"] is None
+
+
+def test_goto_after_a_sync_is_recorded():
+    _run(_centering([(8.0, 0.0), ("sync", 8.0, 10.0), (8.0, 0.0)]))
+    assert dash._commanded_slew_radec() == (8.0, 0.0)
 
 
 def test_failed_centering_still_points_the_guard_at_its_last_goto():

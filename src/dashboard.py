@@ -726,6 +726,13 @@ def _remember_commanded_slew(ra_h: float, dec_deg: float, *, label: str = "") ->
         }
 
 
+
+def _forget_commanded_slew() -> None:
+    """Drop the recorded goto; the next expose guards the live position."""
+    with _state_lock:
+        _state["last_commanded_slew"] = None
+
+
 def _commanded_slew_radec() -> tuple:
     """Best (ra_h, dec_deg) for mid-expose park detection, or (None, None)."""
     with _state_lock:
@@ -3309,9 +3316,13 @@ def _center_run_body(
         # sits away from the sky target on purpose. Without this the expose
         # kept the previous /api/slew target, saw the mount "leave" it at once
         # and reslewed back there, shooting the old field under this name.
+        # A sync moves the mount's coordinate frame, so a goto recorded
+        # before it no longer names where the mount is; forget it until the
+        # next goto (if none follows, the expose guards the live position).
         mount = _LockedDeviceProxy(_tel, after_call={
             "slew_to_coordinates": lambda ra_h, dec, *a, **k:
                 _remember_commanded_slew(ra_h, dec, label="center"),
+            "sync_to_coordinates": lambda *a, **k: _forget_commanded_slew(),
         })
         result = center_on_target_device(
             mount, _LockedDeviceProxy(_cam),
