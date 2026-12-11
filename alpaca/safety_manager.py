@@ -164,6 +164,9 @@ class SafetyManager:
         ] if raw_mask else []
 
         self._lock           = threading.Lock()
+        self._park_condition = threading.Condition(self._lock)
+        self._park_in_flight_count = 0
+        self._park_generation = 0
         self._stop_event     = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -186,8 +189,6 @@ class SafetyManager:
         # the safety status must not claim a park the mount never did (#273).
         self._parked           : bool            = False
         self._park_attempted   : bool            = False
-        self._park_finished = threading.Event()
-        self._park_finished.set()
         self._park_result      : Optional[str]   = None
         self._reason           : str             = ""
         self._twilight          : bool            = False
@@ -711,65 +712,75 @@ class SafetyManager:
         self._emergency_park(reason)
 
     def _emergency_park(self, reason: str, *, wait_if_inflight: bool = False) -> None:
-        """
-        Mark the system unsafe, invoke the on_unsafe callback, park the mount,
-        and disconnect.  Idempotent — subsequent calls are ignored once parked.
-        """
+        """Stop once per safety episode, preserving overlapping stop reasons."""
         with self._lock:
-            if self._park_attempted:
-                in_flight = not self._park_finished.is_set()
-                tel = None
+            already_attempted = self._park_attempted
+            if already_attempted:
+                self._safe = False
+                if (not self._reason or
+                        (is_sun_stop_reason(self._reason)
+                         and not is_sun_stop_reason(reason))):
+                    self._reason = reason
+                in_flight = self._park_in_flight_count > 0
+                tel = self._tel
+                generation = None
             else:
-                in_flight = False
-                self._safe   = False
+                self._safe = False
                 self._reason = reason
                 self._park_attempted = True
                 self._parked = False
-                self._park_finished.clear()
-                tel          = self._tel
-        if in_flight:
-            if wait_if_inflight:
-                logger.info("SafetyManager: waiting for in-flight park before shutdown")
-                self._park_finished.wait(timeout=180.0)
+                self._park_generation += 1
+                generation = self._park_generation
+                self._park_in_flight_count += 1
+                in_flight = True
+                tel = self._tel
+
+        if already_attempted:
+            if wait_if_inflight and in_flight:
+                deadline = time.monotonic() + 180.0
+                with self._park_condition:
+                    while self._park_in_flight_count:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self._park_condition.wait(timeout=remaining)
             return
 
         logger.critical("SafetyManager: EMERGENCY PARK — %s", reason)
-
         if self._on_unsafe:
             try:
                 self._on_unsafe()
             except Exception as exc:
                 logger.warning("SafetyManager: on_unsafe callback raised: %s", exc)
 
-        # What the mount actually did, so status() never claims a park the
-        # mount did not do (issue #273: safety said parked while the mount
-        # said not parked, because this driver only stops tracking).
-        park_result = "parked"     # no telescope attached: nothing to park
-        if tel is not None:
-            try:
-                logger.info("SafetyManager: sending park command to telescope…")
-                result = tel.park()
-                if result == "tracking_stopped":
-                    # Driver has no Park (e.g. Seestar S50); Telescope.park()
-                    # stopped tracking instead (issue #203). Expected for this
-                    # hardware, so not a critical failure.
-                    park_result = "tracking_stopped"
-                    logger.warning(
-                        "SafetyManager: Park unsupported by this driver — "
-                        "tracking stopped instead"
-                    )
-                else:
-                    park_result = "parked"
-                    logger.info("SafetyManager: telescope parked successfully")
-            except Exception as exc:
-                park_result = "failed"
-                logger.error("SafetyManager: park command failed: %s", exc)
-            try:
-                tel.disconnect()
-            except Exception:
-                pass
-
-        with self._lock:
-            self._parked      = park_result == "parked"
-            self._park_result = park_result
-            self._park_finished.set()
+        park_result = "failed"
+        try:
+            if tel is None:
+                logger.error("SafetyManager: no telescope attached; park was not issued")
+            else:
+                try:
+                    logger.info("SafetyManager: sending park command to telescope…")
+                    result = tel.park()
+                    if result == "tracking_stopped":
+                        park_result = "tracking_stopped"
+                        logger.warning(
+                            "SafetyManager: Park unsupported by this driver — "
+                            "tracking stopped instead"
+                        )
+                    else:
+                        park_result = "parked"
+                        logger.info("SafetyManager: telescope parked successfully")
+                except Exception as exc:
+                    logger.error("SafetyManager: park command failed: %s", exc)
+                try:
+                    tel.disconnect()
+                except Exception:
+                    pass
+        finally:
+            with self._park_condition:
+                if tel is self._tel and generation == self._park_generation:
+                    self._parked = park_result == "parked"
+                    self._park_result = park_result
+                    self._park_generation += 1
+                self._park_in_flight_count = max(0, self._park_in_flight_count - 1)
+                self._park_condition.notify_all()
