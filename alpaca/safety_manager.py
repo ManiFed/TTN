@@ -186,6 +186,8 @@ class SafetyManager:
         # the safety status must not claim a park the mount never did (#273).
         self._parked           : bool            = False
         self._park_attempted   : bool            = False
+        self._park_finished = threading.Event()
+        self._park_finished.set()
         self._park_result      : Optional[str]   = None
         self._reason           : str             = ""
         self._twilight          : bool            = False
@@ -431,7 +433,7 @@ class SafetyManager:
 
     def _handle_sigint(self, signum, frame) -> None:
         logger.warning("SafetyManager: SIGINT received — parking before exit")
-        self._emergency_park("SIGINT (Ctrl+C)")
+        self._emergency_park("SIGINT (Ctrl+C)", wait_if_inflight=True)
         orig = self._orig_sigint
         if callable(orig):
             orig(signum, frame)
@@ -440,7 +442,7 @@ class SafetyManager:
 
     def _handle_sigterm(self, signum, frame) -> None:
         logger.warning("SafetyManager: SIGTERM received — parking before exit")
-        self._emergency_park("SIGTERM")
+        self._emergency_park("SIGTERM", wait_if_inflight=True)
         sys.exit(0)
 
     # ── Monitor loop ───────────────────────────────────────────────────────────
@@ -708,19 +710,28 @@ class SafetyManager:
         """Public entry for external triggers (e.g. prolonged cloud disconnect)."""
         self._emergency_park(reason)
 
-    def _emergency_park(self, reason: str) -> None:
+    def _emergency_park(self, reason: str, *, wait_if_inflight: bool = False) -> None:
         """
         Mark the system unsafe, invoke the on_unsafe callback, park the mount,
         and disconnect.  Idempotent — subsequent calls are ignored once parked.
         """
         with self._lock:
             if self._park_attempted:
-                return
-            self._safe   = False
-            self._reason = reason
-            self._park_attempted = True
-            self._parked = False
-            tel          = self._tel
+                in_flight = not self._park_finished.is_set()
+                tel = None
+            else:
+                in_flight = False
+                self._safe   = False
+                self._reason = reason
+                self._park_attempted = True
+                self._parked = False
+                self._park_finished.clear()
+                tel          = self._tel
+        if in_flight:
+            if wait_if_inflight:
+                logger.info("SafetyManager: waiting for in-flight park before shutdown")
+                self._park_finished.wait(timeout=180.0)
+            return
 
         logger.critical("SafetyManager: EMERGENCY PARK — %s", reason)
 
@@ -761,3 +772,4 @@ class SafetyManager:
         with self._lock:
             self._parked      = park_result == "parked"
             self._park_result = park_result
+            self._park_finished.set()
