@@ -2800,7 +2800,11 @@ def _bright_neighbour_details(
     yy, xx = np.mgrid[y0:y1, x0:x1]
     distance = np.hypot(xx - x, yy - y)
     core_radius = max(2.0, separation_fwhm * fwhm_px)
-    central = float(np.max(stamp[distance <= max(1.0, 0.6 * fwhm_px)]))
+    core_pixels = stamp[distance <= max(1.0, 0.6 * fwhm_px)]
+    finite_core = core_pixels[np.isfinite(core_pixels)]
+    if finite_core.size == 0:
+        return None
+    central = float(np.max(finite_core))
     outer_mask = distance >= core_radius
     outer = stamp[outer_mask]
     if central <= 0 or outer.size == 0:
