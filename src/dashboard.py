@@ -5921,61 +5921,86 @@ def _slew_failed_response(exc: Exception):
 
 
 def _monitor_slew_residual(commanded_ra_h: float, commanded_dec_deg: float,
-                           *, timeout_s: float = 90.0) -> None:
+                           *, timeout_s: float = 90.0, slew_gen: int = None,
+                           telescope=None) -> None:
     """Log the mount-reported residual after an equatorial goto settles.
 
     This is diagnostic against the mount's own RA/Dec readback. It does not
     establish physical sky position; use plate-solve centering for that.
     """
-    telescope = _tel
+    telescope = _tel if telescope is None else telescope
     if telescope is None:
         return
     started_at = time.monotonic()
     deadline = started_at + timeout_s
-    # Require either observed motion or the driver's five-second start window
-    # before treating consecutive idle reads as a completed slew.
+    startup_deadline = started_at + 5.0
+    # Require observed motion before interpreting idle reads as completion.
+    # Some async drivers take a few seconds to report Slewing=True.
     slew_seen = False
     idle_reads = 0
+
+    def _superseded() -> bool:
+        return telescope is not _tel or (slew_gen is not None and slew_gen != _slew_gen)
+
     while time.monotonic() < deadline:
+        if _superseded():
+            return
         try:
-            slewing = telescope.is_slewing()
-            if type(slewing) is not bool:
+            # Validate raw Slewing before Telescope.is_slewing() coerces values.
+            raw_slewing = telescope._c._get("slewing")
+            if type(raw_slewing) is not bool:
                 logger.warning("Slew residual unavailable: mount returned an invalid Slewing value")
                 return
+            slewing = raw_slewing
             if slewing:
                 slew_seen = True
                 idle_reads = 0
-            elif slew_seen or time.monotonic() - started_at >= 5.0:
-                idle_reads += 1
-                if idle_reads >= 2:
-                    actual_ra_h = float(telescope.ra())
-                    actual_dec_deg = float(telescope.dec())
-                    from alpaca.platesolve import angular_separation_arcmin
-                    residual_arcmin = angular_separation_arcmin(
-                        actual_ra_h * 15.0, actual_dec_deg,
-                        commanded_ra_h * 15.0, commanded_dec_deg,
-                    )
-                    residual_ra_h = (actual_ra_h - commanded_ra_h + 12.0) % 24.0 - 12.0
-                    residual_dec_deg = actual_dec_deg - commanded_dec_deg
-                    level = logging.WARNING if residual_arcmin > 10.0 else logging.INFO
-                    logger.log(
-                        level,
-                        "Slew settled: mount-reported RA=%.6fh Dec=%+.6f°; "
-                        "residual ΔRA=%+.6fh ΔDec=%+.6f° (%.2f′)%s",
-                        actual_ra_h, actual_dec_deg, residual_ra_h,
-                        residual_dec_deg, residual_arcmin,
-                        " — plate solve required to confirm physical pointing"
-                        if residual_arcmin > 10.0 else "",
-                    )
-                    return
+            else:
+                if not slew_seen:
+                    # Don't treat pre-motion idle reads as completion.
+                    if time.monotonic() >= startup_deadline:
+                        logger.warning(
+                            "Slew residual unavailable: mount never reported motion after slew command"
+                        )
+                        return
+                else:
+                    idle_reads += 1
+                    if idle_reads >= 2:
+                        if _superseded():
+                            return
+                        actual_ra_h = float(telescope.ra())
+                        actual_dec_deg = float(telescope.dec())
+                        if _superseded():
+                            return
+                        from alpaca.platesolve import angular_separation_arcmin
+                        residual_arcmin = angular_separation_arcmin(
+                            actual_ra_h * 15.0, actual_dec_deg,
+                            commanded_ra_h * 15.0, commanded_dec_deg,
+                        )
+                        residual_ra_h = (actual_ra_h - commanded_ra_h + 12.0) % 24.0 - 12.0
+                        residual_dec_deg = actual_dec_deg - commanded_dec_deg
+                        level = logging.WARNING if residual_arcmin > 10.0 else logging.INFO
+                        logger.log(
+                            level,
+                            "Slew settled: mount-reported RA=%.6fh Dec=%+.6f°; "
+                            "residual ΔRA=%+.6fh ΔDec=%+.6f° (%.2f′)%s",
+                            actual_ra_h, actual_dec_deg, residual_ra_h,
+                            residual_dec_deg, residual_arcmin,
+                            " — plate solve required to confirm physical pointing"
+                            if residual_arcmin > 10.0 else "",
+                        )
+                        return
         except Exception as exc:
+            if _superseded():
+                return
             logger.warning("Slew residual unavailable: %s", exc)
             return
         time.sleep(0.5)
-    logger.warning(
-        "Slew residual unavailable: mount did not report a stable settled "
-        "position within %.0fs", timeout_s,
-    )
+    if not _superseded():
+        logger.warning(
+            "Slew residual unavailable: mount did not report a stable settled "
+            "position within %.0fs", timeout_s,
+        )
 
 
 @app.route("/api/slew", methods=["POST"])
@@ -6101,8 +6126,11 @@ def api_slew():
                 _tel.begin_slew(ra, dec)
             _mark_slew_started()
             _remember_commanded_slew(ra, dec, label="api_slew")
+            slew_gen = _slew_gen
+            telescope = _tel
             threading.Thread(
                 target=_monitor_slew_residual, args=(ra, dec),
+                kwargs={"slew_gen": slew_gen, "telescope": telescope},
                 name="slew-residual-monitor", daemon=True,
             ).start()
         except Exception as exc:
