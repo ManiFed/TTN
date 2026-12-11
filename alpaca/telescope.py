@@ -24,6 +24,7 @@ _POSITION_RETRY_DELAYS_S = (0.25, 0.75)
 # Results of Telescope.park() (issue #203).
 PARK_PARKED = "parked"
 PARK_TRACKING_STOPPED = "tracking_stopped"
+_TRACKING_STOP_VERIFY_TIMEOUT_S = 5.0
 
 
 def is_transient_position_error(exc: BaseException) -> bool:
@@ -328,9 +329,10 @@ class Telescope:
         here, for every caller: tracking is stopped.
 
         Returns ``"parked"`` when the mount really parked, or
-        ``"tracking_stopped"`` when Park is unsupported and tracking was
-        stopped instead. Raises if Park fails for any other reason, or if the
-        fallback itself fails.
+        ``"tracking_stopped"`` when Park is unsupported and a follow-up
+        device read confirms tracking stopped. Raises if Park fails for any
+        other reason, if the fallback itself fails, or if the mount continues
+        reporting tracking after the fallback command.
         """
         logger.info("Parking telescope…")
         try:
@@ -342,6 +344,17 @@ class Telescope:
                 "Park unsupported by this driver — stopping tracking instead"
             )
             self.set_tracking(False)
+            # Some drivers acknowledge the command before applying it, and
+            # some report a successful PUT without changing tracking at all.
+            # Do not report the fallback as successful until the device itself
+            # confirms the state change.
+            self._c.wait_for(
+                lambda: not self.is_tracking(),
+                poll_interval=0.25,
+                timeout=_TRACKING_STOP_VERIFY_TIMEOUT_S,
+                label="tracking stop",
+            )
+            logger.info("Tracking stop confirmed by mount")
             return PARK_TRACKING_STOPPED
         self._c.wait_for(self.is_parked, timeout=180, label="park complete")
         logger.info("Telescope parked")
