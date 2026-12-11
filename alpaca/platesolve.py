@@ -315,8 +315,8 @@ def center_on_target(
                     error / 60.0, solved_ra, solved_dec)
                 sync_fn(solved_ra / 15.0, solved_dec)
                 logger.warning(
-                    "Mount sync succeeded — mount coordinate frame now matches "
-                    "the plate-solved sky at RA=%.5f° Dec=%.5f°",
+                    "Mount sync command completed for RA=%.5f° Dec=%.5f°; "
+                    "the next plate solve will verify the resulting pointing",
                     solved_ra, solved_dec)
                 commanded_ra, commanded_dec = target_ra, target_dec
                 # The mount's model just changed, so what it did before the
