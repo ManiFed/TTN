@@ -170,6 +170,9 @@ class SafetyManager:
         ] if raw_mask else []
 
         self._lock           = threading.Lock()
+        self._park_condition = threading.Condition(self._lock)
+        self._park_in_flight_count = 0
+        self._park_refresh_pending = False
         self._stop_event     = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -435,7 +438,7 @@ class SafetyManager:
 
     def _handle_sigint(self, signum, frame) -> None:
         logger.warning("SafetyManager: SIGINT received — parking before exit")
-        self._emergency_park("SIGINT (Ctrl+C)")
+        self._emergency_park("SIGINT (Ctrl+C)", wait_if_inflight=True)
         orig = self._orig_sigint
         if callable(orig):
             orig(signum, frame)
@@ -444,7 +447,7 @@ class SafetyManager:
 
     def _handle_sigterm(self, signum, frame) -> None:
         logger.warning("SafetyManager: SIGTERM received — parking before exit")
-        self._emergency_park("SIGTERM")
+        self._emergency_park("SIGTERM", wait_if_inflight=True)
         sys.exit(0)
 
     # ── Monitor loop ───────────────────────────────────────────────────────────
@@ -647,27 +650,36 @@ class SafetyManager:
     # ── Heartbeat & reconnect ──────────────────────────────────────────────────
 
     def _sync_parked_from_mount(self) -> Optional[bool]:
-        """Refresh ``_parked`` from the mount's own ``atpark`` (best effort).
-
-        ``status()["parked"]`` must agree with the device status the operator
-        sees (issue #273). The mount can be parked or unparked by something
-        else, so a live heartbeat re-reads its real state instead of trusting
-        the last park command. Unreadable state leaves the stored value alone.
-        """
+        """Refresh parked state asynchronously without delaying safety checks."""
         with self._lock:
             tel = self._tel
             generation = self._park_generation
-        if tel is None:
-            return None
+            if tel is None or self._park_refresh_pending:
+                return None
+            self._park_refresh_pending = True
+
+        def refresh() -> None:
+            try:
+                parked = bool(tel.is_parked())
+            except Exception as exc:
+                logger.debug("SafetyManager: atpark read failed: %s", exc)
+            else:
+                with self._lock:
+                    if tel is self._tel and generation == self._park_generation:
+                        self._parked = parked
+            finally:
+                with self._lock:
+                    self._park_refresh_pending = False
+
         try:
-            parked = bool(tel.is_parked())
+            threading.Thread(
+                target=refresh, daemon=True, name="safety-park-refresh"
+            ).start()
         except Exception as exc:
-            logger.debug("SafetyManager: atpark read failed: %s", exc)
-            return None
-        with self._lock:
-            if tel is self._tel and generation == self._park_generation:
-                self._parked = parked
-        return parked
+            with self._lock:
+                self._park_refresh_pending = False
+            logger.debug("SafetyManager: could not start atpark refresh: %s", exc)
+        return None
 
     def _heartbeat(self) -> bool:
         """Ping the telescope with a lightweight GET /connected call.
@@ -739,29 +751,46 @@ class SafetyManager:
         """Public entry for external triggers (e.g. prolonged cloud disconnect)."""
         self._emergency_park(reason)
 
-    def _emergency_park(self, reason: str) -> None:
-        """
-        Mark the system unsafe, invoke the on_unsafe callback, park the mount,
-        and disconnect.  Idempotent — subsequent calls are ignored once a park
-        has been latched.
+    def _emergency_park(self, reason: str, *, wait_if_inflight: bool = False) -> None:
+        """Mark the system unsafe and park once for the current safety episode.
 
-        ``status()["parked"]`` reports the mount's real state, not that a park
-        was requested: drivers that can only stop tracking (Seestar, #203) and
-        parks that raise leave it false, so the safety summary never claims a
-        parked mount when the device says otherwise (#273).
+        Duplicate triggers still record a stronger non-solar stop reason. Signal
+        handlers wait for every in-flight park to finish before shutdown.
         """
         with self._lock:
-            if self._park_latched:
-                return
-            self._park_latched = True
-            self._park_generation += 1
-            self._parked  = False
-            self._safe    = False
-            self._reason  = reason
-            tel           = self._tel
+            already_latched = self._park_latched
+            if already_latched:
+                self._safe = False
+                if (not self._reason or
+                        (is_twilight_stop_reason(self._reason)
+                         and not is_twilight_stop_reason(reason))):
+                    self._reason = reason
+                in_flight = self._park_in_flight_count > 0
+                tel = self._tel
+                generation = None
+            else:
+                self._park_latched = True
+                self._park_generation += 1
+                generation = self._park_generation
+                self._parked = False
+                self._safe = False
+                self._reason = reason
+                tel = self._tel
+                self._park_in_flight_count += 1
+                in_flight = True
+
+        if already_latched:
+            if wait_if_inflight and in_flight:
+                deadline = time.monotonic() + 180.0
+                with self._park_condition:
+                    while self._park_in_flight_count:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self._park_condition.wait(timeout=remaining)
+            return
 
         logger.critical("SafetyManager: EMERGENCY PARK — %s", reason)
-
         if self._on_unsafe:
             try:
                 self._on_unsafe()
@@ -769,31 +798,31 @@ class SafetyManager:
                 logger.warning("SafetyManager: on_unsafe callback raised: %s", exc)
 
         parked = False
-        if tel is not None:
-            try:
-                logger.info("SafetyManager: sending park command to telescope…")
-                result = tel.park()
-                if result == PARK_TRACKING_STOPPED:
-                    # Driver has no Park (e.g. Seestar S50); Telescope.park()
-                    # stopped tracking instead (issue #203). Expected for this
-                    # hardware, so not a critical failure — but the mount is
-                    # not parked and the summary must say so (#273).
-                    logger.warning(
-                        "SafetyManager: Park unsupported by this driver — "
-                        "tracking stopped instead (mount not parked)"
-                    )
-                else:
-                    parked = True
-                    logger.info("SafetyManager: telescope parked successfully")
-            except Exception as exc:
-                logger.error("SafetyManager: park command failed: %s", exc)
-            finally:
-                with self._lock:
-                    # Commit the park result and invalidate any heartbeat that
-                    # read atpark before this command completed, atomically.
-                    self._park_generation += 1
+        try:
+            if tel is None:
+                logger.error("SafetyManager: no telescope attached; park was not issued")
+            else:
+                try:
+                    logger.info("SafetyManager: sending park command to telescope…")
+                    result = tel.park()
+                    if result == PARK_TRACKING_STOPPED:
+                        logger.warning(
+                            "SafetyManager: Park unsupported by this driver — "
+                            "tracking stopped instead (mount not parked)"
+                        )
+                    else:
+                        parked = True
+                        logger.info("SafetyManager: telescope parked successfully")
+                except Exception as exc:
+                    logger.error("SafetyManager: park command failed: %s", exc)
+                try:
+                    tel.disconnect()
+                except Exception:
+                    pass
+        finally:
+            with self._park_condition:
+                if tel is self._tel and generation == self._park_generation:
                     self._parked = parked
-            try:
-                tel.disconnect()
-            except Exception:
-                pass
+                    self._park_generation += 1
+                self._park_in_flight_count = max(0, self._park_in_flight_count - 1)
+                self._park_condition.notify_all()
