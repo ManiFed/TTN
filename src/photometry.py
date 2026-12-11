@@ -2433,11 +2433,55 @@ def _get_comparison_stars_atlas(
         pass
     coord = SkyCoord(ra=ra_deg * u.deg, dec=dec_deg * u.deg)
 
-    try:
-        result = viz.query_region(coord, radius=field_radius_deg * u.deg,
-                                  catalog=["J/ApJ/867/105/refcat2"])
-    except Exception as exc:
-        logger.warning("ATLAS-REFCAT2 Vizier query failed: %s", exc)
+    # CDS can return 404 for its VOTable endpoint while the catalog itself
+    # remains available. Retry that endpoint failure against the Harvard mirror
+    # before treating this catalog as unavailable.
+    result = None
+    query_error = None
+    mirrors = [viz.VIZIER_SERVER, "vizier.cfa.harvard.edu"]
+    for mirror in dict.fromkeys(mirrors):
+        viz.VIZIER_SERVER = mirror
+        try:
+            query_kwargs = {
+                "radius": field_radius_deg * u.deg,
+                "catalog": ["J/ApJ/867/105/refcat2"],
+            }
+            query_async = getattr(viz, "query_region_async", None)
+            if query_async is not None:
+                # The async API exposes the raw HTTP response. Check status
+                # before parsing, since older astroquery can return None for
+                # HTTP failures without raising.
+                response = query_async(coord, **query_kwargs)
+                status = getattr(response, "status_code", None)
+                if status is not None and not 200 <= status < 300:
+                    response.raise_for_status()
+                result = viz._parse_result(response)
+                if result is None or isinstance(result, str):
+                    error = RuntimeError(
+                        f"Could not parse VizieR response from {mirror}")
+                    error.response = response
+                    raise error
+            else:
+                # Compatibility with simple clients that only expose the
+                # synchronous query method.
+                result = viz.query_region(coord, **query_kwargs)
+                if result is None:
+                    raise RuntimeError(
+                        f"VizieR returned no response from {mirror}")
+            query_error = None
+            break
+        except Exception as exc:
+            query_error = exc
+            response = getattr(exc, "response", None)
+            if getattr(response, "status_code", None) != 404:
+                break
+
+    if query_error is not None:
+        response = getattr(query_error, "response", None)
+        body = getattr(response, "text", "") or ""
+        logger.warning(
+            "ATLAS-REFCAT2 Vizier query failed: %s; response body: %s",
+            query_error, body[:2000])
         return []
 
     if not result or len(result) == 0:
