@@ -799,6 +799,13 @@ def _pending_goto_age_s() -> Optional[float]:
     return None if age > _COMMANDED_SLEW_MAX_AGE_S else age
 
 
+def _pending_goto_token() -> Optional[float]:
+    """Identity of the pending goto (its accept time), or None."""
+    with _state_lock:
+        last = _state.get("last_commanded_slew") or {}
+        return float(last.get("ts") or 0.0) if last.get("pending") else None
+
+
 def _same_position(a: tuple, b: tuple) -> bool:
     if None in a or None in b:
         return False
@@ -837,8 +844,12 @@ def _mount_moving_now(prev_pos: Optional[tuple], *, use_flag: bool) -> tuple:
 
 
 def _wait_mount_still(timeout_s: float = 180.0,
-                      cancel_check=None) -> bool:
-    """Wait until the mount is not slewing; False on timeout or cancel.
+                      cancel_check=None) -> tuple:
+    """Wait until the mount is not slewing.
+
+    Returns (still, token): still is False on timeout or cancel; token is
+    the pending goto (see _pending_goto_token) the mount was found still
+    under, so a caller can tell whether a newer goto was accepted since.
 
     A goto with no RA/Dec record (Alt-Az) leaves a pending record, so an
     expose started during it would otherwise guard whatever position the
@@ -847,15 +858,20 @@ def _wait_mount_still(timeout_s: float = 180.0,
     """
     start = time.monotonic()
     prev_pos: Optional[tuple] = None
+    prev_token = _pending_goto_token()
     while True:
+        token = _pending_goto_token()
+        if token != prev_token:
+            prev_pos = None  # a new goto: its position reads start over
+            prev_token = token
         moving, prev_pos = _mount_moving_now(
             prev_pos, use_flag=time.monotonic() - start < 3.0)
-        if not moving:
-            return True
+        if not moving and _pending_goto_token() == token:
+            return True, token
         if cancel_check is not None and cancel_check():
-            return False
+            return False, None
         if time.monotonic() - start > timeout_s:
-            return False
+            return False, None
         time.sleep(_STILL_CHECK_INTERVAL_S if _pending_goto_age_s() is not None else 0.5)
 
 
@@ -864,14 +880,16 @@ def _capture_live_guard(timeout_s: float = 180.0) -> tuple:
 
     Waits for any goto to finish, then reads and records the live position
     under _device_lock, where no new goto can start. A goto accepted between
-    the wait and the lock sends it back to waiting; a goto that recorded its
-    own target meanwhile is used as is.
+    the wait and the lock (whatever its age by then, since its driver call
+    may have held the lock past the settle time) sends it back to waiting; a
+    goto that recorded its own target meanwhile is used as is.
     """
     deadline = time.monotonic() + timeout_s
     while True:
         left = deadline - time.monotonic()
-        if left <= 0 or not _wait_mount_still(timeout_s=left,
-                                              cancel_check=_expose_cancel.is_set):
+        still, token = (False, None) if left <= 0 else _wait_mount_still(
+            timeout_s=left, cancel_check=_expose_cancel.is_set)
+        if not still:
             if _expose_cancel.is_set():
                 return None, None, None
             return None, None, "Mount still slewing — expose once it stops"
@@ -879,9 +897,8 @@ def _capture_live_guard(timeout_s: float = 180.0) -> tuple:
             ra, dec = _commanded_slew_radec()
             if ra is not None and dec is not None:
                 return ra, dec, None
-            age = _pending_goto_age_s()
-            if age is not None and age < _PENDING_GOTO_SETTLE_S:
-                continue  # a new goto started after the wait returned
+            if _pending_goto_token() != token:
+                continue  # a new goto was accepted after the wait returned
             ra, dec = _read_mount_radec()
             if ra is not None and dec is not None:
                 _remember_commanded_slew(ra, dec, label="api_expose")

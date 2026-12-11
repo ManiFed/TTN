@@ -506,3 +506,52 @@ def test_expose_waits_until_an_altaz_goto_stops_moving():
         lambda t: (7.5 + 0.5 * min(1.0, max(0.0, t - 0.2) / 0.6), 0.0))
     _expose_after_altaz_goto(mount)
     assert dash._commanded_slew_radec() == (8.0, 0.0)
+
+
+def test_goto_accepted_after_the_wait_and_holding_the_lock_is_waited_out():
+    """A goto accepted just after the stillness wait returns can hold the
+    device lock past the settle time. The guard must not count that goto as
+    settled; it waits until the mount has stopped at the goto's target."""
+    import threading as _th
+    import time as _t
+
+    t_goto = {}
+
+    def where():
+        if "t" not in t_goto:
+            return 7.0, 0.0
+        t = _t.monotonic() - t_goto["t"]
+        return 7.0 + min(1.0, max(0.0, t - 0.5) / 0.6), 0.0
+
+    mount = SimpleNamespace(is_slewing=lambda: False)
+    real_wait = dash._wait_mount_still
+    calls = []
+
+    def goto_holding_lock(locked):
+        with dash._device_lock:
+            dash._mark_pending_goto("horizon_scan")
+            t_goto["t"] = _t.monotonic()
+            locked.set()
+            _t.sleep(0.5)   # driver call longer than the settle time
+
+    def wait_then_goto(**kw):
+        result = real_wait(**kw)
+        if not calls:
+            calls.append(1)
+            locked = _th.Event()
+            _th.Thread(target=goto_holding_lock, args=(locked,),
+                       daemon=True).start()
+            locked.wait(2)
+        return result
+
+    dash._forget_commanded_slew()
+    with dash._state_lock:
+        dash._state["telescope"]["slewing"] = False
+    with patch.object(dash, "_tel", mount), \
+            patch.object(dash, "_read_mount_radec", side_effect=where), \
+            patch.object(dash, "_PENDING_GOTO_SETTLE_S", 0.3), \
+            patch.object(dash, "_STILL_CHECK_INTERVAL_S", 0.1), \
+            patch.object(dash, "_wait_mount_still", side_effect=wait_then_goto):
+        ra, dec, err = dash._capture_live_guard(timeout_s=10)
+    assert err is None
+    assert (ra, dec) == (8.0, 0.0)
