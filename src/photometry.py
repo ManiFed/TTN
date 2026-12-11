@@ -2445,6 +2445,12 @@ def _get_comparison_stars_atlas(
             result = viz.query_region(
                 coord, radius=field_radius_deg * u.deg,
                 catalog=["J/ApJ/867/105/refcat2"])
+            # astroquery 0.4.6 can return None for an HTML HTTP failure
+            # instead of raising. A successful empty query is an empty
+            # TableList, so keep None on the fallback/error path.
+            if result is None:
+                raise RuntimeError(
+                    f"VizieR returned no response from {mirror}")
             query_error = None
             break
         except Exception as exc:
