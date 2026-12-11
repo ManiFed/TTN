@@ -883,6 +883,12 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
         "sky_median_adu":    round(float(bkg_med), 2),
         "sky_std_adu":       round(float(bkg_std), 2),
         "catalogs_queried":  [str(c) for c in catalogs],
+        # Make catalog fallback visible from the stored measurement itself;
+        # individual comparison-star entries retain their own source labels.
+        "catalog_sources_used": sorted({
+            str(star.get("source")) for star in comp_audit
+            if star.get("used") and star.get("source")
+        }),
         "comparison_stars":  comp_audit,
         "n_comp_candidates": len(comp_stars),
         "n_comp_in_field":   len(comp_in_field),
@@ -2173,9 +2179,13 @@ def _get_comparison_stars_aavso(
             if resp.status_code == 200:
                 payload = resp.json()
                 break
-            logger.warning("AAVSO VSP returned HTTP %d for params=%s",
-                           resp.status_code,
-                           {k: params[k] for k in params if k != "format"})
+            logger.warning(
+                "AAVSO VSP request failed: HTTP %s url=%s params=%s body=%r",
+                resp.status_code,
+                getattr(resp, "url", None) or url,
+                {k: params[k] for k in params if k != "format"},
+                str(getattr(resp, "text", "") or "")[:1200],
+            )
         except Exception as exc:
             # requests.Timeout / ConnectionError / etc. — try next attempt.
             logger.warning(
@@ -2361,7 +2371,23 @@ def _get_comparison_stars_apass(
         result = viz.query_region(coord, radius=field_radius_deg * u.deg,
                                   catalog=["II/336/apass9"])
     except Exception as exc:
-        logger.warning("APASS Vizier query failed: %s", exc)
+        # Astroquery may wrap the HTTP response; preserve its details when
+        # available, and always identify the VizieR endpoint being queried.
+        response = getattr(exc, "response", None)
+        if response is None:
+            for cause in (getattr(exc, "__cause__", None),
+                          getattr(exc, "__context__", None)):
+                response = getattr(cause, "response", None) if cause else None
+                if response is not None:
+                    break
+        logger.warning(
+            "APASS Vizier query failed: url=%s status=%s body=%r error=%s",
+            getattr(response, "url", None) or
+            "https://vizier.cds.unistra.fr/viz-bin/votable",
+            getattr(response, "status_code", None),
+            str(getattr(response, "text", "") or "")[:1200],
+            exc,
+        )
         return []
 
     if not result or len(result) == 0:
