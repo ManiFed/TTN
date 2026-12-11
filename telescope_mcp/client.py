@@ -315,10 +315,12 @@ class AgentClient:
                 pass
             raise ApiError(404, reason)
         if not (200 <= resp.status_code < 300):
-            raise ApiError(resp.status_code, (
-                f"The node software refused the image request "
-                f"(HTTP {resp.status_code})."
-            ))
+            try:
+                _decode(resp, "The node software")
+            except ApiError as exc:
+                message = exc.message.replace(
+                    "refused the request", "refused the image request", 1)
+                raise ApiError(exc.status, message) from exc
         return resp.content, resp.headers.get("Content-Type", "image/png")
 
 
