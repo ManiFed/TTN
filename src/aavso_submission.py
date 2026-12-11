@@ -104,7 +104,9 @@ def preflight(config: dict, *, cloud_connected: bool = False) -> dict:
 
     problems: list[str] = []
     if dry_run and not rehearsal:
-        if rehearsal_asked and not cloud_enabled:
+        if rehearsal_asked and cloud_enabled:
+            problems.append("cloud.enabled: true (a rehearsal needs the cloud off)")
+        elif rehearsal_asked:
             problems.append("cloud still connected (restart NodeAgent)")
         else:
             problems.append("aavso.dry_run: true")
@@ -113,9 +115,10 @@ def preflight(config: dict, *, cloud_connected: bool = False) -> dict:
     if submit_from_node and not signed_in:
         problems.append("aavso.username/password")
 
-    if rehearsal_asked and not cloud_enabled:
-        # Never tell a rehearsal to turn dry_run off: with credentials set,
-        # that would make its next run a live submission.
+    if rehearsal_asked:
+        # Never tell a rehearsal to turn dry_run off, whether or not the cloud
+        # is on: with credentials set, that would make its next run a live
+        # submission.
         how = (
             "For a rehearsal, keep aavso.dry_run: true and cloud.enabled: false, "
             "set aavso.observer_code, and restart NodeAgent if the cloud was "

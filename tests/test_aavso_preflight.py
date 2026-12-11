@@ -76,7 +76,7 @@ def test_rehearsal_is_refused_with_the_cloud_on():
     pf = preflight(cfg)
     assert pf["rehearsal"] is False
     assert pf["ok"] is False
-    assert "aavso.dry_run: true" in pf["problems"]
+    assert "cloud.enabled: true (a rehearsal needs the cloud off)" in pf["problems"]
 
 
 def test_rehearsal_is_refused_while_a_cloud_link_is_still_live():
@@ -98,6 +98,19 @@ def test_blocked_rehearsal_is_never_told_to_turn_dry_run_off():
     assert pf["ok"] is False
     assert "dry_run: false" not in pf["message"]
     assert "keep aavso.dry_run: true" in pf["message"]
+
+
+def test_cloud_on_rehearsal_is_told_to_turn_the_cloud_off_not_dry_run():
+    """With credentials set and submit_from_node on, dry_run: false would
+    make the next run a live WebObs submission."""
+    cfg = _cfg(dry_run=True, rehearsal=True, submit_from_node=True)
+    cfg["cloud"] = {"enabled": True}
+    pf = preflight(cfg)
+    assert pf["ok"] is False and pf["rehearsal"] is False
+    assert pf["problems"] == [
+        "cloud.enabled: true (a rehearsal needs the cloud off)"]
+    assert "dry_run: false" not in pf["message"]
+    assert "keep aavso.dry_run: true and cloud.enabled: false" in pf["message"]
 
 
 def test_rehearsal_without_dry_run_is_an_ordinary_night():
