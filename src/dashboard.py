@@ -3831,6 +3831,7 @@ def _scan_slew_to(alt: float, az: float) -> None:
     """
     try:
         with _device_lock:
+            _forget_commanded_slew()
             _tel.begin_slew_altaz(alt, az)
         _wait_slew_complete()
         return
@@ -3850,6 +3851,7 @@ def _scan_slew_to(alt: float, az: float) -> None:
     coord = SkyCoord(alt=alt * u.deg, az=az * u.deg, frame=frame)
     eq    = coord.icrs
     with _device_lock:
+        _forget_commanded_slew()
         _tel.slew_to_coordinates(float(eq.ra.deg) / 15.0, float(eq.dec.deg))
 
 
@@ -6052,6 +6054,9 @@ def api_slew():
             with _device_lock:
                 _check_mount_idle_for_slew()
                 _sync_mount_site_time("slew")
+                # An Alt-Az goto has no RA/Dec record of its own; drop the
+                # old one so a later expose guards the live position.
+                _forget_commanded_slew()
                 _tel.begin_slew_altaz(alt, az)
             _mark_slew_started()
         except Exception as exc:
@@ -6075,6 +6080,7 @@ def api_slew():
                 dec_d = float(eq.dec.deg)
                 with _device_lock:
                     _check_mount_idle_for_slew()
+                    _forget_commanded_slew()
                     _tel.begin_slew(ra_h, dec_d)
                 _mark_slew_started()
                 logger.info("Alt-Az fallback slew: RA=%.4f h  Dec=%.4f °", ra_h, dec_d)
@@ -6261,37 +6267,39 @@ def api_expose():
     # case here and reclaim the lock instead of rejecting the request.
     # Auto-centering moves the mount and uses the camera; an expose started
     # now would capture an intermediate pointing as its guard.
+    # The check and the exposing latch share one _center_lock hold, and
+    # /api/center/run claims its run under the same lock after checking the
+    # latch, so the two can't both start.
+    stale_reclaim = False
     with _center_lock:
         if _center_state.get("running"):
             return jsonify({"error": "Auto-centering in progress — expose "
                                      "once it finishes"}), 409
-
-    stale_reclaim = False
-    with _state_lock:
-        if _state["camera"]["exposing"]:
-            if not _exposure_lock_is_stale(_state["camera"]):
-                return jsonify({"error": "Exposure already in progress"}), 409
-            stale_reclaim = True
-            logger.warning(
-                "Stale capture lock detected (held %.0fs, budget %.0fs) — "
-                "clearing automatically instead of requiring a manual "
-                "abort + restart (issue #95)",
-                time.time() - (_state["camera"].get("exposure_start_ts") or time.time()),
-                (_state["camera"].get("exposure_duration") or 0.0)
-                + (_state["camera"].get("exposure_readout_timeout") or 120.0)
-                + _STALE_EXPOSURE_GRACE_S,
-            )
-        # A new generation invalidates any earlier worker thread's `finally`
-        # block, so a stale thread that eventually wakes up cannot clobber
-        # this (or a later) exposure's state (issue #95).
-        my_generation = _state["camera"].get("exposure_generation", 0) + 1
-        _state["camera"]["exposure_generation"] = my_generation
-        _state["camera"]["exposing"]           = True
-        _state["camera"]["exposure_start_ts"]  = time.time()
-        _state["camera"]["exposure_duration"]  = duration
-        _state["camera"]["exposure_readout_timeout"] = readout_timeout
-        _state["camera"]["error"]              = None
-        _state["image_captured"]               = False
+        with _state_lock:
+            if _state["camera"]["exposing"]:
+                if not _exposure_lock_is_stale(_state["camera"]):
+                    return jsonify({"error": "Exposure already in progress"}), 409
+                stale_reclaim = True
+                logger.warning(
+                    "Stale capture lock detected (held %.0fs, budget %.0fs) — "
+                    "clearing automatically instead of requiring a manual "
+                    "abort + restart (issue #95)",
+                    time.time() - (_state["camera"].get("exposure_start_ts") or time.time()),
+                    (_state["camera"].get("exposure_duration") or 0.0)
+                    + (_state["camera"].get("exposure_readout_timeout") or 120.0)
+                    + _STALE_EXPOSURE_GRACE_S,
+                )
+            # A new generation invalidates any earlier worker thread's `finally`
+            # block, so a stale thread that eventually wakes up cannot clobber
+            # this (or a later) exposure's state (issue #95).
+            my_generation = _state["camera"].get("exposure_generation", 0) + 1
+            _state["camera"]["exposure_generation"] = my_generation
+            _state["camera"]["exposing"]           = True
+            _state["camera"]["exposure_start_ts"]  = time.time()
+            _state["camera"]["exposure_duration"]  = duration
+            _state["camera"]["exposure_readout_timeout"] = readout_timeout
+            _state["camera"]["error"]              = None
+            _state["image_captured"]               = False
 
     if stale_reclaim:
         # Best-effort: stop whatever the camera thinks it's doing and signal
@@ -6322,9 +6330,12 @@ def api_expose():
         # at expose start (operator just slewed to SS Cyg / T CrB).
         cmd_ra, cmd_dec = _commanded_slew_radec()
         if cmd_ra is None or cmd_dec is None:
+            # No recorded goto: guard the live position and record it. A
+            # recorded goto is kept as is, so a centering's sky target
+            # (sky_ra/sky_dec) still reaches a later coadd.
             cmd_ra, cmd_dec = _read_mount_radec()
-        if cmd_ra is not None and cmd_dec is not None:
-            _remember_commanded_slew(cmd_ra, cmd_dec, label="api_expose")
+            if cmd_ra is not None and cmd_dec is not None:
+                _remember_commanded_slew(cmd_ra, cmd_dec, label="api_expose")
 
         def _cancel_if_parked_or_abort() -> bool:
             if _expose_cancel.is_set():
@@ -7471,7 +7482,14 @@ def api_center_start():
     settle_s   = _num("settle_s", 2.0, float)
 
     with _center_lock:
-        run_id = _claim_center_run(ra_h * 15.0, dec_deg)
+        # Checked again under _center_lock: /api/camera/expose sets its latch
+        # under the same lock, so an expose and a centering can't both start.
+        with _state_lock:
+            manual_exposing = bool(_state["camera"].get("exposing"))
+        run_id = None if manual_exposing else _claim_center_run(ra_h * 15.0, dec_deg)
+    if manual_exposing:
+        return jsonify({"error": "Science capture active — refusing centering/"
+                                 "preview exposures (issue #116)"}), 409
     if run_id is None:
         return jsonify({"error": "Auto-centering already running"}), 409
     t = threading.Thread(
@@ -8236,7 +8254,7 @@ def _run_schedule_observation(idx: int, item: dict) -> None:
         try:
             with _device_lock:
                 _tel.begin_slew(ra, dec)
-            _remember_commanded_slew(ra, dec, label=f"schedule:{target}")
+                _remember_commanded_slew(ra, dec, label=f"schedule:{target}")
             slew_ok = _wait_slew_complete(timeout=180.0)
             if slew_ok and not _verify_pointing(ra, dec, label=f"post-slew {target}"):
                 logger.warning(
@@ -8366,7 +8384,7 @@ def _run_schedule_observation(idx: int, item: dict) -> None:
                 _clear_latch_before_recovery_slew(label=f"schedule-{reason}")
                 with _device_lock:
                     _tel.begin_slew(ra, dec)
-                _remember_commanded_slew(ra, dec, label=f"schedule:{target}")
+                    _remember_commanded_slew(ra, dec, label=f"schedule:{target}")
                 if not _wait_slew_complete(timeout=180.0):
                     return False
                 return _verify_pointing(ra, dec, label=f"reslew-{reason} {target}")

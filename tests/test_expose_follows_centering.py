@@ -163,3 +163,81 @@ def test_expose_is_refused_while_centering_runs():
         with dash._center_lock:
             dash._center_state["running"] = False
     assert r.status_code == 409
+
+
+def _altaz_slew(fake_tel):
+    with patch.object(dash, "_tel", fake_tel), \
+            patch.object(dash, "_safety_mgr", None), \
+            patch.object(dash, "_science_capture_active", return_value=False), \
+            patch.object(dash, "_stand_down_latched", return_value=False), \
+            patch.object(dash, "_check_mount_idle_for_slew"), \
+            patch.object(dash, "_sync_mount_site_time"), \
+            patch.object(dash, "_mark_slew_started"):
+        return dash.app.test_client().post(
+            "/api/slew", json={"mode": "altaz", "alt": 45, "az": 120})
+
+
+def test_altaz_slew_forgets_the_old_target():
+    dash._remember_commanded_slew(5.2516, 11.5, label="center")
+    r = _altaz_slew(SimpleNamespace(begin_slew_altaz=lambda alt, az: None))
+    assert r.status_code == 200, r.get_json()
+    assert dash._commanded_slew_radec() == (None, None)
+
+
+def test_altaz_fallback_slew_forgets_the_old_target():
+    dash._remember_commanded_slew(5.2516, 11.5, label="center")
+
+    def refuse(alt, az):
+        raise NotImplementedError("no native Alt-Az")
+
+    r = _altaz_slew(SimpleNamespace(begin_slew_altaz=refuse,
+                                    begin_slew=lambda ra_h, dec: None))
+    assert r.status_code == 200, r.get_json()
+    assert dash._commanded_slew_radec() == (None, None)
+
+
+class _SyncThread:
+    def __init__(self, target=None, **k):
+        self._target = target
+
+    def start(self):
+        self._target()
+
+
+def test_manual_expose_after_centering_keeps_the_sky_target_for_coadds():
+    sky = (109.32363 / 15.0, -3.5)
+    _run(_centering([sky, (sky[0], -5.5)]))
+
+    def no_frame(_binning):
+        raise ValueError("stop after the guard is set")
+
+    cam = SimpleNamespace(set_binning=no_frame, abort_exposure=lambda: None)
+    with patch.object(dash, "_cam", cam), \
+            patch.object(dash.threading, "Thread", _SyncThread), \
+            patch.object(dash, "_mount_left_target", return_value=False):
+        r = dash.app.test_client().post("/api/camera/expose",
+                                        json={"duration": 2})
+    assert r.status_code == 200, r.get_json()
+    assert dash._commanded_slew_radec() == (sky[0], -5.5)   # guard: mount
+    ra_h, dec = dash._commanded_sky_radec()                  # coadd: sky
+    assert abs(ra_h - sky[0]) < 1e-9 and dec == -3.5
+
+
+def test_centering_is_refused_once_a_manual_expose_holds_the_camera():
+    with dash._state_lock:
+        dash._state["camera"]["exposing"] = True
+    try:
+        with patch.object(dash, "_tel", _Mount()), \
+                patch.object(dash, "_cam", SimpleNamespace()), \
+                patch.object(dash, "_preview_commands_allowed", return_value=True), \
+                patch.object(dash, "_slew_rejection", return_value=None), \
+                patch.object(dash.threading, "Thread") as thread:
+            r = dash.app.test_client().post(
+                "/api/center/run", json={"ra": 7.288, "dec": -3.5})
+    finally:
+        with dash._state_lock:
+            dash._state["camera"]["exposing"] = False
+    assert r.status_code == 409
+    thread.assert_not_called()
+    with dash._center_lock:
+        assert not dash._center_state["running"]
