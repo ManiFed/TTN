@@ -2805,7 +2805,10 @@ def _bright_neighbour_details(
     outer = stamp[outer_mask]
     if central <= 0 or outer.size == 0:
         return None
-    flat_idx = int(np.argmax(np.where(outer_mask, stamp, -np.inf)))
+    valid_outer = outer_mask & np.isfinite(stamp)
+    if not np.any(valid_outer):
+        return None
+    flat_idx = int(np.argmax(np.where(valid_outer, stamp, -np.inf)))
     ny, nx = np.unravel_index(flat_idx, stamp.shape)
     neighbour = float(stamp[ny, nx])
     if not (neighbour >= max(8.0 * max(sky_std, 1e-6), flux_fraction * central)):
