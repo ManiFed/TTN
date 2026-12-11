@@ -19,28 +19,58 @@ def _fake_result():
                            as_dict=lambda: {"success": True})
 
 
-def test_centering_replaces_the_old_commanded_slew():
-    dash._remember_commanded_slew(5.2516, 11.5, label="api_slew")  # old field
-    with patch("alpaca.platesolve.center_on_target_device",
-               return_value=_fake_result()):
+class _Mount:
+    def __init__(self):
+        self.slews = []
+
+    def slew_to_coordinates(self, ra_h, dec):
+        self.slews.append((ra_h, dec))
+
+
+def _centering(gotos, *, raises=None):
+    """A centering run that issues ``gotos`` (mount coords) and then ends."""
+    def fake(telescope, camera, *a, **k):
+        for ra_h, dec in gotos:
+            telescope.slew_to_coordinates(ra_h, dec)
+        if raises is not None:
+            raise raises
+        return _fake_result()
+    return fake
+
+
+def _run(fake):
+    with patch.object(dash, "_tel", _Mount()), \
+            patch("alpaca.platesolve.center_on_target_device", side_effect=fake):
         dash._center_run_body(109.32363, -3.5, exposure_s=2.0,
                               tolerance_arcmin=2.0, max_iterations=3,
                               settle_s=0.0)
+
+
+def test_centering_replaces_the_old_commanded_slew():
+    dash._remember_commanded_slew(5.2516, 11.5, label="api_slew")  # old field
+    _run(_centering([(109.32363 / 15.0, -3.5)]))
     ra_h, dec = dash._commanded_slew_radec()
     assert abs(ra_h - 109.32363 / 15.0) < 1e-9
     assert dec == -3.5
     assert dash._state["last_commanded_slew"]["label"] == "center"
 
 
-def test_failed_centering_still_points_the_guard_at_the_new_target():
+def test_guard_keeps_the_offset_corrected_mount_position():
+    """With an optical offset, centering parks the mount away from the sky
+    target on purpose; the guard must keep that, not the sky target."""
+    dash._remember_commanded_slew(5.2516, 11.5, label="api_slew")
+    sky = (109.32363 / 15.0, -3.5)
+    corrected = (sky[0], -5.5)  # mount commanded 2 deg south to land on target
+    _run(_centering([sky, corrected]))
+    assert dash._commanded_slew_radec() == corrected
+
+
+def test_failed_centering_still_points_the_guard_at_its_last_goto():
     from alpaca.platesolve import CenteringError
 
     dash._remember_commanded_slew(5.2516, 11.5, label="api_slew")
-    with patch("alpaca.platesolve.center_on_target_device",
-               side_effect=CenteringError("No solution found!")):
-        dash._center_run_body(49.64366, -8.5, exposure_s=2.0,
-                              tolerance_arcmin=2.0, max_iterations=3,
-                              settle_s=0.0)
+    _run(_centering([(49.64366 / 15.0, -8.5)],
+                    raises=CenteringError("No solution found!")))
     ra_h, dec = dash._commanded_slew_radec()
     assert abs(ra_h - 49.64366 / 15.0) < 1e-9 and dec == -8.5
 

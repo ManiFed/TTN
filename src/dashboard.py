@@ -3185,8 +3185,11 @@ class _LockedDeviceProxy:
     # requiring a restart to clear (issue #79).
     LOCK_TIMEOUT_S = 120.0
 
-    def __init__(self, target):
+    def __init__(self, target, after_call: Optional[dict] = None):
         self._target = target
+        # name -> fn(*args, **kwargs), run after a successful call while the
+        # lock is still held, so bookkeeping stays in step with the device.
+        self._after_call = after_call or {}
 
     def __getattr__(self, name):
         attr = getattr(self._target, name)
@@ -3203,7 +3206,11 @@ class _LockedDeviceProxy:
                     "operation appears to be stuck holding it."
                 )
             try:
-                return attr(*args, **kwargs)
+                result = attr(*args, **kwargs)
+                hook = self._after_call.get(name)
+                if hook is not None:
+                    hook(*args, **kwargs)
+                return result
             finally:
                 _device_lock.release()
 
@@ -3276,13 +3283,6 @@ def _center_run_body(
     )
     radius   = float(phot.get("astap_search_radius", 10))
 
-    # Centering commands gotos to this target, so it becomes the pointing a
-    # later manual expose guards. Without this the expose kept the previous
-    # /api/slew target, saw the mount "leave" it at once and reslewed back
-    # there, taking frames named for this target on the old field.
-    _remember_commanded_slew(target_ra_deg / 15.0, target_dec_deg,
-                             label="center")
-
     def _cancelled() -> bool:
         with _center_lock:
             return _center_state["cancelled"]
@@ -3304,8 +3304,17 @@ def _center_run_body(
     # so it is cleared whichever path is taken here, and a run that has
     # already ended can't clear the flag of a newer one.
     try:
+        # Each centering goto becomes the pointing a later manual expose
+        # guards, in mount coordinates: after an offset correction the mount
+        # sits away from the sky target on purpose. Without this the expose
+        # kept the previous /api/slew target, saw the mount "leave" it at once
+        # and reslewed back there, shooting the old field under this name.
+        mount = _LockedDeviceProxy(_tel, after_call={
+            "slew_to_coordinates": lambda ra_h, dec, *a, **k:
+                _remember_commanded_slew(ra_h, dec, label="center"),
+        })
         result = center_on_target_device(
-            _LockedDeviceProxy(_tel), _LockedDeviceProxy(_cam),
+            mount, _LockedDeviceProxy(_cam),
             target_ra_deg, target_dec_deg,
             exposure_s=exposure_s,
             tolerance_arcmin=tolerance_arcmin,
@@ -6054,8 +6063,8 @@ def api_slew():
                 _check_mount_idle_for_slew()
                 _sync_mount_site_time("slew")
                 _tel.begin_slew(ra, dec)
+                _remember_commanded_slew(ra, dec, label="api_slew")
             _mark_slew_started()
-            _remember_commanded_slew(ra, dec, label="api_slew")
         except Exception as exc:
             if (busy := _slew_busy_response(exc)) is not None:
                 return busy
@@ -6120,7 +6129,7 @@ def api_nudge():
     try:
         with _device_lock:
             _tel.begin_slew(new_ra, new_dec)
-        _remember_commanded_slew(new_ra, new_dec, label="nudge")
+            _remember_commanded_slew(new_ra, new_dec, label="nudge")
     except Exception as exc:
         logger.error("Nudge slew failed: %s", exc)
         logger.exception("Nudge slew failed")
@@ -6149,10 +6158,10 @@ def api_move_axis():
         with _device_lock:
             _tel.move_axis(0, ra_rate)
             _tel.move_axis(1, dec_rate)
-        # A hand-driven move has no target to return to, so drop the old one;
-        # the next manual expose then guards wherever the mount ends up.
-        with _state_lock:
-            _state["last_commanded_slew"] = None
+            # A hand-driven move has no target to return to, so drop the old
+            # one; the next manual expose then guards wherever the mount ends.
+            with _state_lock:
+                _state["last_commanded_slew"] = None
         return jsonify({"ok": True})
     except Exception as exc:
         logger.error("MoveAxis failed: %s", exc)
