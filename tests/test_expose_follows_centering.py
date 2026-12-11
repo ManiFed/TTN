@@ -11,7 +11,16 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 import src.dashboard as dash
+
+
+@pytest.fixture(autouse=True)
+def _no_leftover_slew_record():
+    """Leave no goto record (a pending Alt-Az one makes an expose wait)."""
+    yield
+    dash._forget_commanded_slew()
 
 
 def _fake_result():
@@ -284,4 +293,216 @@ def test_expose_waits_for_a_goto_before_guarding_the_live_position():
         r = dash.app.test_client().post("/api/camera/expose",
                                         json={"duration": 2})
     assert r.status_code == 200, r.get_json()
+    assert dash._commanded_slew_radec() == (8.0, 0.0)
+
+
+def _export_coadd(tmp_path):
+    """Export a one-frame coadd; returns (FITS header cards, photometry kwargs)."""
+    written = {}
+    stacker = SimpleNamespace(
+        frames_stacked=1, filter_name=None,
+        write_fits=lambda d, f, header_cards=None:
+            written.update(header_cards or {}) or True)
+    enqueued = {}
+    with patch.object(dash, "_fits_export_dir", return_value=str(tmp_path)), \
+            patch.object(dash, "_cam", None), \
+            patch.object(dash, "_enqueue_photometry",
+                         side_effect=lambda path, **k: enqueued.update(k)):
+        assert dash._export_live_stack_science(stacker, target_name="V1")
+    return written, enqueued
+
+
+def test_coadd_after_centering_and_manual_expose_uses_the_sky_target(tmp_path):
+    """Centering → manual expose → coadd: the FITS header and the photometry
+    position are the star, not the offset-corrected mount position."""
+    sky = (109.32363 / 15.0, -3.5)
+    _run(_centering([sky, (sky[0], -5.5)]))
+
+    def no_frame(_binning):
+        raise ValueError("stop after the guard is set")
+
+    cam = SimpleNamespace(set_binning=no_frame, abort_exposure=lambda: None)
+    with patch.object(dash, "_cam", cam), \
+            patch.object(dash.threading, "Thread", _SyncThread), \
+            patch.object(dash, "_mount_left_target", return_value=False):
+        r = dash.app.test_client().post("/api/camera/expose",
+                                        json={"duration": 2})
+    assert r.status_code == 200, r.get_json()
+    cards, phot = _export_coadd(tmp_path)
+    assert abs(cards["RA"] - 109.32363) < 1e-6 and cards["DEC"] == -3.5
+    assert abs(phot["ra_deg"] - 109.32363) < 1e-6 and phot["dec_deg"] == -3.5
+
+
+def test_failed_centering_gives_a_coadd_no_coordinates(tmp_path):
+    """A centering that never confirmed the field must not stamp its target
+    on a coadd; the guard still keeps its last goto."""
+    from alpaca.platesolve import CenteringError
+
+    _run(_centering([(8.0, 0.0)], raises=CenteringError("No solution found!")))
+    assert dash._commanded_slew_radec() == (8.0, 0.0)
+    cards, phot = _export_coadd(tmp_path)
+    assert "RA" not in cards and "DEC" not in cards
+    assert phot["ra_deg"] is None and phot["dec_deg"] is None
+
+
+class _PausingDict(dict):
+    """A dict whose ``get(key)`` pauses once in the named thread, so the other
+    request runs between that read and whatever its caller does next."""
+
+    def __init__(self, src, key, thread_name, reached):
+        super().__init__(src)
+        self._key, self._thread, self._reached = key, thread_name, reached
+
+    def get(self, k, d=None):
+        import threading as _th
+        v = super().get(k, d)
+        if (k == self._key and _th.current_thread().name == self._thread
+                and not self._reached.is_set()):
+            self._reached.set()
+            _th.Event().wait(0.3)
+        return v
+
+
+def _start_together(first):
+    """Start /api/center/run and /api/camera/expose so the second arrives
+    while the first sits between its check of the other and its own claim.
+    Returns ({route: status}, number of worker threads started)."""
+    import threading as real_threading
+
+    RealThread = real_threading.Thread   # dash.threading is this module
+    reached = real_threading.Event()
+    started = []
+
+    class _Recorder:
+        def __init__(self, target=None, **k):
+            self.target = target
+
+        def start(self):
+            started.append(self.target)
+
+    results = {}
+
+    def center():
+        if first != "center":
+            reached.wait(2)
+        results["center"] = dash.app.test_client().post(
+            "/api/center/run", json={"ra": 7.288, "dec": -3.5}).status_code
+
+    def expose():
+        if first != "expose":
+            reached.wait(2)
+        results["expose"] = dash.app.test_client().post(
+            "/api/camera/expose", json={"duration": 2}).status_code
+
+    camera, center_state = dash._state["camera"], dash._center_state
+    if first == "center":   # pause after centering reads the expose latch
+        paused = patch.dict(dash._state, {"camera": _PausingDict(
+            camera, "exposing", "center", reached)})
+    else:                   # pause after the expose reads centering's state
+        paused = patch.object(dash, "_center_state", _PausingDict(
+            center_state, "running", "expose", reached))
+    try:
+        with paused, \
+                patch.object(dash, "_tel", _Mount()), \
+                patch.object(dash, "_cam", SimpleNamespace()), \
+                patch.object(dash, "_preview_commands_allowed", return_value=True), \
+                patch.object(dash, "_slew_rejection", return_value=None), \
+                patch.object(dash.threading, "Thread", _Recorder):
+            workers = [RealThread(target=center, name="center"),
+                       RealThread(target=expose, name="expose")]
+            for w in workers:
+                w.start()
+            for w in workers:
+                w.join(5)
+    finally:
+        with dash._center_lock:
+            dash._center_state["running"] = False
+        with dash._state_lock:
+            dash._state["camera"]["exposing"] = False
+    return results, len(started)
+
+
+def test_expose_arriving_mid_centering_start_is_refused():
+    results, started = _start_together("center")
+    assert results["center"] in (200, 202), results
+    assert results["expose"] == 409, results
+    assert started == 1
+
+
+def test_centering_arriving_mid_expose_start_is_refused():
+    results, started = _start_together("expose")
+    assert results["expose"] == 200, results
+    assert results["center"] == 409, results
+    assert started == 1
+
+
+def test_internal_centering_leaves_a_manual_expose_alone():
+    """Photometry recovery centering checks the expose latch under the same
+    lock it claims its run with."""
+    with dash._state_lock:
+        dash._state["camera"]["exposing"] = True
+    try:
+        with patch.object(dash, "_center_run_body") as body, \
+                pytest.raises(RuntimeError, match="Science capture active"):
+            dash._run_centering_bg(109.3, -3.5, 2.0, 2.0, 3, 0.0)
+    finally:
+        with dash._state_lock:
+            dash._state["camera"]["exposing"] = False
+    body.assert_not_called()
+    with dash._center_lock:
+        assert not dash._center_state["running"]
+
+
+class _LaggingMount:
+    """A driver that never reports Slewing; ``where(t)`` gives the position
+    t seconds after the goto was accepted."""
+
+    def __init__(self, where):
+        import time as _t
+        self.t0 = _t.monotonic()
+        self.where = where
+
+    def is_slewing(self):
+        return False
+
+    def position(self):
+        import time as _t
+        return self.where(_t.monotonic() - self.t0)
+
+
+def _expose_after_altaz_goto(mount):
+    def no_frame(_binning):
+        raise ValueError("stop after the guard is set")
+
+    cam = SimpleNamespace(set_binning=no_frame, abort_exposure=lambda: None)
+    dash._remember_commanded_slew(5.2516, 11.5, label="center")
+    r = _altaz_slew(SimpleNamespace(begin_slew_altaz=lambda alt, az: None))
+    assert r.status_code == 200, r.get_json()
+    with dash._state_lock:
+        dash._state["telescope"]["slewing"] = False   # a poller read cleared it
+    with patch.object(dash, "_tel", mount), \
+            patch.object(dash, "_cam", cam), \
+            patch.object(dash, "_read_mount_radec", side_effect=mount.position), \
+            patch.object(dash, "_PENDING_GOTO_SETTLE_S", 0.3), \
+            patch.object(dash, "_STILL_CHECK_INTERVAL_S", 0.1), \
+            patch.object(dash.threading, "Thread", _SyncThread), \
+            patch.object(dash, "_mount_left_target", return_value=False):
+        r = dash.app.test_client().post("/api/camera/expose",
+                                        json={"duration": 2})
+    assert r.status_code == 200, r.get_json()
+
+
+def test_expose_waits_out_a_goto_the_driver_has_not_reported_yet():
+    """Right after an Alt-Az goto the mount hasn't moved and the driver says
+    it isn't slewing. The guard must not take that starting point."""
+    mount = _LaggingMount(lambda t: (7.5, 0.0) if t < 0.2 else (8.0, 0.0))
+    _expose_after_altaz_goto(mount)
+    assert dash._commanded_slew_radec() == (8.0, 0.0)
+
+
+def test_expose_waits_until_an_altaz_goto_stops_moving():
+    """The driver never reports Slewing while the mount is still moving."""
+    mount = _LaggingMount(
+        lambda t: (7.5 + 0.5 * min(1.0, max(0.0, t - 0.2) / 0.6), 0.0))
+    _expose_after_altaz_goto(mount)
     assert dash._commanded_slew_radec() == (8.0, 0.0)

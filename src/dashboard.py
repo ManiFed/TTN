@@ -16,6 +16,7 @@ import copy
 import io
 import json
 import logging
+import math
 import os
 import pathlib
 import platform
@@ -717,12 +718,16 @@ def _camera_unreachable_exc(exc: BaseException) -> bool:
 
 def _remember_commanded_slew(ra_h: float, dec_deg: float, *, label: str = "",
                              sky_ra_h: Optional[float] = None,
-                             sky_dec_deg: Optional[float] = None) -> None:
+                             sky_dec_deg: Optional[float] = None,
+                             verified: bool = True) -> None:
     """Persist the last operator/schedule commanded RA/Dec for mid-expose gates.
 
     ``ra``/``dec`` are mount coordinates (what the guard compares with).
     ``sky_ra``/``sky_dec`` are the celestial target when it differs, e.g.
     after an offset-corrected centering; FITS headers and photometry use it.
+    ``verified=False`` marks a centering goto the plate solver has not yet
+    confirmed: the guard still uses it, but a coadd gets no coordinates from
+    it until _confirm_centered_record() runs.
     """
     entry = {
         "ra": float(ra_h),
@@ -733,8 +738,18 @@ def _remember_commanded_slew(ra_h: float, dec_deg: float, *, label: str = "",
     if sky_ra_h is not None and sky_dec_deg is not None:
         entry["sky_ra"] = float(sky_ra_h)
         entry["sky_dec"] = float(sky_dec_deg)
+    if not verified:
+        entry["unverified"] = True
     with _state_lock:
         _state["last_commanded_slew"] = entry
+
+
+def _confirm_centered_record() -> None:
+    """A centering run succeeded: its last goto's sky target is now trusted."""
+    with _state_lock:
+        last = _state.get("last_commanded_slew")
+        if last and last.get("label") == "center":
+            last.pop("unverified", None)
 
 
 # A commanded slew older than this is not useful for tonight's expose or coadd.
@@ -748,7 +763,8 @@ def _commanded_sky_radec() -> tuple:
         ra = last.get("sky_ra", last.get("ra"))
         dec = last.get("sky_dec", last.get("dec"))
         ts = last.get("ts") or 0.0
-    if ra is None or dec is None:
+        unverified = bool(last.get("unverified"))
+    if ra is None or dec is None or unverified:
         return None, None
     if time.time() - float(ts) > _COMMANDED_SLEW_MAX_AGE_S:
         return None, None
@@ -756,31 +772,120 @@ def _commanded_sky_radec() -> tuple:
 
 
 
+# An accepted goto with no RA/Dec of its own (Alt-Az) leaves a "pending"
+# record. The driver can report Slewing a moment after it accepts a goto, so
+# a "not slewing" reading counts only after this long and once the position
+# has stopped changing between reads.
+_PENDING_GOTO_SETTLE_S = 5.0
+_STILL_CHECK_INTERVAL_S = 1.0
+_STILL_TOLERANCE_DEG = 0.02
+
+
+def _mark_pending_goto(label: str) -> None:
+    """Record that a goto with no RA/Dec record was accepted. Call it under
+    _device_lock in the same block that issues the goto."""
+    with _state_lock:
+        _state["last_commanded_slew"] = {
+            "pending": True, "label": str(label or ""), "ts": time.time()}
+
+
+def _pending_goto_age_s() -> Optional[float]:
+    """Seconds since the pending goto was accepted, or None if there is none."""
+    with _state_lock:
+        last = _state.get("last_commanded_slew") or {}
+        if not last.get("pending"):
+            return None
+        age = time.time() - float(last.get("ts") or 0.0)
+    return None if age > _COMMANDED_SLEW_MAX_AGE_S else age
+
+
+def _same_position(a: tuple, b: tuple) -> bool:
+    if None in a or None in b:
+        return False
+    dra = abs(a[0] - b[0]) * 15.0
+    dra = min(dra, 360.0 - dra) * math.cos(math.radians(a[1]))
+    return math.hypot(dra, a[1] - b[1]) <= _STILL_TOLERANCE_DEG
+
+
+def _mount_moving_now(prev_pos: Optional[tuple], *, use_flag: bool) -> tuple:
+    """(moving, position) for one stillness check.
+
+    With a pending goto, "not slewing" counts only once the settle time has
+    passed and the position matches the previous read. Without one, the
+    status flag set by _mark_slew_started counts while ``use_flag`` is set,
+    covering the moment before the driver reports Slewing.
+    """
+    if _tel is None:
+        return False, None
+    try:
+        if _tel.is_slewing():
+            return True, None
+    except Exception:
+        pass
+    age = _pending_goto_age_s()
+    if age is None:
+        if not use_flag:
+            return False, None
+        with _state_lock:
+            return bool(_state["telescope"].get("slewing")), None
+    if age < _PENDING_GOTO_SETTLE_S:
+        return True, None
+    pos = _read_mount_radec()
+    if prev_pos is None or not _same_position(prev_pos, pos):
+        return True, pos
+    return False, pos
+
+
 def _wait_mount_still(timeout_s: float = 180.0,
                       cancel_check=None) -> bool:
     """Wait until the mount is not slewing; False on timeout or cancel.
 
-    A goto with no RA/Dec record (Alt-Az) clears the old record, so an expose
-    started during it would guard whatever position the mount had reached.
-    The status flag set by _mark_slew_started counts for the first few
-    seconds, before the driver itself reports Slewing.
+    A goto with no RA/Dec record (Alt-Az) leaves a pending record, so an
+    expose started during it would otherwise guard whatever position the
+    mount had reached. The status flag counts for the first few seconds of a
+    wait with no pending goto, before the driver itself reports Slewing.
     """
     start = time.monotonic()
+    prev_pos: Optional[tuple] = None
     while True:
-        try:
-            moving = bool(_tel is not None and _tel.is_slewing())
-        except Exception:
-            moving = False
-        if not moving and time.monotonic() - start < 3.0:
-            with _state_lock:
-                moving = bool(_state["telescope"].get("slewing"))
+        moving, prev_pos = _mount_moving_now(
+            prev_pos, use_flag=time.monotonic() - start < 3.0)
         if not moving:
             return True
         if cancel_check is not None and cancel_check():
             return False
         if time.monotonic() - start > timeout_s:
             return False
-        time.sleep(0.5)
+        time.sleep(_STILL_CHECK_INTERVAL_S if _pending_goto_age_s() is not None else 0.5)
+
+
+def _capture_live_guard(timeout_s: float = 180.0) -> tuple:
+    """(ra_h, dec_deg, error) for a manual expose with no recorded goto.
+
+    Waits for any goto to finish, then reads and records the live position
+    under _device_lock, where no new goto can start. A goto accepted between
+    the wait and the lock sends it back to waiting; a goto that recorded its
+    own target meanwhile is used as is.
+    """
+    deadline = time.monotonic() + timeout_s
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0 or not _wait_mount_still(timeout_s=left,
+                                              cancel_check=_expose_cancel.is_set):
+            if _expose_cancel.is_set():
+                return None, None, None
+            return None, None, "Mount still slewing — expose once it stops"
+        with _device_lock:
+            ra, dec = _commanded_slew_radec()
+            if ra is not None and dec is not None:
+                return ra, dec, None
+            age = _pending_goto_age_s()
+            if age is not None and age < _PENDING_GOTO_SETTLE_S:
+                continue  # a new goto started after the wait returned
+            ra, dec = _read_mount_radec()
+            if ra is not None and dec is not None:
+                _remember_commanded_slew(ra, dec, label="api_expose")
+            return ra, dec, None
 
 
 def _forget_commanded_slew() -> None:
@@ -3302,6 +3407,12 @@ def _run_centering_bg(
     """
     if claimed_run_id is None:
         with _center_lock:
+            # Same ownership check as /api/center/run: a manual expose that
+            # reserved the camera keeps it (issue #116).
+            with _state_lock:
+                if _state["camera"].get("exposing"):
+                    raise RuntimeError("Science capture active — refusing "
+                                       "centering (issue #116)")
             claimed_run_id = int(_center_state.get("run_id") or 0) + 1
             _center_state.update({
                 "running": True, "cancelled": False,
@@ -3394,7 +3505,7 @@ def _center_run_body(
                     _remember_commanded_slew(
                         ra_h, dec, label="center",
                         sky_ra_h=target_ra_deg / 15.0,
-                        sky_dec_deg=target_dec_deg),
+                        sky_dec_deg=target_dec_deg, verified=False),
             })
         result = center_on_target_device(
             mount, _LockedDeviceProxy(_cam),
@@ -3415,6 +3526,7 @@ def _center_run_body(
         with _center_lock:
             _center_state["result"] = result.as_dict()
         if result.success:
+            _confirm_centered_record()
             logger.info("Auto-centering succeeded — target centered within %.2f′",
                         result.error_arcmin)
         else:
@@ -3865,7 +3977,7 @@ def _scan_slew_to(alt: float, az: float) -> None:
     """
     try:
         with _device_lock:
-            _forget_commanded_slew()
+            _mark_pending_goto("horizon_scan")
             _tel.begin_slew_altaz(alt, az)
         _wait_slew_complete()
         return
@@ -3885,7 +3997,7 @@ def _scan_slew_to(alt: float, az: float) -> None:
     coord = SkyCoord(alt=alt * u.deg, az=az * u.deg, frame=frame)
     eq    = coord.icrs
     with _device_lock:
-        _forget_commanded_slew()
+        _mark_pending_goto("horizon_scan")
         _tel.slew_to_coordinates(float(eq.ra.deg) / 15.0, float(eq.dec.deg))
 
 
@@ -6088,11 +6200,12 @@ def api_slew():
             with _device_lock:
                 _check_mount_idle_for_slew()
                 _sync_mount_site_time("slew")
-                # An Alt-Az goto has no RA/Dec record of its own; drop the
-                # old one so a later expose guards the live position.
-                _forget_commanded_slew()
+                # An Alt-Az goto has no RA/Dec record of its own; replace the
+                # old one with a pending marker so a later expose waits for
+                # the goto to finish and then guards the live position.
+                _mark_pending_goto("api_slew_altaz")
                 _tel.begin_slew_altaz(alt, az)
-            _mark_slew_started()
+                _mark_slew_started()
         except Exception as exc:
             if (busy := _slew_busy_response(exc)) is not None:
                 return busy
@@ -6114,9 +6227,9 @@ def api_slew():
                 dec_d = float(eq.dec.deg)
                 with _device_lock:
                     _check_mount_idle_for_slew()
-                    _forget_commanded_slew()
+                    _mark_pending_goto("api_slew_altaz")
                     _tel.begin_slew(ra_h, dec_d)
-                _mark_slew_started()
+                    _mark_slew_started()
                 logger.info("Alt-Az fallback slew: RA=%.4f h  Dec=%.4f °", ra_h, dec_d)
             except Exception as exc2:
                 if (busy := _slew_busy_response(exc2)) is not None:
@@ -6370,13 +6483,7 @@ def api_expose():
             # (sky_ra/sky_dec) still reaches a later coadd. Wait out a goto
             # first (an Alt-Az slew leaves no record), or the guard would
             # hold a point on the way.
-            if _wait_mount_still(cancel_check=_expose_cancel.is_set):
-                cmd_ra, cmd_dec = _read_mount_radec()
-                if cmd_ra is not None and cmd_dec is not None:
-                    _remember_commanded_slew(cmd_ra, cmd_dec, label="api_expose")
-            else:
-                guard_error = ("Mount still slewing — expose once it stops"
-                               if not _expose_cancel.is_set() else None)
+            cmd_ra, cmd_dec, guard_error = _capture_live_guard()
 
         def _cancel_if_parked_or_abort() -> bool:
             if _expose_cancel.is_set():
