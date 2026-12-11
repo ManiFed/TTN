@@ -348,8 +348,18 @@ class Telescope:
             # some report a successful PUT without changing tracking at all.
             # Do not report the fallback as successful until the device itself
             # confirms the state change.
+            def _tracking_stopped():
+                value = self._c._get("tracking")
+                # Require an explicit Boolean false. A missing/null value can
+                # pass AlpacaClient._require_value() and would be coerced to
+                # False by is_tracking(), which would falsely confirm success.
+                if not isinstance(value, bool):
+                    logger.debug("Tracking stop check got non-Boolean value %r", value)
+                    return False
+                return value is False
+
             self._c.wait_for(
-                lambda: not self.is_tracking(),
+                _tracking_stopped,
                 poll_interval=0.25,
                 timeout=_TRACKING_STOP_VERIFY_TIMEOUT_S,
                 label="tracking stop",
