@@ -2433,11 +2433,32 @@ def _get_comparison_stars_atlas(
         pass
     coord = SkyCoord(ra=ra_deg * u.deg, dec=dec_deg * u.deg)
 
-    try:
-        result = viz.query_region(coord, radius=field_radius_deg * u.deg,
-                                  catalog=["J/ApJ/867/105/refcat2"])
-    except Exception as exc:
-        logger.warning("ATLAS-REFCAT2 Vizier query failed: %s", exc)
+    # CDS can return 404 for its VOTable endpoint while the catalog itself
+    # remains available. Retry that endpoint failure against the Harvard mirror
+    # before treating this catalog as unavailable.
+    result = None
+    query_error = None
+    mirrors = [viz.VIZIER_SERVER, "vizier.cfa.harvard.edu"]
+    for mirror in dict.fromkeys(mirrors):
+        viz.VIZIER_SERVER = mirror
+        try:
+            result = viz.query_region(
+                coord, radius=field_radius_deg * u.deg,
+                catalog=["J/ApJ/867/105/refcat2"])
+            query_error = None
+            break
+        except Exception as exc:
+            query_error = exc
+            response = getattr(exc, "response", None)
+            if getattr(response, "status_code", None) != 404:
+                break
+
+    if query_error is not None:
+        response = getattr(query_error, "response", None)
+        body = getattr(response, "text", "") or ""
+        logger.warning(
+            "ATLAS-REFCAT2 Vizier query failed: %s; response body: %s",
+            query_error, body[:2000])
         return []
 
     if not result or len(result) == 0:
