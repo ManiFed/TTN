@@ -1653,6 +1653,8 @@ def _capture_image(fits_path: Optional[str] = None,
                     hdr["FILTER"] = filt[:68]
                 if item_id:
                     hdr["BSITEM"] = item_id[:68]
+                if _rehearsal_active():
+                    hdr[REHEARSAL_FITS_KEY] = (True, "rehearsal frame: local files only")
                 hdu = _fits.PrimaryHDU(data=sci.astype(np.float32), header=hdr)
                 pathlib.Path(fits_path).parent.mkdir(parents=True, exist_ok=True)
                 hdu.writeto(fits_path, overwrite=True)
@@ -2291,6 +2293,31 @@ def _frame_has_target(fits_path: str, cfg: dict) -> bool:
         return False
 
 
+REHEARSAL_FITS_KEY = "TTNREHRS"
+
+
+def _rehearsal_active() -> bool:
+    """True while an AAVSO rehearsal (aavso_submission.preflight) is on."""
+    try:
+        return bool(_aavso_preflight(
+            _load_config(), cloud_connected=_cloud is not None).get("rehearsal"))
+    except Exception:
+        return False
+
+
+def _is_rehearsal_frame(fits_path: str) -> bool:
+    """True for a frame or coadd saved during a rehearsal. Such a frame stays
+    local whenever it is processed: no cloud upload and no live AAVSO post,
+    even after a restart with the cloud on or dry_run off."""
+    try:
+        from astropy.io import fits as _fits
+        with _fits.open(fits_path, memmap=False,
+                        ignore_missing_simple=True) as hdul:
+            return bool(hdul[0].header.get(REHEARSAL_FITS_KEY, False))
+    except Exception:
+        return False
+
+
 def _maybe_report_characterization() -> None:
     """Ship the rolling measured-optics medians to the registry when due."""
     if _cloud is None:
@@ -2304,9 +2331,10 @@ def _maybe_report_characterization() -> None:
         logger.debug("Characterization report skipped: %s", exc)
 
 
-def _run_survey_only(fits_path: str, cfg: dict) -> None:
+def _run_survey_only(fits_path: str, cfg: dict, *, local_only: bool = False) -> None:
     """Contributor path: no telescope, no plan, no target — just harvest
-    every star in the frame and ship the source list to the cloud."""
+    every star in the frame and ship the source list to the cloud.
+    ``local_only`` (a rehearsal frame) keeps the result off the cloud."""
     result = _run_survey_pipeline(fits_path, cfg)
     if not result:
         logger.info("Survey pipeline produced no result for %s",
@@ -2315,6 +2343,8 @@ def _run_survey_only(fits_path: str, cfg: dict) -> None:
     sources = result.pop("survey_sources", [])
     logger.info("Survey-only frame: %d sources from %s",
                 len(sources), result.get("fits_file"))
+    if local_only:
+        return
     if _cloud is not None and sources:
         from src.calibration_identity import (response_descriptor, response_family,
                                               response_fingerprint, with_filter)
@@ -2387,9 +2417,19 @@ def _run_photometry_bg(fits_path: str, target_name: str | None = None,
                 os.path.basename(fits_path), override or None, override_auid or None,
                 ra_deg, dec_deg,
             )
+        # A rehearsal frame stays local however it reaches the queue again:
+        # AAVSO files are written as a dry run and nothing goes to the cloud.
+        local_only = _is_rehearsal_frame(fits_path)
+        if local_only:
+            aavso_cfg = dict(cfg.get("aavso") or {})
+            aavso_cfg["dry_run"] = True
+            cfg = dict(cfg)
+            cfg["aavso"] = aavso_cfg
+            logger.info("Rehearsal frame %s: local files only",
+                        os.path.basename(fits_path))
         if (cfg.get("photometry", {}).get("survey_enabled", False)
                 and not _frame_has_target(fits_path, cfg)):
-            _run_survey_only(fits_path, cfg)
+            _run_survey_only(fits_path, cfg, local_only=local_only)
             outcome = (True, None)
             return outcome
         # Prefer run_pipeline_ex so rejection stage/reason is auditable when the
@@ -2491,9 +2531,9 @@ def _run_photometry_bg(fits_path: str, target_name: str | None = None,
                 )
                 # Upload the .txt file to the cloud regardless of submission status
                 # so the operator can download and email it to observations@aavso.org
-                if _cloud is not None and sub.get("file_path"):
+                if _cloud is not None and sub.get("file_path") and not local_only:
                     _cloud.upload_aavso_txt(sub["file_path"])
-            if _cloud is not None:
+            if _cloud is not None and not local_only:
                 from src.calibration_identity import response_fingerprint, with_filter
                 fcfg = with_filter(cfg, result.get("physical_filter") or result.get("filter"))
                 result["response_fingerprint"] = response_fingerprint(
@@ -7483,6 +7523,8 @@ def _export_live_stack_science(
     if cmd_ra is not None and cmd_dec is not None:
         cards.setdefault("RA", round(float(cmd_ra) * 15.0, 6))
         cards.setdefault("DEC", round(float(cmd_dec), 6))
+    if _rehearsal_active():
+        cards.setdefault(REHEARSAL_FITS_KEY, True)
     ok = stacker.write_fits(str(date_dir), fname, header_cards=cards)
     if not ok:
         return None
