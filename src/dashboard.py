@@ -3136,8 +3136,9 @@ _center_lock  = threading.Lock()
 _center_state: dict = {
     "running":    False,
     "cancelled":  False,
-    "target_ra":  None,   # degrees
-    "target_dec": None,   # degrees
+    "target_ra_deg":   None,   # degrees
+    "target_dec_deg":  None,   # degrees
+    "target_ra_hours": None,   # same target, in hours (issue #265)
     "iterations": [],     # list of CenterIteration dicts
     "result":     None,   # CenterResult.as_dict() on completion
     "error":      None,
@@ -3159,7 +3160,8 @@ def _claim_center_run(target_ra_deg: float, target_dec_deg: float) -> Optional[i
     run_id = int(_center_state.get("run_id") or 0) + 1
     _center_state.update({
         "running": True, "cancelled": False,
-        "target_ra": target_ra_deg, "target_dec": target_dec_deg,
+        "target_ra_deg": target_ra_deg, "target_dec_deg": target_dec_deg,
+        "target_ra_hours": target_ra_deg / 15.0,
         "iterations": [], "result": None, "error": None,
         "run_id": run_id,
     })
@@ -3229,7 +3231,8 @@ def _run_centering_bg(
             claimed_run_id = int(_center_state.get("run_id") or 0) + 1
             _center_state.update({
                 "running": True, "cancelled": False,
-                "target_ra": target_ra_deg, "target_dec": target_dec_deg,
+                "target_ra_deg": target_ra_deg, "target_dec_deg": target_dec_deg,
+                "target_ra_hours": target_ra_deg / 15.0,
                 "iterations": [], "result": None, "error": None,
                 "run_id": claimed_run_id,
             })
@@ -3282,12 +3285,20 @@ def _center_run_body(
 
     def _progress(it) -> None:
         with _center_lock:
+            # Unit-labelled keys only (issue #265): "commanded_ra": 34.45
+            # could not be told apart from a directed slew in hours.
             _center_state["iterations"].append({
                 "iteration": it.iteration,
-                "commanded_ra": round(it.commanded_ra, 5),
-                "commanded_dec": round(it.commanded_dec, 5),
-                "solved_ra": round(it.solved_ra, 5) if it.solved_ra is not None else None,
-                "solved_dec": round(it.solved_dec, 5) if it.solved_dec is not None else None,
+                "commanded_ra_deg": round(it.commanded_ra, 5),
+                "commanded_dec_deg": round(it.commanded_dec, 5),
+                "slew_ra_hours": (None if getattr(it, "slew_ra_hours", None) is None
+                                  else round(it.slew_ra_hours, 5)),
+                "slew_dec_deg": (None if getattr(it, "slew_dec_deg", None) is None
+                                 else round(it.slew_dec_deg, 5)),
+                "solved_ra_deg": round(it.solved_ra, 5) if it.solved_ra is not None else None,
+                "solved_dec_deg": round(it.solved_dec, 5) if it.solved_dec is not None else None,
+                "solved_ra_hours": (None if it.solved_ra is None
+                                    else round(it.solved_ra / 15.0, 5)),
                 "error_arcmin": round(it.error_arcmin, 3) if it.error_arcmin is not None else None,
                 "solve_error": getattr(it, "solve_error", None),
             })

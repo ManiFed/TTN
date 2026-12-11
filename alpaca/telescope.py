@@ -245,12 +245,16 @@ class Telescope:
         self._c._put("slewtoaltazasync", timeout=30, Altitude=alt, Azimuth=az)
         logger.info("Alt-Az slew commanded: Alt=%.4f °  Az=%.4f °", alt, az)
 
-    def slew_to_coordinates(self, ra: float, dec: float) -> None:
+    def slew_to_coordinates(self, ra: float, dec: float) -> bool:
         """
         Slew to equatorial coordinates and wait until the mount stops moving.
 
         ra  – Right ascension in decimal hours (0–24)
         dec – Declination in decimal degrees (-90 to +90)
+
+        Returns True when the slew was seen to start (or the mount moved),
+        False when the mount never reported Slewing=True and its position did
+        not change — the command was not acted on (issue #265).
         """
         start_ra, start_dec = self.ra(), self.dec()
         logger.info("Current position  RA=%.4f h  Dec=%.4f °", start_ra, start_dec)
@@ -267,11 +271,16 @@ class Telescope:
         )
         if not slew_started:
             end_ra, end_dec = self.ra(), self.dec()
+            moved = (abs(end_ra - start_ra) > 0.001          # 0.001 h ≈ 54″
+                     or abs(end_dec - start_dec) > 0.01)     # 0.01° ≈ 36″
             logger.warning(
-                "Mount never reported Slewing=True — it may not have moved. "
-                "Position after command: RA=%.4f h  Dec=%.4f °", end_ra, end_dec
+                "Mount never reported Slewing=True — %s. "
+                "Commanded RA=%.4f h Dec=%.4f °; position after command: "
+                "RA=%.4f h  Dec=%.4f °",
+                "it moved anyway" if moved else "it did not move",
+                ra, dec, end_ra, end_dec,
             )
-            return
+            return moved
 
         self._c.wait_for(lambda: not self.is_slewing(), timeout=120, label="slew complete")
         end_ra, end_dec = self.ra(), self.dec()
@@ -279,6 +288,7 @@ class Telescope:
             "Slew complete — RA=%.4f h  Dec=%.4f °  (ΔRA=%.4f h  ΔDec=%.4f °)",
             end_ra, end_dec, end_ra - start_ra, end_dec - start_dec,
         )
+        return True
 
     def verify_movement(self, ra_delta: float = 0.1, dec_delta: float = 0.0) -> bool:
         """
