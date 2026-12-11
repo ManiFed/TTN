@@ -5920,6 +5920,61 @@ def _slew_failed_response(exc: Exception):
     return jsonify({"error": message}), 500
 
 
+def _monitor_slew_residual(commanded_ra_h: float, commanded_dec_deg: float,
+                           *, timeout_s: float = 90.0) -> None:
+    """Log the mount-reported residual after an equatorial goto settles.
+
+    This is diagnostic against the mount's own RA/Dec readback. It does not
+    establish physical sky position; use plate-solve centering for that.
+    """
+    telescope = _tel
+    if telescope is None:
+        return
+    deadline = time.monotonic() + timeout_s
+    # Give drivers that acknowledge an async PUT before moving time to start.
+    time.sleep(1.0)
+    idle_reads = 0
+    while time.monotonic() < deadline:
+        try:
+            slewing = telescope.is_slewing()
+            if type(slewing) is not bool:
+                logger.warning("Slew residual unavailable: mount returned an invalid Slewing value")
+                return
+            if slewing:
+                idle_reads = 0
+            else:
+                idle_reads += 1
+                if idle_reads >= 2:
+                    actual_ra_h = float(telescope.ra())
+                    actual_dec_deg = float(telescope.dec())
+                    from alpaca.platesolve import angular_separation_arcmin
+                    residual_arcmin = angular_separation_arcmin(
+                        actual_ra_h * 15.0, actual_dec_deg,
+                        commanded_ra_h * 15.0, commanded_dec_deg,
+                    )
+                    residual_ra_h = (actual_ra_h - commanded_ra_h + 12.0) % 24.0 - 12.0
+                    residual_dec_deg = actual_dec_deg - commanded_dec_deg
+                    level = logging.WARNING if residual_arcmin > 10.0 else logging.INFO
+                    logger.log(
+                        level,
+                        "Slew settled: mount-reported RA=%.6fh Dec=%+.6f°; "
+                        "residual ΔRA=%+.6fh ΔDec=%+.6f° (%.2f′)%s",
+                        actual_ra_h, actual_dec_deg, residual_ra_h,
+                        residual_dec_deg, residual_arcmin,
+                        " — plate solve required to confirm physical pointing"
+                        if residual_arcmin > 10.0 else "",
+                    )
+                    return
+        except Exception as exc:
+            logger.warning("Slew residual unavailable: %s", exc)
+            return
+        time.sleep(0.5)
+    logger.warning(
+        "Slew residual unavailable: mount did not report a stable settled "
+        "position within %.0fs", timeout_s,
+    )
+
+
 @app.route("/api/slew", methods=["POST"])
 def api_slew():
     if _tel is None:
@@ -6043,6 +6098,10 @@ def api_slew():
                 _tel.begin_slew(ra, dec)
             _mark_slew_started()
             _remember_commanded_slew(ra, dec, label="api_slew")
+            threading.Thread(
+                target=_monitor_slew_residual, args=(ra, dec),
+                name="slew-residual-monitor", daemon=True,
+            ).start()
         except Exception as exc:
             if (busy := _slew_busy_response(exc)) is not None:
                 return busy
