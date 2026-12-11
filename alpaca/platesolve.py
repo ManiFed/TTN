@@ -312,7 +312,15 @@ def center_on_target(
         if sync_fn is not None and not synced and error > max_correction_deg * 60.0:
             synced = True
             try:
+                logger.warning(
+                    "Mount sync requested after a %.2f° plate-solve pointing error — "
+                    "syncing mount coordinates to RA=%.5f° Dec=%.5f°",
+                    error / 60.0, solved_ra, solved_dec)
                 sync_fn(solved_ra / 15.0, solved_dec)
+                logger.warning(
+                    "Mount sync succeeded — mount coordinate frame now matches "
+                    "the plate-solved sky at RA=%.5f° Dec=%.5f°",
+                    solved_ra, solved_dec)
                 commanded_ra, commanded_dec = target_ra, target_dec
                 # The mount's model just changed, so what it did before the
                 # sync says nothing about what it does now.
@@ -553,6 +561,7 @@ def center_on_target_device(
     cancel_check: Optional[Callable[[], bool]] = None,
     progress_cb: Optional[Callable[[CenterIteration], None]] = None,
     astap_path: Optional[str] = None,
+    sync_on_large_error: bool = False,
 ) -> CenterResult:
     """
     Run the auto-centering loop against live ALPACA Telescope + Camera wrappers.
@@ -612,5 +621,8 @@ def center_on_target_device(
         settle_s=settle_s,
         cancel_check=cancel_check,
         progress_cb=progress_cb,
-        sync_fn=getattr(telescope, "sync_to_coordinates", None),
+        # Sync changes the mount's coordinate frame. Require explicit opt-in
+        # in centering config; offset correction is the safe default.
+        sync_fn=(getattr(telescope, "sync_to_coordinates", None)
+                 if sync_on_large_error else None),
     )
