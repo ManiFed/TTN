@@ -263,8 +263,12 @@ def _needs_node_stack():
         pytest.importorskip(mod)
 
 
-def _start_node_session(rig):
+def _start_node_session(rig, camera_wait_s=30):
     """Connect the rig's first NodeAgent to its simulated Seestar and unpark.
+
+    ``camera_wait_s`` is how long the camera may take to connect: longer for a
+    scenario that keeps it down, which the node's supervisor retries on a
+    30 s, 60 s, 120 s backoff.
 
     Returns a small namespace of helpers the flow tests share.
     """
@@ -282,7 +286,8 @@ def _start_node_session(rig):
                           json={"host": "127.0.0.1", "port": inst.sim.port},
                           timeout=60)
         assert r.status_code < 400, r.text + "\n" + log()
-    assert _wait(lambda: (status().get("camera") or {}).get("connected"), 30), log()
+    assert _wait(lambda: (status().get("camera") or {}).get("connected"),
+                 camera_wait_s), log()
     requests.post(node + "/api/standdown/rearm",
                   json={"enable_auto_run": False, "reason": "sim-rig-test"}, timeout=10)
 

@@ -205,6 +205,16 @@ def center_on_target(
     last_error: Optional[float] = None
     last_solve_error: Optional[str] = None
     synced = False
+    # Set when the mount refused the sync: the big solved miss is then real
+    # and is corrected in full rather than in clamped steps (issue #148).
+    sync_refused = False
+    # Secant (Broyden) model of where the mount really points near the
+    # target, solved ~= prev_solved + jac @ (commanded - prev_commanded).
+    # It starts as "a constant offset" (identity) and learns how the error
+    # changes as the mount moves, as it does for an alt-az mount with a bad
+    # level or north reference, whose RA/Dec error is not constant.
+    jac = [[1.0, 0.0], [0.0, 1.0]]
+    prev_pair: Optional[tuple] = None    # ((cmd_ra, cmd_dec), (sol_ra, sol_dec))
 
     def _check_cancel():
         if cancel_check is not None and cancel_check():
@@ -235,8 +245,14 @@ def center_on_target(
             if isinstance(exc, (AlpacaError, TimeoutError)):
                 raise CenteringError(f"Auto-centering capture failed: {exc}") from exc
             raise
+        # Hint the solver with where the mount should be pointing, not where
+        # it was told to go: after an offset correction those differ by the
+        # whole pointing error, which puts a 10° hinted solve out of reach
+        # and every frame through the slow wide fallback (issue #148).
+        hint_ra, hint_dec = _predict_pointing(
+            jac, prev_pair, commanded_ra, commanded_dec)
         try:
-            solved = solve_fn(image, commanded_ra, commanded_dec)
+            solved = solve_fn(image, hint_ra, hint_dec)
         except TypeError as exc:
             # A bad/renamed keyword arg here means the caller and the solver
             # module disagree on the plate-solve call signature (e.g. an
@@ -298,20 +314,35 @@ def center_on_target(
             try:
                 sync_fn(solved_ra / 15.0, solved_dec)
                 commanded_ra, commanded_dec = target_ra, target_dec
+                # The mount's model just changed, so what it did before the
+                # sync says nothing about what it does now.
+                jac = [[1.0, 0.0], [0.0, 1.0]]
+                prev_pair = None
                 continue
             except Exception as exc:
+                sync_refused = True
                 logger.warning("Mount sync failed (%s) — correcting by offset", exc)
 
-        # Apply correction in commanded-space: command_next = command + (target - solved).
-        # RA and Dec are both in degrees here; the mount takes RA in degrees too,
-        # so no cos(dec) scaling is needed — that would amplify corrections at high
-        # declination and cause divergence.
+        # Apply correction in commanded-space: command_next = command + step,
+        # where jac @ step = target - solved. RA and Dec are both in degrees
+        # here; the mount takes RA in degrees too, so no cos(dec) scaling is
+        # needed — that would amplify corrections at high declination and
+        # cause divergence.
+        if prev_pair is not None:
+            jac = _broyden_update(jac, prev_pair, (commanded_ra, commanded_dec),
+                                  (solved_ra, solved_dec))
+        prev_pair = ((commanded_ra, commanded_dec), (solved_ra, solved_dec))
         d_dec = target_dec - solved_dec
-        d_ra = target_ra - solved_ra
         # Wrap RA delta into [-180, 180] so a target near 0h/24h corrects the short way.
-        d_ra = (d_ra + 180.0) % 360.0 - 180.0
-        d_ra = _clamp(d_ra, -max_correction_deg, max_correction_deg)
-        d_dec = _clamp(d_dec, -max_correction_deg, max_correction_deg)
+        d_ra = _wrap180(target_ra - solved_ra)
+        step = _secant_step(jac, d_ra, d_dec)
+        if step is None:
+            jac = [[1.0, 0.0], [0.0, 1.0]]    # a bad solve taught it nonsense
+        else:
+            d_ra, d_dec = step
+        if not sync_refused:
+            d_ra = _clamp(d_ra, -max_correction_deg, max_correction_deg)
+            d_dec = _clamp(d_dec, -max_correction_deg, max_correction_deg)
         commanded_ra = (commanded_ra + d_ra) % 360.0
         commanded_dec = _clamp(commanded_dec + d_dec, -90.0, 90.0)
 
@@ -339,6 +370,57 @@ _LAST_SOLVE_ERROR: Optional[str] = None
 
 def _clamp(v, lo, hi):
     return max(lo, min(hi, v))
+
+
+def _wrap180(d: float) -> float:
+    return (d + 180.0) % 360.0 - 180.0
+
+
+# A move shorter than this says more about noise and drift than about how the
+# pointing error changes, so it does not update the secant model.
+_SECANT_MIN_MOVE_DEG = 0.1
+
+
+def _predict_pointing(jac, prev_pair, cmd_ra: float, cmd_dec: float) -> tuple:
+    """Where a goto to (cmd_ra, cmd_dec) should land, from the last solve."""
+    if prev_pair is None:
+        return cmd_ra, cmd_dec
+    (p_ra, p_dec), (s_ra, s_dec) = prev_pair
+    d_ra, d_dec = _wrap180(cmd_ra - p_ra), cmd_dec - p_dec
+    ra = (s_ra + jac[0][0] * d_ra + jac[0][1] * d_dec) % 360.0
+    dec = _clamp(s_dec + jac[1][0] * d_ra + jac[1][1] * d_dec, -90.0, 90.0)
+    return ra, dec
+
+
+def _broyden_update(jac, prev_pair, cmd: tuple, solved: tuple):
+    """Fold the latest (commanded, solved) pair into the secant model."""
+    (p_ra, p_dec), (ps_ra, ps_dec) = prev_pair
+    dc = (_wrap180(cmd[0] - p_ra), cmd[1] - p_dec)
+    norm2 = dc[0] ** 2 + dc[1] ** 2
+    if norm2 < _SECANT_MIN_MOVE_DEG ** 2:
+        return jac
+    ds = (_wrap180(solved[0] - ps_ra), solved[1] - ps_dec)
+    r0 = ds[0] - (jac[0][0] * dc[0] + jac[0][1] * dc[1])
+    r1 = ds[1] - (jac[1][0] * dc[0] + jac[1][1] * dc[1])
+    new = [[jac[0][0] + r0 * dc[0] / norm2, jac[0][1] + r0 * dc[1] / norm2],
+           [jac[1][0] + r1 * dc[0] / norm2, jac[1][1] + r1 * dc[1] / norm2]]
+    if all(math.isfinite(v) for row in new for v in row):
+        return new
+    return [[1.0, 0.0], [0.0, 1.0]]
+
+
+def _secant_step(jac, d_ra: float, d_dec: float) -> Optional[tuple]:
+    """Solve jac @ step = (d_ra, d_dec). None when the model is near-singular
+    or asks for a much longer move than the miss itself, which only a bad
+    solve would teach it; the caller then takes the plain offset step."""
+    det = jac[0][0] * jac[1][1] - jac[0][1] * jac[1][0]
+    if abs(det) > 0.2:
+        s_ra = (jac[1][1] * d_ra - jac[0][1] * d_dec) / det
+        s_dec = (-jac[1][0] * d_ra + jac[0][0] * d_dec) / det
+        if (math.isfinite(s_ra) and math.isfinite(s_dec)
+                and math.hypot(s_ra, s_dec) <= 2.0 * math.hypot(d_ra, d_dec) + 0.1):
+            return s_ra, s_dec
+    return None
 
 
 def _safe_progress(cb, it):

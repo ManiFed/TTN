@@ -6279,17 +6279,30 @@ def api_expose():
 
         def _one_frame(fits_save_path: str) -> Optional[str]:
             """Expose + at-ImageReady gate + download. May raise."""
+            # Check the pointing the moment ImageReady fires: the Seestar can
+            # jump to a stale position as soon as it has read the frame out,
+            # while it still says EXPOSING (#120, #128), and a check after
+            # expose() returns would throw that on-target frame away.
+            at_ready: dict = {}
+
+            def _gate_at_image_ready() -> None:
+                if cmd_ra is not None and cmd_dec is not None:
+                    at_ready["on_target"] = _verify_pointing(
+                        cmd_ra, cmd_dec,
+                        label=f"at-ImageReady manual {expose_target or ''}")
+
             with _device_lock:
                 _cam.set_binning(binning)
                 _cam.expose(
                     duration=duration, light=True,
                     readout_timeout=readout_timeout,
                     cancel_check=_cancel_if_parked_or_abort,
+                    on_image_ready=_gate_at_image_ready,
+                    stop_check=_expose_cancel.is_set,
                 )
-                if (cmd_ra is not None and cmd_dec is not None
-                        and not _verify_pointing(
-                            cmd_ra, cmd_dec,
-                            label=f"at-ImageReady manual {expose_target or ''}")):
+                if "on_target" not in at_ready:
+                    _gate_at_image_ready()
+                if at_ready.get("on_target") is False:
                     raise ExposureCancelled(
                         "pointing off-target at ImageReady (issues #120/#123)"
                     )
@@ -8292,16 +8305,28 @@ def _run_schedule_observation(idx: int, item: dict) -> None:
             Camera-drop mid-expose (issue #123): reconnect once, then raise
             ExposureCancelled so the existing abort+reslew+retry path runs.
             """
+            # Checked the moment ImageReady fires, not after expose() returns:
+            # the mount can jump as soon as the frame is read out (#120, #128).
+            at_ready: dict = {}
+
+            def _gate_at_image_ready() -> None:
+                at_ready["on_target"] = _verify_pointing(
+                    ra, dec, label=f"at-ImageReady {target} f{frame}")
+
             try:
                 with _device_lock:
                     _cam.set_binning(binning)
                     _cam.expose(
                         duration=exp_dur, light=True,
                         cancel_check=_cancel_if_off_target,
+                        on_image_ready=_gate_at_image_ready,
+                        stop_check=lambda: (_sched_cancelled()
+                                            or _expose_cancel.is_set()),
                     )
-                    # Immediately after readout — before the slow imagearray pull.
-                    if not _verify_pointing(
-                            ra, dec, label=f"at-ImageReady {target} f{frame}"):
+                    # Before the slow imagearray pull.
+                    if "on_target" not in at_ready:
+                        _gate_at_image_ready()
+                    if not at_ready["on_target"]:
                         raise ExposureCancelled(
                             "pointing off-target at ImageReady (issue #120)"
                         )
