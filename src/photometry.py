@@ -2442,15 +2442,32 @@ def _get_comparison_stars_atlas(
     for mirror in dict.fromkeys(mirrors):
         viz.VIZIER_SERVER = mirror
         try:
-            result = viz.query_region(
-                coord, radius=field_radius_deg * u.deg,
-                catalog=["J/ApJ/867/105/refcat2"])
-            # astroquery 0.4.6 can return None for an HTML HTTP failure
-            # instead of raising. A successful empty query is an empty
-            # TableList, so keep None on the fallback/error path.
-            if result is None:
-                raise RuntimeError(
-                    f"VizieR returned no response from {mirror}")
+            query_kwargs = {
+                "radius": field_radius_deg * u.deg,
+                "catalog": ["J/ApJ/867/105/refcat2"],
+            }
+            query_async = getattr(viz, "query_region_async", None)
+            if query_async is not None:
+                # The async API exposes the raw HTTP response. Check status
+                # before parsing, since older astroquery can return None for
+                # HTTP failures without raising.
+                response = query_async(coord, **query_kwargs)
+                status = getattr(response, "status_code", None)
+                if status is not None and not 200 <= status < 300:
+                    response.raise_for_status()
+                result = viz._parse_result(response)
+                if result is None or isinstance(result, str):
+                    error = RuntimeError(
+                        f"Could not parse VizieR response from {mirror}")
+                    error.response = response
+                    raise error
+            else:
+                # Compatibility with simple clients that only expose the
+                # synchronous query method.
+                result = viz.query_region(coord, **query_kwargs)
+                if result is None:
+                    raise RuntimeError(
+                        f"VizieR returned no response from {mirror}")
             query_error = None
             break
         except Exception as exc:
