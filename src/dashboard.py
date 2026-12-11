@@ -3192,10 +3192,13 @@ class _LockedDeviceProxy:
     # requiring a restart to clear (issue #79).
     LOCK_TIMEOUT_S = 120.0
 
-    def __init__(self, target, after_call: Optional[dict] = None):
+    def __init__(self, target, before_call: Optional[dict] = None,
+                 after_call: Optional[dict] = None):
         self._target = target
-        # name -> fn(*args, **kwargs), run after a successful call while the
-        # lock is still held, so bookkeeping stays in step with the device.
+        # name -> fn(*args, **kwargs), run before the call / after a
+        # successful one while the lock is held, so bookkeeping stays in step
+        # with the device even when the call fails part way through.
+        self._before_call = before_call or {}
         self._after_call = after_call or {}
 
     def __getattr__(self, name):
@@ -3213,6 +3216,9 @@ class _LockedDeviceProxy:
                     "operation appears to be stuck holding it."
                 )
             try:
+                hook = self._before_call.get(name)
+                if hook is not None:
+                    hook(*args, **kwargs)
                 result = attr(*args, **kwargs)
                 hook = self._after_call.get(name)
                 if hook is not None:
@@ -3316,14 +3322,21 @@ def _center_run_body(
         # sits away from the sky target on purpose. Without this the expose
         # kept the previous /api/slew target, saw the mount "leave" it at once
         # and reslewed back there, shooting the old field under this name.
-        # A sync moves the mount's coordinate frame, so a goto recorded
-        # before it no longer names where the mount is; forget it until the
-        # next goto (if none follows, the expose guards the live position).
-        mount = _LockedDeviceProxy(_tel, after_call={
-            "slew_to_coordinates": lambda ra_h, dec, *a, **k:
-                _remember_commanded_slew(ra_h, dec, label="center"),
-            "sync_to_coordinates": lambda *a, **k: _forget_commanded_slew(),
-        })
+        # Forget the old record before each goto or sync: a goto can move
+        # the mount and then fail its completion read, and a sync moves the
+        # mount's coordinate frame. Either way the old record is stale; with
+        # none, the expose guards the live position. A goto that completes
+        # records its own coordinates.
+        mount = _LockedDeviceProxy(
+            _tel,
+            before_call={
+                "slew_to_coordinates": lambda *a, **k: _forget_commanded_slew(),
+                "sync_to_coordinates": lambda *a, **k: _forget_commanded_slew(),
+            },
+            after_call={
+                "slew_to_coordinates": lambda ra_h, dec, *a, **k:
+                    _remember_commanded_slew(ra_h, dec, label="center"),
+            })
         result = center_on_target_device(
             mount, _LockedDeviceProxy(_cam),
             target_ra_deg, target_dec_deg,
@@ -6167,12 +6180,12 @@ def api_move_axis():
         return jsonify({"error": "Invalid parameters"}), 400
     try:
         with _device_lock:
+            # A hand-driven move has no target to return to, so drop the old
+            # one first (even if only one axis then accepts); the next manual
+            # expose guards wherever the mount ends.
+            _forget_commanded_slew()
             _tel.move_axis(0, ra_rate)
             _tel.move_axis(1, dec_rate)
-            # A hand-driven move has no target to return to, so drop the old
-            # one; the next manual expose then guards wherever the mount ends.
-            with _state_lock:
-                _state["last_commanded_slew"] = None
         return jsonify({"ok": True})
     except Exception as exc:
         logger.error("MoveAxis failed: %s", exc)

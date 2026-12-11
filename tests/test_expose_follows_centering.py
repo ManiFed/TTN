@@ -20,12 +20,15 @@ def _fake_result():
 
 
 class _Mount:
-    def __init__(self):
+    def __init__(self, fail_on_slew=None):
         self.slews = []
         self.syncs = []
+        self.fail_on_slew = fail_on_slew
 
     def slew_to_coordinates(self, ra_h, dec):
         self.slews.append((ra_h, dec))
+        if self.fail_on_slew == len(self.slews):
+            raise RuntimeError("completion read failed after the goto")
 
     def sync_to_coordinates(self, ra_h, dec):
         self.syncs.append((ra_h, dec))
@@ -48,8 +51,8 @@ def _centering(gotos, *, raises=None):
     return fake
 
 
-def _run(fake):
-    with patch.object(dash, "_tel", _Mount()), \
+def _run(fake, mount=None):
+    with patch.object(dash, "_tel", mount or _Mount()), \
             patch("alpaca.platesolve.center_on_target_device", side_effect=fake):
         dash._center_run_body(109.32363, -3.5, exposure_s=2.0,
                               tolerance_arcmin=2.0, max_iterations=3,
@@ -86,6 +89,22 @@ def test_goto_after_a_sync_is_recorded():
     assert dash._commanded_slew_radec() == (8.0, 0.0)
 
 
+def test_goto_that_fails_after_moving_drops_the_stale_record():
+    """A correction goto can move the mount and then fail its final read."""
+    from alpaca.platesolve import CenteringError
+
+    def fake(telescope, camera, *a, **k):
+        telescope.slew_to_coordinates(8.0, 0.0)
+        try:
+            telescope.slew_to_coordinates(8.0, -2.0)
+        except RuntimeError:
+            raise CenteringError("lost the mount")
+        return _fake_result()
+
+    _run(fake, mount=_Mount(fail_on_slew=2))
+    assert dash._state["last_commanded_slew"] is None
+
+
 def test_failed_centering_still_points_the_guard_at_its_last_goto():
     from alpaca.platesolve import CenteringError
 
@@ -105,4 +124,21 @@ def test_move_axis_forgets_the_old_target():
         r = client.post("/api/telescope/moveaxis",
                         json={"ra_rate": 0.5, "dec_rate": 0})
     assert r.status_code == 200, r.get_json()
+    assert dash._commanded_slew_radec() == (None, None)
+
+
+def test_move_axis_forgets_the_old_target_even_if_one_axis_fails():
+    dash._remember_commanded_slew(5.2516, 11.5, label="api_slew")
+
+    def move_axis(axis, rate):
+        if axis == 1:
+            raise RuntimeError("Dec axis refused")
+
+    fake_tel = SimpleNamespace(move_axis=move_axis)
+    with patch.object(dash, "_tel", fake_tel), \
+            patch.object(dash, "_science_capture_active", return_value=False):
+        client = dash.app.test_client()
+        r = client.post("/api/telescope/moveaxis",
+                        json={"ra_rate": 0.5, "dec_rate": 0.5})
+    assert r.status_code == 500
     assert dash._commanded_slew_radec() == (None, None)
