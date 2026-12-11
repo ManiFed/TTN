@@ -257,8 +257,8 @@ class Telescope:
         False when the mount never reported Slewing=True and its position did
         not change — the command was not acted on (issue #265).
         """
-        start_ra, start_dec = self.ra(), self.dec()
         start_time = time.monotonic()
+        start_ra, start_dec = self.ra(), self.dec()
         try:
             tracking = self.is_tracking()
         except Exception:
@@ -277,20 +277,20 @@ class Telescope:
         if not slew_started:
             end_ra, end_dec = self.ra(), self.dec()
             elapsed = max(0.0, time.monotonic() - start_time)
+
+            def separation_deg(ra1_hours, dec1_deg, ra2_hours, dec2_deg):
+                dra = math.radians(((ra1_hours - ra2_hours + 12.0) % 24.0 - 12.0) * 15.0)
+                d1, d2 = math.radians(dec1_deg), math.radians(dec2_deg)
+                hav = (math.sin((d1 - d2) / 2.0) ** 2
+                       + math.cos(d1) * math.cos(d2) * math.sin(dra / 2.0) ** 2)
+                return math.degrees(2.0 * math.asin(min(1.0, math.sqrt(hav))))
+
             # An already-reached destination (or a completed fast slew) is
             # success even when the driver never raises Slewing=True.
-            ra_to_target = ((end_ra - ra + 12.0) % 24.0) - 12.0
-            target_error_deg = math.hypot(
-                ra_to_target * 15.0 * math.cos(math.radians(end_dec)),
-                end_dec - dec,
-            )
+            target_error_deg = separation_deg(end_ra, end_dec, ra, dec)
             at_target = target_error_deg <= 0.03  # 1.8 arcmin
 
-            ra_motion = ((end_ra - start_ra + 12.0) % 24.0) - 12.0
-            motion_deg = math.hypot(
-                ra_motion * 15.0 * math.cos(math.radians((start_dec + end_dec) / 2.0)),
-                end_dec - start_dec,
-            )
+            motion_deg = separation_deg(start_ra, start_dec, end_ra, end_dec)
             # With tracking off, a stationary mount can show up to one
             # sidereal-rate of apparent sky drift in reported coordinates.
             drift_deg = 15.041 / 3600.0 * elapsed if not tracking else 0.0
