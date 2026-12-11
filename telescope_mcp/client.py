@@ -14,7 +14,7 @@ import os
 import threading
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import requests
 
@@ -236,6 +236,15 @@ class AgentClient:
         on a new connection, which also drops the pool entry that just failed.
         """
         answer = self._probe()
+        parsed_base = urlsplit(self.base)
+        safe_base = urlunsplit((
+            parsed_base.scheme,
+            parsed_base.netloc.rsplit("@", 1)[-1],
+            parsed_base.path,
+            parsed_base.query,
+            parsed_base.fragment,
+        ))
+        reason = _reason(exc).replace(self.base, safe_base)
         if answer is None:
             state = (f"A read of {self.PROBE_PATH} on a new connection answers "
                      f"now, so the node is running; this command's own request "
@@ -244,8 +253,8 @@ class AgentClient:
             state = (f"A read of {self.PROBE_PATH} on a new connection also "
                      f"failed ({answer}), so this chat cannot confirm the node "
                      f"software is reachable.")
-        return (f"Could not reach the node software at {self.base} ({path}): "
-                f"{_reason(exc)}. {state} The command may still have arrived — "
+        return (f"Could not reach the node software at {safe_base} ({path}): "
+                f"{reason}. {state} The command may still have arrived — "
                 f"check node_status and where the telescope is pointing before "
                 f"you send it again.")
 
@@ -258,12 +267,18 @@ class AgentClient:
         cause, which is the mistake this whole report exists to avoid.
         """
         self._drop_session()
+        # A diagnostic read must not refresh the caller's control lease. Use
+        # a fresh session without CLIENT_HEADER so it cannot act as keepalive.
+        probe_session = requests.Session()
         try:
-            resp = self._session.get(f"{self.base}{self.PROBE_PATH}", timeout=5.0)
+            resp = probe_session.get(
+                f"{self.base}{self.PROBE_PATH}", timeout=5.0)
         except requests.Timeout:
             return "no answer within 5s"
         except requests.RequestException as exc:
             return _reason(exc)
+        finally:
+            probe_session.close()
         if 200 <= resp.status_code < 300:
             return None
         reason = ""
