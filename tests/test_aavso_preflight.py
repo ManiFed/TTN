@@ -52,6 +52,31 @@ def test_dry_run_true_is_named():
     assert "config.yaml" in pf["message"]
 
 
+def test_rehearsal_lets_a_dry_run_schedule_start():
+    """The simulator rig rehearses whole scheduled nights on dry run."""
+    pf = preflight(_cfg(dry_run=True, rehearsal=True, username="", password="",
+                        submit_from_node=False))
+    assert pf["ok"] is True
+    assert pf["dry_run"] is True and pf["rehearsal"] is True
+    assert "nothing is sent" in pf["message"]
+
+
+def test_rehearsal_never_lifts_other_problems():
+    pf = preflight(_cfg(dry_run=True, rehearsal=True, observer_code=""))
+    assert pf["ok"] is False
+    assert pf["problems"] == ["aavso.observer_code"]
+
+
+def test_rehearsal_without_dry_run_is_an_ordinary_night():
+    """rehearsal alone can't turn a real night into one that skips checks or
+    one that silently stops submitting."""
+    pf = preflight(_cfg(rehearsal=True))
+    assert pf["ok"] is True and pf["rehearsal"] is False
+    assert pf["message"] == "AAVSO submission ready."
+    pf = preflight(_cfg(rehearsal=True, username="", password=""))
+    assert "aavso.username/password" in pf["problems"]
+
+
 def test_missing_observer_code_is_named():
     pf = preflight(_cfg(observer_code=""))
     assert pf["ok"] is False

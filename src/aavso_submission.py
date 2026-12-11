@@ -87,8 +87,14 @@ def preflight(config: dict) -> dict:
     cloud_enabled = bool((config.get("cloud") or {}).get("enabled", False))
     submit_from_node = bool(aavso_cfg.get("submit_from_node", not cloud_enabled))
 
+    # A rehearsal (the simulator rig sets it) runs schedules on purpose with
+    # dry_run on, so the night flow can be tested end to end; every file is
+    # saved locally and nothing is posted. Only together with dry_run, so it
+    # can never make a real night submit.
+    rehearsal = bool(aavso_cfg.get("rehearsal", False)) and dry_run
+
     problems: list[str] = []
-    if dry_run:
+    if dry_run and not rehearsal:
         problems.append("aavso.dry_run: true")
     if not observer_code:
         problems.append("aavso.observer_code")
@@ -104,12 +110,16 @@ def preflight(config: dict) -> dict:
     if problems:
         named = "; ".join(problems)
         message = f"AAVSO research blocked — {named}. {how}"
+    elif rehearsal:
+        message = ("AAVSO rehearsal: schedules run, files are saved locally "
+                   "and nothing is sent to AAVSO (aavso.rehearsal with dry_run).")
     else:
         message = "AAVSO submission ready."
 
     return {
         "ok": not problems,
         "dry_run": dry_run,
+        "rehearsal": rehearsal,
         "observer_code_set": bool(observer_code),
         "credentials_set": signed_in,
         "session_cookie_set": bool(session_cookie),
