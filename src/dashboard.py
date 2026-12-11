@@ -737,16 +737,50 @@ def _remember_commanded_slew(ra_h: float, dec_deg: float, *, label: str = "",
         _state["last_commanded_slew"] = entry
 
 
+# A commanded slew older than this is not useful for tonight's expose or coadd.
+_COMMANDED_SLEW_MAX_AGE_S = 6 * 3600
+
+
 def _commanded_sky_radec() -> tuple:
     """Celestial (ra_h, dec_deg) of the last commanded pointing, or (None, None)."""
     with _state_lock:
         last = _state.get("last_commanded_slew") or {}
         ra = last.get("sky_ra", last.get("ra"))
         dec = last.get("sky_dec", last.get("dec"))
+        ts = last.get("ts") or 0.0
     if ra is None or dec is None:
+        return None, None
+    if time.time() - float(ts) > _COMMANDED_SLEW_MAX_AGE_S:
         return None, None
     return float(ra), float(dec)
 
+
+
+def _wait_mount_still(timeout_s: float = 180.0,
+                      cancel_check=None) -> bool:
+    """Wait until the mount is not slewing; False on timeout or cancel.
+
+    A goto with no RA/Dec record (Alt-Az) clears the old record, so an expose
+    started during it would guard whatever position the mount had reached.
+    The status flag set by _mark_slew_started counts for the first few
+    seconds, before the driver itself reports Slewing.
+    """
+    start = time.monotonic()
+    while True:
+        try:
+            moving = bool(_tel is not None and _tel.is_slewing())
+        except Exception:
+            moving = False
+        if not moving and time.monotonic() - start < 3.0:
+            with _state_lock:
+                moving = bool(_state["telescope"].get("slewing"))
+        if not moving:
+            return True
+        if cancel_check is not None and cancel_check():
+            return False
+        if time.monotonic() - start > timeout_s:
+            return False
+        time.sleep(0.5)
 
 
 def _forget_commanded_slew() -> None:
@@ -765,7 +799,7 @@ def _commanded_slew_radec() -> tuple:
     if ra is None or dec is None:
         return None, None
     # Stale commanded slew (>6 h) is not useful for tonight's expose.
-    if time.time() - float(ts) > 6 * 3600:
+    if time.time() - float(ts) > _COMMANDED_SLEW_MAX_AGE_S:
         return None, None
     return float(ra), float(dec)
 
@@ -6325,6 +6359,7 @@ def api_expose():
         time.sleep(0.15)
         fits_written: list[str] = []
         last_error: Optional[str] = None
+        guard_error: Optional[str] = None
         # Commanded pointing for mid-expose park detection (issues #120/#123).
         # Prefer the last successful /api/slew; fall back to live ALPACA RA/Dec
         # at expose start (operator just slewed to SS Cyg / T CrB).
@@ -6332,10 +6367,16 @@ def api_expose():
         if cmd_ra is None or cmd_dec is None:
             # No recorded goto: guard the live position and record it. A
             # recorded goto is kept as is, so a centering's sky target
-            # (sky_ra/sky_dec) still reaches a later coadd.
-            cmd_ra, cmd_dec = _read_mount_radec()
-            if cmd_ra is not None and cmd_dec is not None:
-                _remember_commanded_slew(cmd_ra, cmd_dec, label="api_expose")
+            # (sky_ra/sky_dec) still reaches a later coadd. Wait out a goto
+            # first (an Alt-Az slew leaves no record), or the guard would
+            # hold a point on the way.
+            if _wait_mount_still(cancel_check=_expose_cancel.is_set):
+                cmd_ra, cmd_dec = _read_mount_radec()
+                if cmd_ra is not None and cmd_dec is not None:
+                    _remember_commanded_slew(cmd_ra, cmd_dec, label="api_expose")
+            else:
+                guard_error = ("Mount still slewing — expose once it stops"
+                               if not _expose_cancel.is_set() else None)
 
         def _cancel_if_parked_or_abort() -> bool:
             if _expose_cancel.is_set():
@@ -6457,6 +6498,10 @@ def api_expose():
             return None
 
         try:
+            if _expose_cancel.is_set():
+                raise ExposureCancelled("Exposure cancelled")
+            if guard_error:
+                raise RuntimeError(guard_error)
             with _state_lock:
                 ra = _state["telescope"].get("ra")
             if expose_target:

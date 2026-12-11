@@ -241,3 +241,47 @@ def test_centering_is_refused_once_a_manual_expose_holds_the_camera():
     thread.assert_not_called()
     with dash._center_lock:
         assert not dash._center_state["running"]
+
+
+def test_sky_target_expires_with_the_guard():
+    dash._remember_commanded_slew(5.2516, 11.5, label="center",
+                                  sky_ra_h=5.25, sky_dec_deg=12.0)
+    with dash._state_lock:
+        dash._state["last_commanded_slew"]["ts"] -= 7 * 3600
+    assert dash._commanded_slew_radec() == (None, None)
+    assert dash._commanded_sky_radec() == (None, None)
+
+
+class _SlewingMount:
+    """Reports Slewing for a few polls, moving from 7.5 h to 8 h."""
+
+    def __init__(self, polls=2):
+        self.polls = polls
+
+    def is_slewing(self):
+        if self.polls > 0:
+            self.polls -= 1
+            return True
+        return False
+
+    def position(self):
+        return (7.5, 0.0) if self.polls > 0 else (8.0, 0.0)
+
+
+def test_expose_waits_for_a_goto_before_guarding_the_live_position():
+    dash._forget_commanded_slew()
+    mount = _SlewingMount()
+
+    def no_frame(_binning):
+        raise ValueError("stop after the guard is set")
+
+    cam = SimpleNamespace(set_binning=no_frame, abort_exposure=lambda: None)
+    with patch.object(dash, "_tel", mount), \
+            patch.object(dash, "_cam", cam), \
+            patch.object(dash, "_read_mount_radec", side_effect=mount.position), \
+            patch.object(dash.threading, "Thread", _SyncThread), \
+            patch.object(dash, "_mount_left_target", return_value=False):
+        r = dash.app.test_client().post("/api/camera/expose",
+                                        json={"duration": 2})
+    assert r.status_code == 200, r.get_json()
+    assert dash._commanded_slew_radec() == (8.0, 0.0)
