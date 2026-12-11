@@ -768,6 +768,7 @@ class SafetyManager:
             except Exception as exc:
                 logger.warning("SafetyManager: on_unsafe callback raised: %s", exc)
 
+        parked = False
         if tel is not None:
             try:
                 logger.info("SafetyManager: sending park command to telescope…")
@@ -782,14 +783,16 @@ class SafetyManager:
                         "tracking stopped instead (mount not parked)"
                     )
                 else:
-                    with self._lock:
-                        self._parked = True
+                    parked = True
                     logger.info("SafetyManager: telescope parked successfully")
             except Exception as exc:
                 logger.error("SafetyManager: park command failed: %s", exc)
             finally:
                 with self._lock:
+                    # Commit the park result and invalidate any heartbeat that
+                    # read atpark before this command completed, atomically.
                     self._park_generation += 1
+                    self._parked = parked
             try:
                 tel.disconnect()
             except Exception:
