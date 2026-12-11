@@ -13,11 +13,16 @@ reusing the photometry pipeline's FWHM estimator.
 """
 
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
+
+# Fewest detected stars that count as a focus measurement. One or two stray
+# detections (hot pixels, a lone bright star) give a meaningless FWHM.
+AUTOFOCUS_MIN_STARS = 3
 
 
 class AutofocusError(Exception):
@@ -270,10 +275,14 @@ def autofocus_device(
         # so the FWHM stamps line up with the image the same way photometry sees it.
         if data.ndim == 2:
             data = data.T
-        fwhm = _estimate_fwhm(data)
-        # _estimate_fwhm returns its 4.0 px sentinel when it finds no stars; we
-        # can't distinguish that from a genuine 4 px result, so treat the whole
-        # sweep's relative shape as the signal and keep the value.
+        # Ask for NaN instead of the 4.0 px photometry fallback, so a frame
+        # with too few stars reads as "no stars" (None) rather than as a sharp
+        # 4 px sample. Badly defocused frames lose their stars first, and the
+        # fallback used to win the sweep and park the focuser out of focus.
+        fwhm = _estimate_fwhm(data, fallback_px=float("nan"),
+                              min_sources=AUTOFOCUS_MIN_STARS)
+        if not math.isfinite(fwhm):
+            return None
         return fwhm
 
     return run_autofocus(

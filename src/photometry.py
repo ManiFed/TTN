@@ -1869,7 +1869,8 @@ def _target_field_sources(
         return None, None
 
 
-def _estimate_fwhm(data: np.ndarray, fallback_px: float = 4.0) -> float:
+def _estimate_fwhm(data: np.ndarray, fallback_px: float = 4.0, *,
+                   min_sources: int = 1) -> float:
     """
     Estimate image FWHM in pixels using DAOStarFinder on bright, non-saturated
     stars, then Gaussian PSF fits (photutils.psf.fit_fwhm) on each star, with
@@ -1885,6 +1886,10 @@ def _estimate_fwhm(data: np.ndarray, fallback_px: float = 4.0) -> float:
     measured.  It is derived per-telescope from the pixel scale (see
     ``telescope_specs.derive_params``); the default 4.0 px matches the Seestar
     S50 (f/5) at typical seeing.
+
+    ``min_sources`` is the fewest detected stars worth measuring; with fewer,
+    ``fallback_px`` is returned.  Autofocus raises it so a frame with one or
+    two stray detections does not count as a measurement.
     """
     try:
         from photutils.detection import DAOStarFinder
@@ -1896,8 +1901,9 @@ def _estimate_fwhm(data: np.ndarray, fallback_px: float = 4.0) -> float:
 
         daofind = DAOStarFinder(fwhm=5.0, threshold=7.0 * std, exclude_border=True)
         sources = daofind(data - median)
-        if sources is None or len(sources) == 0:
-            logger.debug("DAOStarFinder found no sources — using fallback FWHM %.1f px", fallback_px)
+        if sources is None or len(sources) < max(1, min_sources):
+            logger.debug("DAOStarFinder found %d source(s) — using fallback FWHM %.1f px",
+                         0 if sources is None else len(sources), fallback_px)
             return fallback_px
 
         # Sort by peak flux; skip top 10% (possibly saturated) and bottom 50%
