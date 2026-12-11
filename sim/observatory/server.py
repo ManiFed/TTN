@@ -651,7 +651,9 @@ def discovery_bind_address(host: str) -> str:
     """Where the discovery socket listens for a server served on ``host``.
 
     A loopback server keeps discovery on loopback, so nothing off this
-    machine can find it.
+    machine can find it. A server exposed on any other address listens on
+    every interface: NodeAgent broadcasts to 255.255.255.255, and a socket
+    bound to one LAN address never sees those packets.
     """
     try:
         if ipaddress.ip_address(host).is_loopback:
@@ -659,7 +661,7 @@ def discovery_bind_address(host: str) -> str:
     except ValueError:
         if host == "localhost":
             return "127.0.0.1"
-    return host
+    return ""
 
 
 class ObservatoryServer:
@@ -734,7 +736,12 @@ class ObservatoryServer:
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
             except OSError:
                 pass
-        s.bind((discovery_bind_address(self.host), self.discovery_port))
+        # Binding to every interface ('') is required for an exposed server:
+        # NodeAgent announces itself with a 255.255.255.255 broadcast, which
+        # a socket bound to one LAN address never receives. Only the HTTP API
+        # is pinned to self.host; discovery stays opt-in (--discovery).
+        s.bind((discovery_bind_address(self.host),
+                self.discovery_port))  # lgtm[py/bind-socket-all-network-interfaces]
         s.settimeout(0.5)
         self._udp = s
 
