@@ -192,6 +192,8 @@ class SafetyManager:
         # can only stop tracking and the mount never reports atpark true.
         self._parked           : bool            = False
         self._park_latched     : bool            = False
+        # Invalidates a mount-state read if a park or telescope swap overtakes it.
+        self._park_generation  : int             = 0
         self._reason           : str             = ""
         self._twilight          : bool            = False
         self._heartbeat_ok     : bool            = True
@@ -247,6 +249,7 @@ class SafetyManager:
         """
         with self._lock:
             self._tel              = telescope
+            self._park_generation += 1
             self._disconnect_since = None
             self._telescope_attached_at = time.monotonic() if telescope is not None else None
             if telescope is not None:
@@ -653,6 +656,7 @@ class SafetyManager:
         """
         with self._lock:
             tel = self._tel
+            generation = self._park_generation
         if tel is None:
             return None
         try:
@@ -661,7 +665,8 @@ class SafetyManager:
             logger.debug("SafetyManager: atpark read failed: %s", exc)
             return None
         with self._lock:
-            self._parked = parked
+            if tel is self._tel and generation == self._park_generation:
+                self._parked = parked
         return parked
 
     def _heartbeat(self) -> bool:
@@ -749,6 +754,7 @@ class SafetyManager:
             if self._park_latched:
                 return
             self._park_latched = True
+            self._park_generation += 1
             self._parked  = False
             self._safe    = False
             self._reason  = reason
@@ -781,6 +787,9 @@ class SafetyManager:
                     logger.info("SafetyManager: telescope parked successfully")
             except Exception as exc:
                 logger.error("SafetyManager: park command failed: %s", exc)
+            finally:
+                with self._lock:
+                    self._park_generation += 1
             try:
                 tel.disconnect()
             except Exception:
