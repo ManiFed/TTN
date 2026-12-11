@@ -3291,10 +3291,8 @@ def _center_run_body(
                 "iteration": it.iteration,
                 "commanded_ra_deg": round(it.commanded_ra, 5),
                 "commanded_dec_deg": round(it.commanded_dec, 5),
-                "slew_ra_hours": (None if getattr(it, "slew_ra_hours", None) is None
-                                  else round(it.slew_ra_hours, 5)),
-                "slew_dec_deg": (None if getattr(it, "slew_dec_deg", None) is None
-                                 else round(it.slew_dec_deg, 5)),
+                "slew_ra_hours": getattr(it, "slew_ra_hours", None),
+                "slew_dec_deg": getattr(it, "slew_dec_deg", None),
                 "solved_ra_deg": round(it.solved_ra, 5) if it.solved_ra is not None else None,
                 "solved_dec_deg": round(it.solved_dec, 5) if it.solved_dec is not None else None,
                 "solved_ra_hours": (None if it.solved_ra is None
@@ -4292,6 +4290,12 @@ def _run_imaging_block(target: Optional[dict] = None) -> None:
             # points the telescope fifteen times too far round the sky.
             slew_started = _tel.slew_to_coordinates(ra, dec)
             if slew_started is False:
+                try:
+                    # A failed initial slew must not leave a tracking mount
+                    # running when this imaging block exits before stacking.
+                    _tel.park()
+                except Exception as park_exc:
+                    logger.error("Imaging: could not park after failed slew: %s", park_exc)
                 raise RuntimeError(
                     "mount did not start the slew and is not at the requested target")
     except Exception as exc:
