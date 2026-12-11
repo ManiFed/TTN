@@ -365,7 +365,7 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
             logger.debug("Could not compare target with solved image center: %s", exc)
     # A pointing-derived WCS only reflects the FITS header, not a
     # measured sky position. Do not diagnose it as a mount-model error.
-    pointing_model_off = (wcs_source == "solved"
+    pointing_model_off = (wcs_source in {"solved_astrometry", "solved_astap"}
                           and pointing_offset_deg is not None
                           and pointing_offset_deg >= 1.0)
     if not target_on_frame:
