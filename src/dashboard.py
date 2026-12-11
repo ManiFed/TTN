@@ -4290,7 +4290,10 @@ def _run_imaging_block(target: Optional[dict] = None) -> None:
             # slew_to_coordinates takes RA in HOURS, which is how the catalogue
             # stores it. _run_centering_bg takes DEGREES. Getting that wrong
             # points the telescope fifteen times too far round the sky.
-            _tel.slew_to_coordinates(ra, dec)
+            slew_started = _tel.slew_to_coordinates(ra, dec)
+            if slew_started is False:
+                raise RuntimeError(
+                    "mount did not start the slew and is not at the requested target")
     except Exception as exc:
         logger.warning("Imaging: could not slew to %s: %s", name, exc)
         with _imaging_lock:
