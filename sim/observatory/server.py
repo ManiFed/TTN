@@ -651,9 +651,7 @@ def discovery_bind_address(host: str) -> str:
     """Where the discovery socket listens for a server served on ``host``.
 
     A loopback server keeps discovery on loopback, so nothing off this
-    machine can find it. A server exposed on any other address listens on
-    every interface: NodeAgent broadcasts to 255.255.255.255, and a socket
-    bound to one LAN address never sees those packets.
+    machine can find it.
     """
     try:
         if ipaddress.ip_address(host).is_loopback:
@@ -661,7 +659,7 @@ def discovery_bind_address(host: str) -> str:
     except ValueError:
         if host == "localhost":
             return "127.0.0.1"
-    return ""
+    return host
 
 
 class ObservatoryServer:
