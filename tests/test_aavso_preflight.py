@@ -67,6 +67,18 @@ def test_rehearsal_never_lifts_other_problems():
     assert pf["problems"] == ["aavso.observer_code"]
 
 
+def test_rehearsal_is_refused_with_the_cloud_on():
+    """With the cloud on, the node's dry_run doesn't reach the cloud's upload
+    and batch path, so a rehearsal there could feed a live AAVSO batch."""
+    cfg = _cfg(dry_run=True, rehearsal=True, username="", password="",
+               submit_from_node=False)
+    cfg["cloud"] = {"enabled": True}
+    pf = preflight(cfg)
+    assert pf["rehearsal"] is False
+    assert pf["ok"] is False
+    assert "aavso.dry_run: true" in pf["problems"]
+
+
 def test_rehearsal_without_dry_run_is_an_ordinary_night():
     """rehearsal alone can't turn a real night into one that skips checks or
     one that silently stops submitting."""
