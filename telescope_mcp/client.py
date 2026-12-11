@@ -276,7 +276,15 @@ class AgentClient:
         except requests.Timeout:
             return "no answer within 5s"
         except requests.RequestException as exc:
-            return _reason(exc)
+            parsed_base = urlsplit(self.base)
+            safe_base = urlunsplit((
+                parsed_base.scheme,
+                parsed_base.netloc.rsplit("@", 1)[-1],
+                parsed_base.path,
+                parsed_base.query,
+                parsed_base.fragment,
+            ))
+            return _reason(exc).replace(self.base, safe_base)
         finally:
             probe_session.close()
         if 200 <= resp.status_code < 300:
@@ -326,8 +334,8 @@ class AgentClient:
             reason = "Not available yet."
             try:
                 reason = json.loads(resp.text).get("error") or reason
-            except ValueError:
-                pass
+            except (ValueError, AttributeError):
+                reason = " ".join((resp.text or "").split())[:200] or reason
             raise ApiError(404, reason)
         if not (200 <= resp.status_code < 300):
             try:
