@@ -1245,6 +1245,18 @@ def _pixel_to_skycoord(wcs: WCS, px: float, py: float) -> Optional[SkyCoord]:
 
 # ── Step 1 helpers: WCS / plate solving ───────────────────────────────────────
 
+def _mark_solved_wcs_source(fits_path: str, source: str) -> None:
+    """Persist that this WCS came from an independent plate solve."""
+    try:
+        with fits.open(fits_path, mode="update", memmap=False,
+                       ignore_missing_simple=True) as hdul:
+            hdul[0].header["BS_WCS"] = (source, "Independent plate-solve provenance")
+            hdul.flush()
+    except Exception as exc:
+        logger.warning("Could not persist solved WCS provenance in %s: %s",
+                       os.path.basename(fits_path), exc)
+
+
 def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
                 *,
                 solver: str = "astap",
@@ -1284,6 +1296,9 @@ def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
                     # fall through so _inject_pointing_wcs corrects CRVAL
                 elif _header_has_celestial_wcs(hdr) and _wcs_from_header(hdr) is not None:
                     logger.info("Celestial WCS already in FITS header — skipping plate solve")
+                    provenance = str(hdr.get("BS_WCS") or "")
+                    if provenance in {"solved_astrometry", "solved_astap"}:
+                        return provenance
                     return "header"
                 elif "CRVAL1" in hdr and "CRVAL2" in hdr and (
                     "CD1_1" in hdr or "CDELT1" in hdr
@@ -1306,6 +1321,7 @@ def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
                                solve_field_path, search_radius, pixel_scale):
             if _fits_celestial_wcs_ok(fits_path):
                 _LAST_WCS_ENSURE["source"] = "solved_astrometry"
+                _mark_solved_wcs_source(fits_path, "solved_astrometry")
                 return "solved_astrometry"
             logger.warning(
                 "Astrometry.net reported success but WCS is non-celestial — "
@@ -1316,6 +1332,7 @@ def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
                                 fov_deg=astap_fov)
         if astap_res and _fits_celestial_wcs_ok(fits_path):
             _LAST_WCS_ENSURE["source"] = "solved_astap"
+            _mark_solved_wcs_source(fits_path, "solved_astap")
             return "solved_astap"
         if astap_res:
             logger.warning(
@@ -1329,6 +1346,7 @@ def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
                                 fov_deg=astap_fov)
         if astap_res and _fits_celestial_wcs_ok(fits_path):
             _LAST_WCS_ENSURE["source"] = "solved_astap"
+            _mark_solved_wcs_source(fits_path, "solved_astap")
             return "solved_astap"
         if astap_res:
             logger.warning(
