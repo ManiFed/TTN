@@ -9,6 +9,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from alpaca import safety_manager
 from alpaca.safety_manager import SafetyManager
 
 
@@ -22,6 +23,9 @@ class FakeTelescope:
         self.park_raises = False
         # Mirrors ALPACA Connected: HTTP can succeed while Value=false.
         self.device_connected = True
+        # Mirrors ALPACA AtPark / Telescope.park() results (#203).
+        self.at_park = False
+        self.park_result = "parked"
         self._c = self  # SafetyManager pings via tel._c.ping()
 
     # AlpacaClient surface
@@ -39,10 +43,20 @@ class FakeTelescope:
     def disconnect(self):
         self.device_connected = False
 
+    def is_parked(self):
+        if not self.reachable or not self.device_connected:
+            raise ConnectionError("telescope unreachable")
+        return self.at_park
+
     def park(self):
         if self.park_raises:
             raise RuntimeError("park command failed")
         self.park_calls += 1
+        if self.park_result == "tracking_stopped":
+            self.at_park = False
+            return "tracking_stopped"
+        self.at_park = True
+        return "parked"
 
 
 def _mgr(tel, **safety_over) -> SafetyManager:
@@ -99,8 +113,31 @@ class DisconnectParkTest(unittest.TestCase):
         tel.park_raises = True
         mgr = _mgr(tel)
         mgr.emergency_park("test failure")
+        self.assertFalse(mgr.is_safe())          # latch held even though park raised
+        self.assertEqual(mgr.status()["reason"], "test failure")
+        self.assertFalse(mgr.status()["parked"])  # but never claim a parked mount
+
+    def test_tracking_only_park_does_not_claim_parked(self):
+        """A Seestar has no Park; stopping tracking is not a parked mount (#273)."""
+        tel = FakeTelescope()
+        tel.park_result = "tracking_stopped"
+        mgr = _mgr(tel)
+        mgr.emergency_park("twilight (evening) — sun -4.2° > threshold -6.0° (civil)")
         self.assertFalse(mgr.is_safe())
-        self.assertTrue(mgr.status()["parked"])  # latched even though park raised
+        self.assertFalse(mgr.status()["parked"])
+        self.assertFalse(tel.at_park)
+
+    def test_parked_state_follows_mount_after_unpark(self):
+        tel = FakeTelescope()
+        mgr = _mgr(tel)
+        mgr.emergency_park("high wind")
+        self.assertTrue(mgr.status()["parked"])
+        # Someone unparks the mount by hand; the next live heartbeat must agree.
+        tel.at_park = False
+        tel.device_connected = True
+        mgr._run_connection_check()
+        self.assertFalse(mgr.status()["parked"])
+        self.assertFalse(mgr.is_safe())  # non-unreachable latch is still held
 
     def test_emergency_park_is_idempotent(self):
         tel = FakeTelescope()
@@ -134,6 +171,7 @@ class DisconnectParkTest(unittest.TestCase):
         # emergency_park disconnects; restore Connected=true to model a live
         # device that already reports connected without needing reconnect.
         tel.device_connected = True
+        tel.at_park = False  # the live mount is not parked
 
         mgr._run_connection_check()
 
@@ -184,7 +222,44 @@ class DisconnectParkTest(unittest.TestCase):
         self.assertEqual(mgr.status()["reason"], "high wind")
 
 
+class SunTrendTest(unittest.TestCase):
+    def test_falling_sun_is_setting(self):
+        with patch("alpaca.safety_manager._solar_elevation",
+                   side_effect=[-1.0, -5.0]):
+            self.assertTrue(safety_manager._sun_is_setting(0.0, 0.0, 0.0))
+
+    def test_rising_sun_is_not_setting(self):
+        with patch("alpaca.safety_manager._solar_elevation",
+                   side_effect=[-5.0, -1.0]):
+            self.assertFalse(safety_manager._sun_is_setting(0.0, 0.0, 0.0))
+
+
 class DawnParkTest(unittest.TestCase):
+    def test_evening_twilight_stop_is_not_labelled_dawn(self):
+        tel = FakeTelescope()
+        mgr = _mgr(tel)
+        with patch("alpaca.safety_manager._solar_elevation", return_value=-4.2), \
+             patch("alpaca.safety_manager._sun_is_setting", return_value=True):
+            mgr._run_dawn_check()
+        status = mgr.status()
+        self.assertFalse(status["safe"])
+        self.assertTrue(status["reason"].startswith("twilight (evening)"),
+                        status["reason"])
+        self.assertNotIn("dawn", status["reason"])
+        self.assertIn("-4.2", status["reason"])
+        self.assertEqual(tel.park_calls, 1)
+
+    def test_evening_twilight_latch_autoclears_when_sun_drops(self):
+        tel = FakeTelescope()
+        mgr = _mgr(tel)
+        with patch("alpaca.safety_manager._solar_elevation", return_value=-4.2), \
+             patch("alpaca.safety_manager._sun_is_setting", return_value=True):
+            mgr._run_dawn_check()
+        self.assertFalse(mgr.is_safe())
+        with patch("alpaca.safety_manager._solar_elevation", return_value=-10.0):
+            mgr._run_dawn_clear()
+        self.assertTrue(mgr.is_safe())
+
     def test_sun_above_threshold_parks(self):
         tel = FakeTelescope()
         mgr = _mgr(tel)

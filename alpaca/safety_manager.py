@@ -6,7 +6,8 @@ Responsibilities
 * Periodic heartbeat to verify the telescope is still reachable.
 * Retry / reconnect logic for transient connection dropouts.
 * Auto-park when the telescope is unreachable beyond a configurable timeout.
-* Auto-park at astronomical (or nautical / civil) dawn.
+* Auto-park at dawn and at evening twilight, labelled for the sun's trend.
+* Report ``parked`` from the mount's own ``atpark`` state.
 * Between astronomical and civil twilight, stays open but restricts targets
   to bright ones only (see is_target_safe()) rather than parking outright.
 * Graceful shutdown on SIGTERM and SIGINT — parks before exiting.
@@ -31,6 +32,7 @@ import time
 from typing import Callable, Optional
 
 from alpaca.client import NOT_IMPLEMENTED
+from alpaca.telescope import PARK_TRACKING_STOPPED
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +41,34 @@ _DAWN_ELEVATIONS = {
     "nautical":     -12.0,
     "civil":         -6.0,
 }
+
+# Reasons written by the sun watchdog. Both forms must keep the latch-clearing
+# paths working, whichever one was recorded when the stop hit (issue #273).
+_TWILIGHT_STOP_PREFIXES = ("dawn", "twilight")
+
+
+def is_twilight_stop_reason(reason: str) -> bool:
+    """True when a safety-stop reason came from the sun/twilight watchdog.
+
+    The morning form is ``"dawn — sun …"``; the evening form is
+    ``"twilight (evening) — sun …"`` (issue #273).
+    """
+    return str(reason or "").startswith(_TWILIGHT_STOP_PREFIXES)
+
+
+def _sun_is_setting(lat_deg: float, lon_deg: float, utc_unix: float,
+                    lookahead_s: float = 900.0) -> bool:
+    """True when the sun will be lower in ``lookahead_s`` seconds (evening).
+
+    A 15-minute lookahead keeps a noisy sample from flipping the label; near
+    the poles, where 15 minutes barely moves the sun, a one-hour comparison
+    is used instead.
+    """
+    now_el   = _solar_elevation(lat_deg, lon_deg, utc_unix)
+    later_el = _solar_elevation(lat_deg, lon_deg, utc_unix + lookahead_s)
+    if abs(later_el - now_el) < 0.01:
+        later_el = _solar_elevation(lat_deg, lon_deg, utc_unix + 3600.0)
+    return later_el < now_el
 
 
 # ── Solar-position math ────────────────────────────────────────────────────────
@@ -156,7 +186,12 @@ class SafetyManager:
 
         # Mutable safety state — always access under self._lock
         self._safe             : bool            = True
+        # ``_parked`` mirrors the mount's own ``atpark`` (last known state).
+        # ``_park_latched`` remembers that an emergency park was already
+        # commanded, so repeated triggers stay idempotent even when the driver
+        # can only stop tracking and the mount never reports atpark true.
         self._parked           : bool            = False
+        self._park_latched     : bool            = False
         self._reason           : str             = ""
         self._twilight          : bool            = False
         self._heartbeat_ok     : bool            = True
@@ -217,6 +252,7 @@ class SafetyManager:
             if telescope is not None:
                 self._safe         = True
                 self._parked       = False
+                self._park_latched = False
                 self._reason       = ""
                 self._heartbeat_ok = True
                 self._twilight      = False
@@ -291,6 +327,7 @@ class SafetyManager:
             prev = self._reason if not self._safe else ""
             self._safe             = True
             self._parked           = False
+            self._park_latched     = False
             self._reason           = ""
             self._heartbeat_ok     = True
             self._disconnect_since = None
@@ -425,7 +462,8 @@ class SafetyManager:
 
             if safe and self._park_at_dawn:
                 self._run_dawn_check()
-            elif not safe and self._park_at_dawn and reason.startswith("dawn"):
+            elif (not safe and self._park_at_dawn
+                    and is_twilight_stop_reason(reason)):
                 self._run_dawn_clear()
 
             self._stop_event.wait(timeout=5.0)
@@ -445,6 +483,8 @@ class SafetyManager:
                 with self._lock:
                     self._heartbeat_ok = alive
                     self._last_heartbeat = time.time()
+                if alive:
+                    self._sync_parked_from_mount()
                 return
 
         alive = self._heartbeat()
@@ -464,6 +504,7 @@ class SafetyManager:
                     self._safe = True
                     self._parked = False
                     self._reason = ""
+            self._sync_parked_from_mount()
             if was_lost:
                 logger.info("SafetyManager: telescope connection restored")
             if stale_latch:
@@ -486,6 +527,7 @@ class SafetyManager:
                     self._safe = True
                     self._parked = False
                     self._reason = ""
+            self._sync_parked_from_mount()
             if stale_latch:
                 logger.warning(
                     "SafetyManager: cleared stale telescope-unreachable latch "
@@ -526,11 +568,18 @@ class SafetyManager:
         if self._lat == 0.0 and self._lon == 0.0:
             return
         try:
-            elev = _solar_elevation(self._lat, self._lon, time.time())
+            now  = time.time()
+            elev = _solar_elevation(self._lat, self._lon, now)
             logger.debug("SafetyManager: sun elevation %.2f°", elev)
             if elev > self._twilight_park_elevation:
+                # Name the stop for what the sun is doing: a night that starts
+                # mid-twilight parks on a setting sun, not at dawn (#273).
+                if _sun_is_setting(self._lat, self._lon, now):
+                    label = "twilight (evening)"
+                else:
+                    label = "dawn"
                 self._emergency_park(
-                    f"dawn — sun {elev:.1f}° > threshold "
+                    f"{label} — sun {elev:.1f}° > threshold "
                     f"{self._twilight_park_elevation:.1f}° ({self._twilight_park_type})"
                 )
                 return
@@ -554,9 +603,10 @@ class SafetyManager:
         """
         if self._dry_run:
             with self._lock:
-                if not self._safe and self._reason.startswith("dawn"):
+                if not self._safe and is_twilight_stop_reason(self._reason):
                     self._safe             = True
                     self._parked           = False
+                    self._park_latched     = False
                     self._reason           = ""
                     self._disconnect_since = None
                     self._twilight          = False
@@ -568,9 +618,10 @@ class SafetyManager:
             if elev <= self._twilight_park_elevation:
                 cleared = False
                 with self._lock:
-                    if not self._safe and self._reason.startswith("dawn"):
+                    if not self._safe and is_twilight_stop_reason(self._reason):
                         self._safe             = True
                         self._parked           = False
+                        self._park_latched     = False
                         self._reason           = ""
                         # Reset so the connection check starts a fresh timeout
                         # rather than continuing a stale counter from daytime.
@@ -579,7 +630,7 @@ class SafetyManager:
                         cleared = True
                 if cleared:
                     logger.info(
-                        "SafetyManager: dawn latch auto-cleared — sun %.1f° ≤ threshold %.1f° (%s)",
+                        "SafetyManager: twilight stop latch auto-cleared — sun %.1f° ≤ threshold %.1f° (%s)",
                         elev, self._twilight_park_elevation, self._twilight_park_type,
                     )
                     # Reconnect immediately rather than waiting for the next
@@ -589,6 +640,27 @@ class SafetyManager:
             logger.debug("SafetyManager: dawn clear check error: %s", exc)
 
     # ── Heartbeat & reconnect ──────────────────────────────────────────────────
+
+    def _sync_parked_from_mount(self) -> Optional[bool]:
+        """Refresh ``_parked`` from the mount's own ``atpark`` (best effort).
+
+        ``status()["parked"]`` must agree with the device status the operator
+        sees (issue #273). The mount can be parked or unparked by something
+        else, so a live heartbeat re-reads its real state instead of trusting
+        the last park command. Unreadable state leaves the stored value alone.
+        """
+        with self._lock:
+            tel = self._tel
+        if tel is None:
+            return None
+        try:
+            parked = bool(tel.is_parked())
+        except Exception as exc:
+            logger.debug("SafetyManager: atpark read failed: %s", exc)
+            return None
+        with self._lock:
+            self._parked = parked
+        return parked
 
     def _heartbeat(self) -> bool:
         """Ping the telescope with a lightweight GET /connected call.
@@ -663,14 +735,22 @@ class SafetyManager:
     def _emergency_park(self, reason: str) -> None:
         """
         Mark the system unsafe, invoke the on_unsafe callback, park the mount,
-        and disconnect.  Idempotent — subsequent calls are ignored once parked.
+        and disconnect.  Idempotent — subsequent calls are ignored once a park
+        has been latched.
+
+        ``status()["parked"]`` reports the mount's real state, not that a park
+        was requested: drivers that can only stop tracking (Seestar, #203) and
+        parks that raise leave it false, so the safety summary never claims a
+        parked mount when the device says otherwise (#273).
         """
         with self._lock:
-            if self._parked:
+            if self._park_latched:
                 return
-            self._safe   = False
-            self._reason = reason
-            tel          = self._tel
+            self._park_latched = True
+            self._parked  = False
+            self._safe    = False
+            self._reason  = reason
+            tel           = self._tel
 
         logger.critical("SafetyManager: EMERGENCY PARK — %s", reason)
 
@@ -684,15 +764,18 @@ class SafetyManager:
             try:
                 logger.info("SafetyManager: sending park command to telescope…")
                 result = tel.park()
-                if result == "tracking_stopped":
+                if result == PARK_TRACKING_STOPPED:
                     # Driver has no Park (e.g. Seestar S50); Telescope.park()
                     # stopped tracking instead (issue #203). Expected for this
-                    # hardware, so not a critical failure.
+                    # hardware, so not a critical failure — but the mount is
+                    # not parked and the summary must say so (#273).
                     logger.warning(
                         "SafetyManager: Park unsupported by this driver — "
-                        "tracking stopped instead"
+                        "tracking stopped instead (mount not parked)"
                     )
                 else:
+                    with self._lock:
+                        self._parked = True
                     logger.info("SafetyManager: telescope parked successfully")
             except Exception as exc:
                 logger.error("SafetyManager: park command failed: %s", exc)
@@ -700,6 +783,3 @@ class SafetyManager:
                 tel.disconnect()
             except Exception:
                 pass
-
-        with self._lock:
-            self._parked = True
