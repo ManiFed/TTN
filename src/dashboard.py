@@ -5930,9 +5930,11 @@ def _monitor_slew_residual(commanded_ra_h: float, commanded_dec_deg: float,
     telescope = _tel
     if telescope is None:
         return
-    deadline = time.monotonic() + timeout_s
-    # Give drivers that acknowledge an async PUT before moving time to start.
-    time.sleep(1.0)
+    started_at = time.monotonic()
+    deadline = started_at + timeout_s
+    # Require either observed motion or the driver's five-second start window
+    # before treating consecutive idle reads as a completed slew.
+    slew_seen = False
     idle_reads = 0
     while time.monotonic() < deadline:
         try:
@@ -5941,8 +5943,9 @@ def _monitor_slew_residual(commanded_ra_h: float, commanded_dec_deg: float,
                 logger.warning("Slew residual unavailable: mount returned an invalid Slewing value")
                 return
             if slewing:
+                slew_seen = True
                 idle_reads = 0
-            else:
+            elif slew_seen or time.monotonic() - started_at >= 5.0:
                 idle_reads += 1
                 if idle_reads >= 2:
                     actual_ra_h = float(telescope.ra())
