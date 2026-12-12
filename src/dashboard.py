@@ -279,6 +279,7 @@ _state: dict[str, Any] = {
         "queued":      0,      # FITS paths waiting in the photometry queue
         "queue":       None,   # _PhotometryQueue.summary() (priority mix, purges)
         "history":     [],     # rolling last 20 measurements this session
+        "recent_results": [],  # full measurement dicts (last 10), for manual AAVSO submit (#295)
     },
     "aavso": {
         "last_submission": None,   # most recent submit() result dict
@@ -286,6 +287,11 @@ _state: dict[str, Any] = {
     },
 }
 _state_lock = threading.Lock()
+
+# Full measurement dicts kept for the manual AAVSO submit path (issue #295).
+_RECENT_RESULTS_MAX = 10
+# One manual AAVSO submit at a time: it checks, POSTs, then records the result.
+_aavso_manual_lock = threading.Lock()
 
 # Bounded queue for photometry jobs.  A single worker thread drains this queue
 # so rapid captures don't race each other and multi-frame sequences don't lose
@@ -2690,6 +2696,10 @@ def _run_photometry_bg(fits_path: str, target_name: str | None = None,
                 })
                 if len(hist) > 20:
                     del hist[:-20]
+                recent = _state["photometry"].setdefault("recent_results", [])
+                recent.append(dict(result))
+                if len(recent) > _RECENT_RESULTS_MAX:
+                    del recent[:-_RECENT_RESULTS_MAX]
             elif rejection:
                 # Always surface the rejection (override or not) so empty-field
                 # nights are auditable and can trigger recenter (issue #116).
@@ -7613,6 +7623,143 @@ def api_aavso():
             "AAVSO research blocked — could not read aavso config. Check config.yaml.",
         )
     return jsonify(snap)
+
+
+def _aavso_candidate_summary(m: dict) -> dict:
+    return {
+        "target_name":  m.get("target_name"),
+        "bjd":          m.get("bjd"),
+        "magnitude":    m.get("magnitude"),
+        "uncertainty":  m.get("uncertainty"),
+        "quality_flag": m.get("quality_flag"),
+        "filter":       m.get("filter"),
+        "fits_file":    m.get("fits_file"),
+    }
+
+
+def _pick_aavso_measurement(recent: list, target: str, bjd: Optional[float]) -> Optional[dict]:
+    """Newest recent measurement matching *target* (substring) and *bjd*."""
+    want = target.strip().lower()
+    for m in reversed(recent):
+        name = str(m.get("target_name") or "").lower()
+        if want and want not in name and want.replace(" ", "_") not in name:
+            continue
+        if bjd is not None:
+            try:
+                if abs(float(m.get("bjd", 0.0)) - bjd) > 1e-5:
+                    continue
+            except (TypeError, ValueError):
+                continue
+        return m
+    return None
+
+
+@app.route("/api/aavso/submit", methods=["POST"])
+def api_aavso_submit():
+    """Submit (or preview) a measurement from this session to AAVSO (#295).
+
+    Normal operation submits automatically after photometry; this is the
+    explicit path for retrying after a failure, fixing config mid-night, or
+    checking exactly what would be sent under the configured observer code.
+
+    Body: {"target_name": "", "bjd": null, "dry_run": true, "confirm": false}
+
+    * dry_run defaults to **true**: the Extended-format file is written to
+      the audit directory and nothing is posted.
+    * A real submit needs dry_run false and confirm true and the same
+      gates as an automatic one: aavso.dry_run must be false in config.yaml
+      (a request can only make things *safer*, never override it), an
+      aavso.observer_code and credentials must be set, the node (not the
+      cloud) must own submission, quality=poor is skipped unless
+      aavso.submit_poor_quality is on, and a target already accepted inside
+      aavso.min_submit_interval_hours is not sent twice.
+    """
+    data = request.get_json(force=True, silent=True) or {}
+    target = str(data.get("target_name") or "").strip()
+    bjd_raw = data.get("bjd")
+    try:
+        bjd = float(bjd_raw) if bjd_raw not in (None, "", 0, 0.0) else None
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "bjd must be a number"}), 400
+    dry_arg = data.get("dry_run", True)
+    if isinstance(dry_arg, str):
+        dry_arg = dry_arg.strip().lower() not in ("0", "false", "no", "off")
+    dry_run = bool(dry_arg)
+    confirm = data.get("confirm", False)
+    if isinstance(confirm, str):
+        confirm = confirm.strip().lower() in ("1", "true", "yes", "on")
+    confirm = bool(confirm)
+
+    cfg = _load_config()
+    aavso_cfg = cfg.get("aavso") or {}
+    observer_code = str(aavso_cfg.get("observer_code") or "").upper().strip()
+    if not observer_code:
+        return jsonify({
+            "ok": False, "error": "aavso.observer_code is not set in config.yaml",
+            "problems": ["aavso.observer_code"],
+        }), 400
+
+    with _state_lock:
+        recent = [dict(m) for m in _state["photometry"].get("recent_results", [])]
+    measurement = _pick_aavso_measurement(recent, target, bjd)
+    if measurement is None:
+        return jsonify({
+            "ok": False, "observer_code": observer_code,
+            "error": "no matching photometry measurement from this NodeAgent session",
+            "candidates": [_aavso_candidate_summary(m) for m in reversed(recent)],
+        }), 404
+
+    if dry_run:
+        preview_cfg = dict(cfg)
+        preview_cfg["aavso"] = dict(aavso_cfg, dry_run=True)
+        sub = _aavso_submit(measurement, preview_cfg)
+        return jsonify({
+            "ok": True, "dry_run": True, "submitted": False,
+            "observer_code": observer_code,
+            "measurement": _aavso_candidate_summary(measurement),
+            "submission": sub,
+        })
+
+    # ── real submission: every gate must hold ──
+    if not confirm:
+        return jsonify({
+            "ok": False, "submitted": False, "observer_code": observer_code,
+            "error": "a real AAVSO submission needs confirm=true",
+            "measurement": _aavso_candidate_summary(measurement),
+        }), 400
+    pf = _aavso_preflight(cfg, cloud_connected=_cloud is not None)
+    if not pf.get("ok") or pf.get("dry_run"):
+        return jsonify({
+            "ok": False, "submitted": False, "observer_code": observer_code,
+            "error": pf.get("message") or "AAVSO preflight failed",
+            "problems": pf.get("problems") or ["aavso.dry_run: true"],
+        }), 409
+    if not pf.get("submit_from_node"):
+        return jsonify({
+            "ok": False, "submitted": False, "observer_code": observer_code,
+            "error": "the cloud owns AAVSO submission for this node "
+                     "(aavso.submit_from_node is false); nothing was posted",
+            "problems": ["aavso.submit_from_node: false"],
+        }), 409
+    if not _aavso_manual_lock.acquire(blocking=False):
+        return jsonify({"ok": False, "submitted": False,
+                        "error": "another AAVSO submission is in progress"}), 409
+    try:
+        sub = _maybe_aavso_submit(measurement, cfg)
+        with _state_lock:
+            _state["aavso"]["last_submission"] = sub
+    finally:
+        _aavso_manual_lock.release()
+    logger.info("Manual AAVSO submission: %s status=%s accepted=%d rejected=%d — %s",
+                measurement.get("target_name"), sub["status"], sub["accepted"],
+                sub["rejected"], sub["message"])
+    return jsonify({
+        "ok": sub["status"] == "accepted",
+        "dry_run": False, "submitted": sub["status"] == "accepted",
+        "observer_code": observer_code,
+        "measurement": _aavso_candidate_summary(measurement),
+        "submission": sub,
+    })
 
 
 @app.route("/api/config", methods=["GET"])
