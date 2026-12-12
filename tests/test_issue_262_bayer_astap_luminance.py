@@ -84,7 +84,8 @@ def test_bayer_frame_is_solved_from_luminance_and_wcs_copied_back(tmp_path, asta
         assert hdr["PLTSOLVD"] is True
         assert hdr["BAYERPAT"] == "CFA"  # the frame itself is untouched otherwise
         assert hdul[0].data[0, 0] > hdul[0].data[1, 1]  # raw mosaic kept
-    assert sorted(os.listdir(tmp_path)) == ["W And_01.fits"]  # temp files gone
+    assert sorted(os.listdir(tmp_path)) == ["W And_01.fits"]
+    assert not os.path.exists(solved_input.path)  # scratch copy removed
 
 
 def test_ensure_wcs_uses_solve_not_off_pointing_mount(tmp_path, astap):
@@ -135,15 +136,21 @@ def test_mono_frame_is_solved_in_place(tmp_path, astap):
 
 def test_failed_luminance_solve_reports_and_cleans_up(tmp_path, monkeypatch, astap):
     frame = _mosaic(tmp_path / "W And_01.fits")
-    monkeypatch.setattr(phot.subprocess, "run", lambda cmd, **kw: SimpleNamespace(
-        returncode=1, stdout="No solution found!", stderr=""))
+    inputs = []
+
+    def fail(cmd, **kw):
+        inputs.append(cmd[cmd.index("-f") + 1])
+        return SimpleNamespace(returncode=1, stdout="No solution found!", stderr="")
+
+    monkeypatch.setattr(phot.subprocess, "run", fail)
     result = phot._run_astap(frame, RA, DEC, "astap", 10, fov_deg=0.0718)
     assert not result
     assert "No solution found!" in result.message
     assert "luminance" in result.message
     with fits.open(frame) as hdul:
         assert "CTYPE1" not in hdul[0].header
-    assert sorted(os.listdir(tmp_path)) == ["W And_01.fits"]
+    assert inputs and all(p != frame for p in inputs)
+    assert not any(os.path.exists(p) for p in inputs)  # scratch copy removed
 
 
 def test_centering_solve_tags_bayer_images(monkeypatch, astap):
