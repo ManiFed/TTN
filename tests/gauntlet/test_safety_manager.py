@@ -602,9 +602,10 @@ class ParkEpisodeFollowupTest(unittest.TestCase):
         def finish():
             time.sleep(0.3)
             with mgr._park_condition:
+                # Mark completion before the waiter can observe the count.
+                released.set()
                 mgr._park_in_flight_count = 0
                 mgr._park_condition.notify_all()
-            released.set()
 
         threading.Thread(target=finish, daemon=True).start()
         mgr._emergency_park("SIGTERM", wait_if_inflight=True)
