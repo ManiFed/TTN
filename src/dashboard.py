@@ -7090,6 +7090,27 @@ def _configured_max_exposure_s() -> float:
     return limit
 
 
+def _set_expose_phase(req_id: str, phase: str, **extra) -> None:
+    """Record where a manual exposure is (issue #272).
+
+    ``camera.last_exposure`` used to say only done or not done, so a caller
+    that gave up waiting could not tell an exposure from a wait for the
+    camera, a slow download or a reconnect. Each step now names itself, with
+    the time it started, so node_status and node_exposure_result can say what
+    a slow exposure is waiting on.
+    """
+    now = time.time()
+    with _state_lock:
+        last = _state["camera"].get("last_exposure") or {}
+        if last.get("request_id") != req_id or last.get("done"):
+            return
+        last["phase"] = phase
+        last["phase_since"] = now
+        started = last.get("started_ts") or now
+        last["elapsed_s"] = round(now - started, 1)
+        last.update(extra)
+
+
 @app.route("/api/camera/expose", methods=["POST"])
 def api_expose():
     if _cam is None:
@@ -7198,7 +7219,10 @@ def api_expose():
     req_id = uuid.uuid4().hex[:10]
     with _state_lock:
         _state["camera"]["last_exposure"] = {
-            "request_id": req_id, "done": False, "fits_written": [], "error": None}
+            "request_id": req_id, "done": False, "fits_written": [], "error": None,
+            "phase": "starting", "phase_since": time.time(),
+            "started_ts": time.time(), "elapsed_s": 0.0,
+            "frame": 0, "count": count, "duration": duration}
 
     def _do():
         _pier_cam_pause.set()
@@ -7217,6 +7241,7 @@ def api_expose():
             # (sky_ra/sky_dec) still reaches a later coadd. Wait out a goto
             # first (an Alt-Az slew leaves no record), or the guard would
             # hold a point on the way.
+            _set_expose_phase(req_id, "waiting_for_mount")
             cmd_ra, cmd_dec, guard_error = _capture_live_guard()
 
         def _cancel_if_parked_or_abort() -> bool:
@@ -7267,7 +7292,11 @@ def api_expose():
                         cmd_ra, cmd_dec,
                         label=f"at-ImageReady manual {expose_target or ''}")
 
+            # Something else (a schedule, a stack, centering) may hold the
+            # camera: say so rather than look like a slow exposure (#272).
+            _set_expose_phase(req_id, "waiting_for_camera")
             with _device_lock:
+                _set_expose_phase(req_id, "exposing")
                 _cam.set_binning(binning)
                 _cam.expose(
                     duration=duration, light=True,
@@ -7282,6 +7311,7 @@ def api_expose():
                     raise ExposureCancelled(
                         "pointing off-target at ImageReady (issues #120/#123)"
                     )
+                _set_expose_phase(req_id, "downloading")
                 return _capture_image(
                     fits_path=fits_save_path, exp_dur=duration, target=target)
 
@@ -7303,6 +7333,8 @@ def api_expose():
                             pass
                     if attempts >= 2:
                         raise
+                    _set_expose_phase(req_id, "retrying",
+                                      retry_reason="mount left the target")
                     if not _reslew_manual("mid-expose-abort"):
                         raise
                     logger.info(
@@ -7321,6 +7353,8 @@ def api_expose():
                             pass
                     if attempts >= 2:
                         raise
+                    _set_expose_phase(req_id, "reconnecting_camera",
+                                      retry_reason=str(exc)[:200])
                     if not _reconnect_camera_after_drop(
                             reason=str(exc)[:200],
                             cancel_check=_expose_cancel.is_set):
@@ -7370,6 +7404,9 @@ def api_expose():
                         raise ExposureCancelled("Exposure superseded by a newer request")
                     _state["camera"]["exposure_start_ts"] = time.time()
                     _state["camera"]["exposure_duration"] = duration
+                    _le = _state["camera"].get("last_exposure") or {}
+                    if _le.get("request_id") == req_id:
+                        _le["frame"] = frame
                 # Request id + ns timestamp: frame counters restart at 1 and
                 # 1s resolution alone is not unique under concurrent callers.
                 fits_save_path = str(
@@ -7443,11 +7480,18 @@ def api_expose():
                         logger.error(silent)
                     elif fits_written:
                         _state["camera"]["error"] = None
+                    _prev_le = _state["camera"].get("last_exposure") or {}
+                    _started = _prev_le.get("started_ts") or time.time()
                     _state["camera"]["last_exposure"] = {
                         "request_id": req_id, "done": True,
                         "fits_written": [os.path.relpath(p) for p in fits_written],
                         "error": (last_error or (None if fits_written
-                                  else "no FITS was written"))}
+                                  else "no FITS was written")),
+                        "phase": "done", "phase_since": time.time(),
+                        "started_ts": _started,
+                        "elapsed_s": round(time.time() - _started, 1),
+                        "frame": _prev_le.get("frame"), "count": count,
+                        "duration": duration}
             # Issue #133/#127: release Seestar firmware capture-active so the
             # next StartExposure within ~5s succeeds without manual abort.
             try:
