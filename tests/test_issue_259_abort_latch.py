@@ -310,6 +310,91 @@ class NoonAndCountTest(_Base):
         runner.assert_not_called()
 
 
+class InterruptGenerationTest(_Base):
+    """Each interrupt keeps the abort generation it was queued under, and a
+    batch held by directed work is kept, not lost (second review on #308)."""
+
+    def test_batch_held_after_the_dark_wait_runs_once_control_is_released(self):
+        calls = []
+
+        def _runner(items, source="manual", wait_for_dark=False):
+            calls.append([it["target"] for it in items])
+            if len(calls) == 1:
+                # Directed work took the scope while the runner waited.
+                dash._control_lock.acquire("night-agent", label="stack")
+
+                def _release():
+                    time.sleep(0.15)
+                    dash._control_lock.reset()
+                threading.Thread(target=_release, daemon=True).start()
+                return "held"
+            return None
+
+        with patch.object(dash, "_INTERRUPT_WAIT_POLL_S", 0.05), \
+                patch.object(dash, "_run_schedule_bg", side_effect=_runner):
+            self.assertTrue(dash._dispatch_interrupt_batch([{"target": "A"}]))
+        self.assertEqual(calls, [["A"], ["A"]])
+
+    def test_abort_and_rearm_after_dequeue_drops_the_old_item(self):
+        dash._on_cloud_interrupt(dict(INTERRUPT, time_critical=False))
+        item = dash._interrupt_queue.get_nowait()
+        self.assertIn("_abort_gen", item)
+        dash._set_sched_abort_latch("test abort")
+        dash._clear_sched_abort_latch("operator restarted")
+        runner = MagicMock()
+        with patch.object(dash, "_run_schedule_bg", runner):
+            self.assertFalse(dash._dispatch_interrupt_batch([item]))
+        runner.assert_not_called()
+
+    def _run(self, items, **patches):
+        prep = MagicMock()
+        patches.setdefault("_tel", MagicMock())
+        with patch.object(dash, "_aavso_research_block_reason", return_value=None), \
+                patch.object(dash, "_sched_prepare_mount", prep), \
+                patch.multiple(dash, **patches):
+            out = dash._run_schedule_bg(items, source="interrupt",
+                                        wait_for_dark=True)
+        return out, prep
+
+    def test_runner_refuses_an_item_from_before_an_abort(self):
+        stale = dash._sched_abort_generation()
+        dash._set_sched_abort_latch("test abort")
+        dash._clear_sched_abort_latch("operator restarted")
+        out, prep = self._run([{"target": "A", "ra": 1.0, "dec": 2.0,
+                                "expDur": 30, "expCount": 1,
+                                "_abort_gen": stale}])
+        self.assertEqual(out, "aborted")
+        prep.assert_not_called()
+        with dash._sched_lock:
+            self.assertFalse(dash._sched_state["running"])
+            self.assertEqual(dash._sched_state["current_phase"], "held_aborted")
+
+    def test_abort_and_rearm_during_the_dark_wait_stops_before_mount_prep(self):
+        def _dark_then_abort_and_rearm():
+            dash._set_sched_abort_latch("test abort")
+            dash._clear_sched_abort_latch("operator restarted")
+            return True
+        gen = dash._sched_abort_generation()
+        out, prep = self._run(
+            [{"target": "A", "ra": 1.0, "dec": 2.0, "expDur": 30,
+              "expCount": 1, "_abort_gen": gen}],
+            _wait_for_darkness=_dark_then_abort_and_rearm)
+        self.assertEqual(out, "aborted")
+        prep.assert_not_called()
+
+    def test_runner_reports_held_when_directed_work_starts_in_the_wait(self):
+        def _dark_then_stack():
+            with dash._stack_lock:
+                dash._stack_state["running"] = True
+            return True
+        out, prep = self._run(
+            [{"target": "A", "ra": 1.0, "dec": 2.0, "expDur": 30,
+              "expCount": 1}],
+            _wait_for_darkness=_dark_then_stack)
+        self.assertEqual(out, "held")
+        prep.assert_not_called()
+
+
 class InterruptGatesTest(_Base):
     def test_auto_run_off_drops_interrupts(self):
         with patch.object(dash, "_load_config",

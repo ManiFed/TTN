@@ -3401,6 +3401,10 @@ def _on_cloud_interrupt(item: dict) -> None:
     logger.warning("Interrupt queued: %s (%.1fs × %d, time_critical=%s)",
                    name, exp_dur, exp_count, time_critical)
     _work_starved.clear()   # new work arrived — no longer starved
+    # Stamp the abort generation it was accepted under (#259 review): an
+    # abort after this point makes it stale even if the hold is cleared again
+    # before the dispatcher reaches it.
+    sched_item["_abort_gen"] = _sched_abort_generation()
     _interrupt_queue.put_nowait(sched_item)
 
     if time_critical:
@@ -3430,6 +3434,8 @@ def _dispatch_interrupt_batch(items: list) -> bool:
     """
     global _interrupt_dispatch_waiting
     gen = _sched_abort_generation()
+    # Items without a stamp (direct callers) take the generation now.
+    items = [dict(it, _abort_gen=it.get("_abort_gen", gen)) for it in items]
     with _interrupt_dispatch_lock:
         _interrupt_dispatch_waiting = len(items)
     try:
@@ -3440,11 +3446,24 @@ def _dispatch_interrupt_batch(items: list) -> bool:
 
 
 def _dispatch_interrupt_batch_locked(items: list, gen: int) -> bool:
+    global _interrupt_dispatch_waiting
     waiting_on = None
     while True:
         blocked = _unattended_start_block_reason("interrupt")
-        if not blocked and _sched_abort_generation() != gen:
-            blocked = "the schedule was aborted while the batch waited"
+        if not blocked:
+            current = _sched_abort_generation()
+            stale = [it for it in items if it.get("_abort_gen") != current]
+            if stale:
+                logger.info("Interrupt dispatcher: dropping %d item(s) queued "
+                            "before an abort", len(stale))
+                _telemetry.event("interrupt_dropped", severity="info",
+                                 detail={"items": len(stale),
+                                         "reason": "queued before an abort"})
+                items = [it for it in items if it.get("_abort_gen") == current]
+                with _interrupt_dispatch_lock:
+                    _interrupt_dispatch_waiting = len(items)
+                if not items:
+                    return False
         if blocked:
             logger.info("Interrupt dispatcher: dropping %d item(s) — %s",
                         len(items), blocked)
@@ -3456,16 +3475,21 @@ def _dispatch_interrupt_batch_locked(items: list, gen: int) -> bool:
             busy = "a running schedule" if _sched_state["running"] else None
         busy = busy or _directed_work_holder()
         if not busy:
-            break
+            logger.info("Interrupt dispatcher: running %d interrupt "
+                        "observation(s)", len(items))
+            outcome = _run_schedule_bg(items, source="interrupt",
+                                       wait_for_dark=True)
+            if outcome != "held":
+                return outcome != "aborted"
+            # Directed work (or another schedule) took the scope while the
+            # runner waited for darkness or a reconnect: keep the batch and
+            # wait for it to finish rather than lose it (#259 review).
+            busy = "directed work that started while the runner waited"
         if busy != waiting_on:
             logger.info("Interrupt dispatcher: %d item(s) waiting — %s",
                         len(items), busy)
             waiting_on = busy
         time.sleep(_INTERRUPT_WAIT_POLL_S)
-
-    logger.info("Interrupt dispatcher: running %d interrupt observation(s)", len(items))
-    _run_schedule_bg(items, source="interrupt", wait_for_dark=True)
-    return True
 
 
 def _interrupt_dispatcher_loop() -> None:
@@ -10143,8 +10167,13 @@ def _aavso_research_block_reason(source: str = "manual") -> Optional[str]:
 
 
 def _run_schedule_bg(items: list, source: str = "manual",
-                     wait_for_dark: bool = False) -> None:
-    """Background thread: slew + expose for each scheduled observation."""
+                     wait_for_dark: bool = False) -> Optional[str]:
+    """Background thread: slew + expose for each scheduled observation.
+
+    Returns "aborted" when an abort refused the run, "held" when another
+    schedule or directed work had the scope (an interrupt batch should wait
+    and try again), and None otherwise.
+    """
     blocked = _aavso_research_block_reason(source)
     if blocked:
         logger.error("Schedule refused (%s): %s", source, blocked)
@@ -10171,6 +10200,13 @@ def _run_schedule_bg(items: list, source: str = "manual",
         refused = None
         if source in ("cloud", "interrupt") and _sched_abort_latched():
             refused = "the schedule was aborted; run it again to resume"
+        elif source == "interrupt" and any(
+                it.get("_abort_gen", _sched_abort_generation())
+                != _sched_abort_generation() for it in items):
+            # Accepted before an abort that has since been cleared. The abort
+            # bumps the generation before it takes _sched_lock, so this check
+            # and the abort cannot interleave.
+            refused = "the schedule was aborted after these were queued"
         elif source == "interrupt" and _sched_state["running"]:
             refused = "another schedule is running"
         if refused:
@@ -10207,7 +10243,7 @@ def _run_schedule_bg(items: list, source: str = "manual",
         _telemetry.event("schedule_refused", severity="info",
                          detail={"source": source, "reason": refused,
                                  "items": len(items)})
-        return
+        return "aborted" if "aborted" in refused else "held"
     imaging_handoff = False
     logger.info("Schedule started: %d observations", len(items))
     _telemetry.event("schedule_started", severity="info",
@@ -10282,6 +10318,10 @@ def _run_schedule_bg(items: list, source: str = "manual",
         held = None
         if _sched_abort_latched():
             held = "the schedule was aborted; run it again to resume"
+        elif source == "interrupt" and any(
+                it.get("_abort_gen", _sched_abort_generation())
+                != _sched_abort_generation() for it in items):
+            held = "the schedule was aborted after these were queued"
         elif source == "interrupt":
             holder = _directed_work_holder()
             if holder:
@@ -10296,7 +10336,7 @@ def _run_schedule_bg(items: list, source: str = "manual",
             _telemetry.event("schedule_refused", severity="info",
                              detail={"source": source, "reason": held[:200],
                                      "after_wait": True})
-            return
+            return "aborted" if "aborted" in held else "held"
 
     _sched_prepare_mount()
 
