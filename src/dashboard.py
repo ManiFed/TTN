@@ -4070,6 +4070,143 @@ def _acquire_device_for_stack(cancelled, budget_s: Optional[float]) -> bool:
                 _stack_state["waiting_on"] = None
 
 
+def _commanded_slew_start_record() -> tuple:
+    """One read of the command record for a stack start (#260).
+
+    Returns ``(sky_ra_h, sky_dec, unverified, goto)``: the sky coordinates
+    _commanded_sky_radec would give, whether the record is an unverified
+    centering goto (whose coordinates must not be exported), and the
+    ``(ra_h, dec_deg, ts)`` goto snapshot. Reading both from one record keeps
+    a goto sent between two reads from mixing two targets.
+    """
+    with _state_lock:
+        last = dict(_state.get("last_commanded_slew") or {})
+    unverified = bool(last.get("unverified"))
+    sky_ra = last.get("sky_ra", last.get("ra"))
+    sky_dec = last.get("sky_dec", last.get("dec"))
+    goto = None
+    try:
+        ts = float(last.get("ts") or 0.0)
+    except (TypeError, ValueError):
+        ts = 0.0
+    fresh = time.time() - ts <= _COMMANDED_SLEW_MAX_AGE_S
+    if fresh and last.get("ra") is not None and last.get("dec") is not None:
+        try:
+            goto = (float(last["ra"]), float(last["dec"]), ts)
+        except (TypeError, ValueError):
+            goto = None
+    if unverified:
+        # An unverified centering goto never gives the stack sky coordinates,
+        # however old the record is: centering was never confirmed (#260).
+        return None, None, True, goto
+    if not fresh or sky_ra is None or sky_dec is None:
+        return None, None, False, goto
+    try:
+        return float(sky_ra), float(sky_dec), False, goto
+    except (TypeError, ValueError):
+        return None, None, False, goto
+
+
+# How long a stack waits for a same-field re-centring goto to settle (#260).
+_STACK_NUDGE_SETTLE_S = 30.0
+# Reads of the mount's position before a stack's first frame (#260).
+_STACK_ANCHOR_READS = 3
+
+
+def _commanded_slew_snapshot() -> Optional[tuple]:
+    """(ra_h, dec_deg, ts) of the last commanded goto, mount frame, or None.
+
+    Unlike _commanded_sky_radec this is what the mount itself was told, and it
+    carries the goto's timestamp so a stack can tell a new goto from the one
+    it started under.
+    """
+    with _state_lock:
+        last = _state.get("last_commanded_slew") or {}
+        ra, dec = last.get("ra"), last.get("dec")
+        ts = last.get("ts") or 0.0
+    if ra is None or dec is None:
+        return None
+    try:
+        ra, dec, ts = float(ra), float(dec), float(ts)
+    except (TypeError, ValueError):
+        return None
+    if time.time() - ts > _COMMANDED_SLEW_MAX_AGE_S:
+        return None
+    return ra, dec, ts
+
+
+def _stack_left_target(start_goto: Optional[tuple],
+                       ref_ra_h: Optional[float],
+                       ref_dec: Optional[float],
+                       settled: Optional[dict] = None) -> Optional[str]:
+    """Why the stack's field is no longer the one it started on, or None.
+
+    Issue #260: a cloud interrupt slewed to TOI-4137 b in the middle of an
+    SS Cyg stack, and the coadd was exported as SS Cyg with TOI-4137 b's
+    coordinates. A stack belongs to one field, so it ends when a new goto is
+    sent somewhere else, when the mount starts slewing, or when the mount's
+    reading moves more than the pointing tolerance from where it was at the
+    stack's first frame (``ref_ra_h``/``ref_dec``). ``start_goto`` is the
+    commanded goto that was current when the stack started, if any.
+    ``settled`` (kept by the caller across checks) records a same-field nudge
+    that has already finished, so a later slew is not mistaken for it.
+    """
+    now = _commanded_slew_snapshot()
+    nudged = False
+    if now is not None and (start_goto is None or now[2] != start_goto[2]):
+        # A goto was sent after the stack started. A small re-centring nudge
+        # on the same field is fine; a goto elsewhere is not.
+        if start_goto is not None:
+            base_ra, base_dec = start_goto[0], start_goto[1]
+        else:
+            base_ra, base_dec = ref_ra_h, ref_dec
+        if (base_ra is None or base_dec is None
+                or _pointing_off_target(now[0], now[1], base_ra, base_dec)):
+            return (f"a goto to RA {now[0]:.4f} h Dec {now[1]:+.4f}\u00b0 was "
+                    f"sent during the stack")
+        nudged = True
+        if settled is not None and settled.get("ts") == now[2]:
+            # This nudge already settled; motion now is something else.
+            nudged = False
+    if _tel is None:
+        return None
+    try:
+        slewing = _tel.is_slewing() is True
+    except Exception:
+        slewing = False
+    if slewing and nudged:
+        # A same-field nudge is sent with begin_slew and returns before the
+        # mount stops: pause until it settles rather than end the stack.
+        deadline = time.monotonic() + _STACK_NUDGE_SETTLE_S
+        while slewing and time.monotonic() < deadline:
+            time.sleep(0.5)
+            try:
+                slewing = _tel.is_slewing() is True
+            except Exception:
+                slewing = False
+            latest = _commanded_slew_snapshot()
+            if latest is not None and latest[2] != now[2]:
+                # Another goto arrived while waiting: judge it afresh.
+                return _stack_left_target(start_goto, ref_ra_h, ref_dec,
+                                          settled)
+    if nudged and not slewing and settled is not None:
+        # The nudge has finished (ALPACA reports Slewing from the moment an
+        # async goto returns), so any later motion is not this nudge.
+        settled["ts"] = now[2]
+    if slewing:
+        return "the mount started slewing"
+    if ref_ra_h is None or ref_dec is None:
+        return None
+    ra_h, dec = _read_mount_radec()
+    if ra_h is None or dec is None:
+        return None
+    if _pointing_off_target(ra_h, dec, ref_ra_h, ref_dec):
+        return (f"the mount reads RA {ra_h:.4f} h Dec {dec:+.4f}\u00b0, more "
+                f"than {_POINTING_TOLERANCE_DEG:.0f}\u00b0 from where the "
+                f"stack started")
+    return None
+
+
 def _run_stacking_bg(
     n_frames: int,
     exposure_s: float,
@@ -4101,6 +4238,24 @@ def _run_stacking_bg(
 
     stacker = LiveStacker()
     stacker.filter_name = None  # read under _device_lock at the first frame
+    # The field this stack is of (issue #260): the commanded sky position now,
+    # or else the mount's own reading at the first frame. The export's RA/DEC
+    # come from here, not from whatever goto was sent last.
+    # One read of the command record, so the field's coordinates and the
+    # goto it is judged against come from the same command. A failed
+    # centering's unverified goto gives no coordinates, and the mount's
+    # reading does not stand in for it: that field was never confirmed.
+    stack_ra_h, stack_dec, field_unverified, start_goto = \
+        _commanded_slew_start_record()
+    stacker.sky_ra_h, stacker.sky_dec = stack_ra_h, stack_dec
+    stacker.field_unverified = field_unverified
+    # A same-field nudge that has finished, so a later slew is not taken for it.
+    nudge_settled: dict = {}
+    stacker.target_name = target_name
+    # The mount's own position at the first frame is the reference for "did
+    # the mount leave?", alongside the goto current when the stack started.
+    ref_ra_h, ref_dec = None, None
+    ref_read = False
     with _stack_lock:
         _stacker = stacker
         _stack_preview_b64 = None
@@ -4112,6 +4267,9 @@ def _run_stacking_bg(
             "export_path": None, "export_science": bool(export_science),
             "status": "running", "waiting_on": None, "frames_failed": 0,
             "last_reason": None, "last_error": None,
+            "target_name": target_name,
+            "field_ra_h": stack_ra_h, "field_dec": stack_dec,
+            "left_target": None,
         })
 
     def _cancelled() -> bool:
@@ -4152,13 +4310,48 @@ def _run_stacking_bg(
                     _stack_state["error"] = msg
                     _stack_state["last_reason"] = msg
                 break
+            left = None
             try:
                 try:
                     # Under the lock, any filter move has finished.
                     if stacker.filter_name is None:
                         stacker.filter_name = _selected_filter_name()
-                    _cam.expose(exposure_s, readout_timeout=60.0, cancel_check=_cancelled)
-                    img = _cam.image_array()
+                    if not ref_read:
+                        # Fix the reference before any frame is accepted; a
+                        # stack that cannot read where the mount is does not
+                        # start, as it could never notice the mount leaving.
+                        for attempt in range(_STACK_ANCHOR_READS):
+                            ref_ra_h, ref_dec = _read_mount_radec()
+                            if ref_ra_h is not None and ref_dec is not None:
+                                break
+                            if _tel is None:
+                                break
+                            if attempt + 1 < _STACK_ANCHOR_READS:
+                                time.sleep(0.5)
+                        if _tel is not None and (ref_ra_h is None or ref_dec is None):
+                            left = ("the mount's position could not be read "
+                                    "to fix the stack's field")
+                        else:
+                            ref_read = True
+                        if (ref_read and stacker.sky_ra_h is None
+                                and not field_unverified and ref_ra_h is not None):
+                            # No commanded goto to name the field: the
+                            # mount's own reading is the best record of it.
+                            stacker.sky_ra_h, stacker.sky_dec = ref_ra_h, ref_dec
+                            with _stack_lock:
+                                _stack_state["field_ra_h"] = ref_ra_h
+                                _stack_state["field_dec"] = ref_dec
+                    if left is None:
+                        left = _stack_left_target(start_goto, ref_ra_h, ref_dec,
+                                                  nudge_settled)
+                    if left is None:
+                        _cam.expose(exposure_s, readout_timeout=60.0,
+                                    cancel_check=_cancelled)
+                        img = _cam.image_array()
+                        # A frame exposed while the mount moved away is not
+                        # of this field: drop it rather than stack it.
+                        left = _stack_left_target(start_goto, ref_ra_h, ref_dec,
+                                                  nudge_settled)
                 finally:
                     _device_lock.release()
             except ExposureCancelled:
@@ -4186,6 +4379,20 @@ def _run_stacking_bg(
                     break
                 continue
             consecutive_failures = 0
+            if left is not None:
+                if ref_read:
+                    msg = (f"stopped: mount left "
+                           f"{target_name or 'the stack field'} — {left}; "
+                           f"frame {i + 1} not stacked (issue #260)")[:300]
+                else:
+                    msg = (f"stopped before the first frame — {left} "
+                           f"(issue #260)")[:300]
+                logger.error("Live stacking: %s", msg)
+                with _stack_lock:
+                    _stack_state["error"] = msg
+                    _stack_state["last_reason"] = msg
+                    _stack_state["left_target"] = left
+                break
 
             import numpy as np
             from src.telescope_specs import (
@@ -9110,8 +9317,16 @@ def _export_live_stack_science(
         cards.setdefault("SATURATE", full_scale)
     if target_name:
         cards.setdefault("OBJECT", str(target_name)[:68])
+    # The field the subs were taken of (issue #260), which the stack recorded
+    # when it started; a goto sent since then (an interrupt's, say) is not it.
     # The sky target, not the mount's offset-corrected coordinates.
-    cmd_ra, cmd_dec = _commanded_sky_radec()
+    # A stack that recorded its field (even as "none": an unverified
+    # centering goto) is not given another goto's coordinates at export.
+    if hasattr(stacker, "sky_ra_h"):
+        cmd_ra = getattr(stacker, "sky_ra_h", None)
+        cmd_dec = getattr(stacker, "sky_dec", None)
+    else:
+        cmd_ra, cmd_dec = _commanded_sky_radec()
     if cmd_ra is not None and cmd_dec is not None:
         cards.setdefault("RA", round(float(cmd_ra) * 15.0, 6))
         cards.setdefault("DEC", round(float(cmd_dec), 6))
