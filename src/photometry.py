@@ -543,6 +543,9 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
 
     raw_positions = [(tx, ty)] + [(cs["x_px"], cs["y_px"]) for cs in comp_in_field]
     refined = []
+    # (dx, dy) each position moved to reach a real source, or None when no
+    # source was found near it -- the evidence a pointing WCS is right (#269).
+    snaps: list = []
     for rx, ry in raw_positions:
         try:
             cx_arr, cy_arr = centroid_sources(
@@ -583,9 +586,30 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
             if local_peak < peak_threshold:
                 raise ValueError(f"no significant source at centroid (peak {local_peak:.1f} < {peak_threshold:.1f})")
             refined.append((float(cx), float(cy)))
+            snaps.append((float(cx) - rx, float(cy) - ry))
         except Exception as exc:
             logger.debug("Centroid refinement failed for (%.1f, %.1f): %s", rx, ry, exc)
             refined.append((rx, ry))  # fall back to WCS position
+            snaps.append(None)
+
+    if wcs_source == "pointing":
+        untrusted = _pointing_wcs_untrusted(snaps, fwhm_px)
+        if untrusted is not None:
+            logger.warning("Pointing-only WCS cannot be trusted on %s: %s",
+                           os.path.basename(fits_path), untrusted["why"])
+            return None, _rejection(
+                "wcs", "pointing_wcs_untrusted",
+                "pointing-only WCS cannot be trusted: the plate solve failed "
+                f"and {untrusted['why']}, so the apertures would measure the "
+                "wrong pixels",
+                fits_path, target_name,
+                wcs_source=wcs_source,
+                target_found=untrusted["target_found"],
+                comps_found=untrusted["comps_found"],
+                comps_in_field=len(snaps) - 1,
+                shift_spread_px=untrusted.get("spread_px"),
+                astap_message=(_LAST_WCS_ENSURE or {}).get("astap_message"),
+                astap_timed_out=bool((_LAST_WCS_ENSURE or {}).get("astap_timed_out")))
 
     tx_r, ty_r = refined[0]
     logger.info(
@@ -1114,6 +1138,50 @@ def classify_snr_failure(
 # SNR collapse (issue #96 / PR #114) rather than leaving last_submission null
 # with no retry.
 _LAST_WCS_ENSURE: dict = {}
+
+def _pointing_wcs_untrusted(snaps: list, fwhm_px: float) -> Optional[dict]:
+    """Why a pointing-only WCS should not be measured with, or None (#269).
+
+    ``snaps`` holds, for the target then each comparison star, the (dx, dy)
+    the centroid moved to reach a real source, or None where no source was
+    found. The pointing WCS assumes an orientation the mount never measured
+    (an alt-az Seestar's field rotates through the night), so it is used only
+    when the stars confirm it: the target and at least two comparison stars
+    found, all moved by about the same amount. A wrong rotation or scale
+    sends each star a different way, and those frames are rejected instead
+    of measuring empty sky (Starfront 2026-12-10, SS Cyg: comps ~110 px from
+    where the chart puts them).
+    """
+    if not snaps:
+        return {"why": "no positions to check", "target_found": False,
+                "comps_found": 0}
+    target, comps = snaps[0], snaps[1:]
+    found = [c for c in comps if c is not None]
+    out = {"target_found": target is not None, "comps_found": len(found)}
+    if len(found) < 2:
+        out["why"] = (f"only {len(found)} of {len(comps)} comparison stars "
+                      f"sit at their expected positions")
+        return out
+    if target is None and len(found) < 3:
+        # A faint variable may not stand out on its own, but then the
+        # comparison stars alone must make the case for the orientation.
+        out["why"] = (f"no star sits at the target's expected position and "
+                      f"only {len(found)} comparison stars confirm the field")
+        return out
+    moves = ([target] if target is not None else []) + found
+    mdx = float(np.median([m[0] for m in moves]))
+    mdy = float(np.median([m[1] for m in moves]))
+    spread = max(math.hypot(m[0] - mdx, m[1] - mdy) for m in moves)
+    tol = max(4.0, 2.0 * float(fwhm_px or 0.0))
+    out["spread_px"] = round(spread, 1)
+    if spread > tol:
+        out["why"] = (f"the stars found near the expected positions are "
+                      f"offset in different directions (spread {spread:.0f} px "
+                      f"> {tol:.0f} px), so the assumed field orientation is "
+                      f"wrong")
+        return out
+    return None
+
 
 EMPTY_FIELD_REASON_CODES = frozenset({
     "too_few_comparison_stars",
