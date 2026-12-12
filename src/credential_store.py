@@ -54,6 +54,11 @@ _last_error: Optional[str] = None
 _read_denied: bool = False
 # Accounts the keychain refused that have no encrypted copy either.
 _unreadable: set = set()
+# The cloud API key is what makes the node signed in. The recovery token is
+# optional (install_credentials() accepts credentials without one), so an
+# unreadable recovery token is reported separately and never means signed out.
+API_KEY_ACCOUNT = "cloud-api-key"
+RECOVERY_TOKEN_ACCOUNT = "cloud-recovery-token"
 
 
 def service_name() -> str:
@@ -313,11 +318,19 @@ def read_problem() -> Optional[str]:
     """Plain words for why a saved credential could not be read, or None."""
     if not _read_denied:
         return None
-    if _unreadable:
+    if API_KEY_ACCOUNT in _unreadable:
         return ("macOS keychain access was denied, and this node has no other "
                 "copy of its cloud credentials, so it is not signed in to the "
                 "cloud. Restart the node and choose Allow at the keychain "
                 "prompt, or sign the node in again.")
+    if _unreadable:
+        # The API key was read, so the node is signed in; only an optional
+        # credential (the recovery token) is missing.
+        return ("macOS keychain access was denied; the node is signed in using "
+                "its encrypted copy under data/, but it has no copy of its "
+                "cloud recovery token, so it cannot recover on its own if "
+                "its API key stops working. Restart the node and choose Allow "
+                "at the keychain prompt, or sign the node in again.")
     return ("macOS keychain access was denied; the node is using its "
             "encrypted copy under data/ instead.")
 

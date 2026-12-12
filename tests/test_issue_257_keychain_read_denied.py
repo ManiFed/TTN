@@ -49,6 +49,39 @@ class KeychainReadDeniedTest(TempCwdTestCase):
         self.assertIn("keychain access was denied", problem)
         self.assertIn("not signed in to the cloud", problem)
 
+    def test_valid_api_key_with_missing_recovery_token_is_still_signed_in(self):
+        # install_credentials() accepts credentials without a recovery token,
+        # so a denied read of that optional account must not read as signed out.
+        with patch.object(keyring, "set_password", return_value=None):
+            cs.set_password("cloud-api-key", "sekret")
+        with patch.object(keyring, "get_password", side_effect=DENIED):
+            self.assertEqual(cs.get_password("cloud-api-key"), "sekret")
+            self.assertIsNone(cs.get_password("cloud-recovery-token"))
+        snap = cs.status_snapshot()
+        problem = snap["credential_store_problem"]
+        self.assertTrue(snap["credential_store_read_denied"])
+        self.assertEqual(snap["credential_store_backend"], "encrypted_file")
+        self.assertNotIn("not signed in", problem)
+        self.assertIn("node is signed in", problem)
+        self.assertIn("recovery token", problem)
+
+    def test_recovery_token_read_order_does_not_matter(self):
+        with patch.object(keyring, "set_password", return_value=None):
+            cs.set_password("cloud-api-key", "sekret")
+        with patch.object(keyring, "get_password", side_effect=DENIED):
+            self.assertIsNone(cs.get_password("cloud-recovery-token"))
+            self.assertEqual(cs.get_password("cloud-api-key"), "sekret")
+        self.assertNotIn("not signed in", cs.status_snapshot()["credential_store_problem"])
+
+    def test_missing_api_key_is_signed_out_even_with_a_recovery_token(self):
+        with patch.object(keyring, "set_password", return_value=None):
+            cs.set_password("cloud-recovery-token", "recover")
+        with patch.object(keyring, "get_password", side_effect=DENIED):
+            self.assertIsNone(cs.get_password("cloud-api-key"))
+            self.assertEqual(cs.get_password("cloud-recovery-token"), "recover")
+        self.assertIn("not signed in to the cloud",
+                      cs.status_snapshot()["credential_store_problem"])
+
     def test_the_keychain_is_not_asked_again_after_a_denial(self):
         with patch.object(keyring, "get_password", side_effect=DENIED) as get:
             cs.get_password("cloud-api-key")
