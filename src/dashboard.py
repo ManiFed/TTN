@@ -12,6 +12,7 @@ import sys
 sys.path.insert(0, str(__import__('pathlib').Path(__file__).parent.parent))
 
 import base64
+import collections
 import copy
 import io
 import json
@@ -1260,6 +1261,44 @@ def _clear_photometry_dead_letter(match: str = "") -> int:
     return len(keys)
 
 
+#: Mount tracking flag as sampled when a frame was handed to photometry (issue
+#: #261, Codex P2 on #318). The queue can hold a frame for minutes, so the
+#: trailing diagnosis must use this snapshot, not the mount's state when the
+#: backlog finally reaches the frame. Keyed by realpath; oldest evicted first.
+_FRAME_TRACKING_MAX = 512
+_frame_tracking_at_capture: "collections.OrderedDict[str, Optional[bool]]" = (
+    collections.OrderedDict())
+_frame_tracking_lock = threading.Lock()
+
+
+def _frame_tracking_key(fits_path: str) -> str:
+    try:
+        return os.path.realpath(fits_path)
+    except Exception:
+        return str(fits_path)
+
+
+def _record_frame_tracking(fits_path: str) -> None:
+    """Remember whether the mount was tracking as this frame arrived.
+
+    The first sample wins: a re-enqueue (retry, merge) of the same file must
+    not replace the state at capture with a later one. Never raises.
+    """
+    try:
+        with _state_lock:
+            tracking = _state["telescope"].get("tracking")
+        key = _frame_tracking_key(fits_path)
+        with _frame_tracking_lock:
+            if key in _frame_tracking_at_capture:
+                return
+            _frame_tracking_at_capture[key] = (
+                None if tracking is None else bool(tracking))
+            while len(_frame_tracking_at_capture) > _FRAME_TRACKING_MAX:
+                _frame_tracking_at_capture.popitem(last=False)
+    except Exception as exc:  # noqa: BLE001 - diagnostics must never block photometry
+        logger.debug("Frame tracking snapshot skipped for %s: %s", fits_path, exc)
+
+
 def _enqueue_photometry(fits_path: str, target_name: str | None = None,
                         auid: str | None = None,
                         ra_deg: float | None = None,
@@ -1312,6 +1351,7 @@ def _enqueue_photometry(fits_path: str, target_name: str | None = None,
             int(dead.get("count", 0)), dead.get("reason"),
         )
         return "refused_dead_letter"
+    _record_frame_tracking(fits_path)
     _notify_commissioning_fits(fits_path)
     override = _normalize_target_override(target_name)
     override_auid = _normalize_target_override(auid)
@@ -2634,8 +2674,14 @@ def _check_frame_trailing(fits_path: str) -> Optional[dict]:
         exposure = float(exposure) if exposure is not None else None
         if exposure is None or exposure < _TRAIL_CHECK_MIN_EXPOSURE_S:
             return None
+        # Tracking as of capture/enqueue, not as of now: a backlogged frame can
+        # reach this check long after the mount parked or started tracking.
+        with _frame_tracking_lock:
+            captured = _frame_tracking_key(fits_path) in _frame_tracking_at_capture
+            tracking = _frame_tracking_at_capture.get(_frame_tracking_key(fits_path))
         with _state_lock:
-            tracking = _state["telescope"].get("tracking")
+            if not captured:  # frame never went through the queue: best effort
+                tracking = _state["telescope"].get("tracking")
             site_time = copy.deepcopy(_state["telescope"].get("site_time")) or {}
         elongation = _median_star_elongation(fits_path)
         if elongation is None:

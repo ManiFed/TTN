@@ -144,5 +144,109 @@ class TrailingCheckTest(unittest.TestCase):
         self.assertIsNone(dash._check_frame_trailing(self.path("missing.fits")))
 
 
+class TrackingSampledAtCaptureTest(unittest.TestCase):
+    """Codex P2 on #318: a photometry backlog must not read tracking late."""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        dash._trail_last_event_mono = 0.0
+        with dash._frame_tracking_lock:
+            dash._frame_tracking_at_capture.clear()
+        with dash._state_lock:
+            self._saved = (dash._state["telescope"].get("tracking"),
+                           dash._state["telescope"].get("trailing"),
+                           dash._state["telescope"].get("site_time"))
+            dash._state["telescope"]["site_time"] = {}
+
+    def tearDown(self):
+        with dash._frame_tracking_lock:
+            dash._frame_tracking_at_capture.clear()
+        with dash._state_lock:
+            (dash._state["telescope"]["tracking"],
+             dash._state["telescope"]["trailing"],
+             dash._state["telescope"]["site_time"]) = self._saved
+        self.tmp.cleanup()
+
+    def _set_tracking(self, value):
+        with dash._state_lock:
+            dash._state["telescope"]["tracking"] = value
+
+    def test_trailed_frame_captured_while_tracking_still_warns_after_park(self):
+        frame = _frame(f"{self.tmp.name}/a.fits", 4.0, trailed=True)
+        self._set_tracking(True)
+        dash._record_frame_tracking(frame)  # captured / enqueued while tracking
+        self._set_tracking(False)           # mount parks before backlog arrives
+        with patch.object(dash._telemetry, "event") as event:
+            out = dash._check_frame_trailing(frame)
+        self.assertTrue(out["tracking_reported"])
+        self.assertIn("not actually tracking", out["message"])
+        self.assertEqual(event.call_args.args[0], "stars_trailing_while_tracking")
+
+    def test_trailed_frame_captured_while_not_tracking_stays_quiet_after_tracking_on(self):
+        frame = _frame(f"{self.tmp.name}/b.fits", 4.0, trailed=True)
+        self._set_tracking(False)
+        dash._record_frame_tracking(frame)  # earlier non-tracking exposure
+        self._set_tracking(True)            # tracking enabled before it is processed
+        with patch.object(dash._telemetry, "event") as event:
+            out = dash._check_frame_trailing(frame)
+        self.assertFalse(out["tracking_reported"])
+        self.assertTrue(out["trailed"])
+        self.assertNotIn("message", out)
+        event.assert_not_called()
+
+    def test_each_backlogged_frame_keeps_its_own_state(self):
+        tracked = _frame(f"{self.tmp.name}/c1.fits", 4.0, trailed=True)
+        untracked = _frame(f"{self.tmp.name}/c2.fits", 4.0, trailed=True)
+        self._set_tracking(True)
+        dash._record_frame_tracking(tracked)
+        self._set_tracking(False)
+        dash._record_frame_tracking(untracked)
+        self._set_tracking(None)            # unrelated state at processing time
+        with patch.object(dash._telemetry, "event"):
+            first = dash._check_frame_trailing(untracked)
+            second = dash._check_frame_trailing(tracked)
+        self.assertFalse(first["tracking_reported"])
+        self.assertTrue(second["tracking_reported"])
+
+    def test_re_enqueue_keeps_the_state_at_capture(self):
+        frame = _frame(f"{self.tmp.name}/d.fits", 4.0, trailed=True)
+        self._set_tracking(True)
+        dash._record_frame_tracking(frame)
+        self._set_tracking(False)
+        dash._record_frame_tracking(frame)  # retry / merge must not overwrite
+        key = dash._frame_tracking_key(frame)
+        self.assertIs(dash._frame_tracking_at_capture[key], True)
+
+    def test_enqueue_samples_tracking_through_the_real_queue(self):
+        frame = _frame(f"{self.tmp.name}/e.fits", 4.0, trailed=True)
+        self._set_tracking(True)
+        with patch.object(dash, "_phot_queue", dash._PhotometryQueue(maxsize=8)), \
+                patch.object(dash, "_is_previous_night_fits", return_value=False), \
+                patch.object(dash, "_notify_commissioning_fits"), \
+                patch.object(dash, "_purge_stale_photometry_jobs"), \
+                patch.object(dash, "_sync_phot_queue_state"):
+            self.assertEqual(dash._enqueue_photometry(frame), "queued")
+            self._set_tracking(False)       # backlog drains after the mount parked
+            with patch.object(dash._telemetry, "event"):
+                out = dash._check_frame_trailing(frame)
+        self.assertTrue(out["tracking_reported"])
+        self.assertIn("message", out)
+
+    def test_frame_without_a_snapshot_falls_back_to_live_state(self):
+        frame = _frame(f"{self.tmp.name}/f.fits", 4.0, trailed=True)
+        self._set_tracking(True)
+        with patch.object(dash._telemetry, "event"):
+            out = dash._check_frame_trailing(frame)
+        self.assertTrue(out["tracking_reported"])
+
+    def test_snapshot_store_is_bounded(self):
+        self._set_tracking(True)
+        for i in range(dash._FRAME_TRACKING_MAX + 20):
+            dash._record_frame_tracking(f"{self.tmp.name}/n{i}.fits")
+        self.assertEqual(len(dash._frame_tracking_at_capture),
+                         dash._FRAME_TRACKING_MAX)
+
+
 if __name__ == "__main__":
     unittest.main()
