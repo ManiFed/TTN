@@ -8,6 +8,7 @@ field giving the HTTP port the server listens on.
 
 import json
 import ipaddress
+import time
 import logging
 import socket
 
@@ -58,6 +59,93 @@ def is_verified_seestar(device_name: str) -> bool:
     return any(good in name for good in _ACCEPT_IDENTITY_SUBSTRINGS)
 
 
+
+# Issue #298: the Seestar's on-device ALPACA server lists its telescope with a
+# blank UniqueID, so discovery and node status reported serial "". The
+# Seestar's own control protocol (TCP 4700, newline-delimited JSON-RPC)
+# reports the hardware serial as device.sn in get_device_state. It is only
+# queried, read-only, for a device whose ALPACA name identifies a Seestar.
+SEESTAR_CONTROL_PORT = 4700
+_SEESTAR_SERIAL_TIMEOUT = 2.0
+
+
+def _seestar_serial_from_reply(obj) -> str:
+    """Pull device.sn out of a Seestar JSON-RPC reply, if present."""
+    if not isinstance(obj, dict):
+        return ""
+    result = obj.get("result")
+    if not isinstance(result, dict):
+        return ""
+    device = result.get("device")
+    candidates = []
+    if isinstance(device, dict):
+        candidates += [device.get("sn"), device.get("serial")]
+    candidates += [result.get("sn")]
+    for c in candidates:
+        if isinstance(c, (str, int)) and str(c).strip():
+            return str(c).strip()
+    return ""
+
+
+def _fetch_seestar_serial(address: str, timeout: float = _SEESTAR_SERIAL_TIMEOUT) -> str:
+    """Read-only query of a Seestar's hardware serial over its control port.
+
+    Returns "" on any failure (port closed, timeout, unexpected reply), so
+    callers behave exactly as before when the serial cannot be read.
+    """
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return ""
+    if not ip.is_private:
+        return ""
+    host = str(ip)
+    deadline = time.monotonic() + timeout
+    buf = b""
+    try:
+        family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect((host, SEESTAR_CONTROL_PORT))
+            for n, method in enumerate(("get_device_state", "get_device_info"), start=1):
+                sock.sendall((json.dumps({"id": n, "method": method}) + "\r\n").encode())
+                answered = False
+                while time.monotonic() < deadline:
+                    sock.settimeout(max(0.05, deadline - time.monotonic()))
+                    try:
+                        chunk = sock.recv(65536)
+                    except TimeoutError:
+                        break
+                    if not chunk:
+                        break
+                    buf += chunk
+                    # Replies are newline-delimited; the device also pushes
+                    # unsolicited events, so scan every complete line.
+                    lines = buf.split(b"\n")
+                    buf = lines.pop()
+                    for line in lines + [buf]:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            obj = json.loads(line.decode("utf-8", "replace"))
+                        except (json.JSONDecodeError, ValueError):
+                            continue
+                        serial = _seestar_serial_from_reply(obj)
+                        if serial:
+                            return serial
+                        if isinstance(obj, dict) and (obj.get("id") == n or obj.get("method") == method
+                                or "result" in obj or "code" in obj):
+                            answered = True  # this method replied without a serial
+                    if answered:
+                        break
+                    if len(buf) > 1_000_000:
+                        return ""
+    except OSError:
+        return ""
+    return ""
+
+
 def _fetch_device_info(address: str, port: int) -> dict:
     """Query the ALPACA management API for device name and serial (UniqueID)."""
     # Discovery replies are unauthenticated UDP packets.  Do not let a reply
@@ -76,9 +164,15 @@ def _fetch_device_info(address: str, port: int) -> dict:
         devices = r.json().get("Value", [])
         for dev in devices:
             if dev.get("DeviceType", "").lower() == "telescope":
+                name = dev.get("DeviceName", "")
+                serial = str(dev.get("UniqueID") or "").strip()
+                if not serial and is_verified_seestar(name):
+                    # Issue #298: Seestar ALPACA reports a blank UniqueID;
+                    # fall back to the hardware serial from its control port.
+                    serial = _fetch_seestar_serial(str(ip))
                 return {
-                    "device_name": dev.get("DeviceName", ""),
-                    "serial": dev.get("UniqueID", ""),
+                    "device_name": name,
+                    "serial": serial,
                 }
     except Exception:
         pass
