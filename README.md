@@ -16,30 +16,133 @@ required.
 > schedules variable-star observations, processes photometry, and submits to
 > AAVSO on each member's behalf.
 
+The natural-language interface is an MCP server. The Node Agent installer
+registers it with Claude Desktop (and ChatGPT desktop, where present), so a
+member drives the telescope by talking to their AI assistant. See
+[Chat interface (MCP)](#chat-interface-mcp).
+
 ---
 
-## Fleet Digital Twin
+## Current status (2026-12-12)
+
+The Node Agent is developed and tested on real hardware at Starfront
+Observatories (Rockwood, TX) with a ZWO Seestar S50, driven through Claude
+Desktop over MCP. The latest packaged release is
+[Node Agent v1.0.177](https://github.com/ManiFed/TTN/releases/tag/v1.0.177).
+
+**In the code today** (merged to `main`):
+
+- **Plate solving Bayer frames.** Seestar frames are saved as the raw colour
+  mosaic (`BAYERPAT`). Before an ASTAP solve, isolated hot pixels are replaced
+  and a luminance copy is written to a temporary directory; the solved WCS is
+  written back into the original FITS and a stale `BS_WCS=pointing` tag is
+  cleared (#262, PR #293).
+- **Autofocus** measures FWHM on hot-pixel-cleaned Bayer luminance and returns
+  the focuser to its starting position after a cancel or a failed sweep.
+  `node_focuser_status` and `node_focuser_move` expose the focuser over MCP
+  (#292, PR #301).
+- **Live stacking** no longer sits silently at 0 frames behind a busy camera:
+  it reports `waiting_for_camera` / `waiting_on`, honours stop requests, gives
+  up with an error on a held camera or repeated capture failures, and counts
+  `frames_failed` with `last_reason`. Autofocus and horizon scans are refused
+  while a stack runs (#294, PR #302).
+- **Exposure cap.** `node_expose` and `/api/camera/expose` reject a single
+  exposure longer than `photometry.max_exposure_s` (default 30 s) with HTTP 400
+  (#296, PR #299).
+- **Mount sync.** `node_mount_sync` (MCP) and `POST /api/telescope/sync` sync the
+  mount to a solved position. Nothing moves; the call needs `confirm`, passes
+  the safety gates, and refuses corrections larger than 15° (#297, PR #304).
+  Seestar firmware has previously answered sync with ErrorNumber 1279, so this
+  still needs checking on real hardware.
+- **AAVSO over MCP.** `node_aavso_submit` previews or retries an AAVSO
+  submission. It previews by default; a real send needs `dry_run=false` and
+  `confirm=true` and still obeys the `aavso` settings in `config.yaml`
+  (#295, PR #300).
+- **Seestar serial.** When the Alpaca `UniqueID` is blank, discovery and node
+  status read the hardware serial from the Seestar's control port (TCP 4700)
+  (#298, PR #303).
+- **Blank-frame detection** no longer calls trailed stars "no light reaching
+  the sensor", and keeps frames with column or row bias bands blank
+  (PRs #305, #306).
+
+**Still in active testing / open.** These issues from recent Starfront nights
+are open, most with a fix PR awaiting review:
+
+| Issue | Problem | Fix PR |
+|---|---|---|
+| [#256](https://github.com/ManiFed/TTN/issues/256) | Self-update can leave the installed app missing | [#315](https://github.com/ManiFed/TTN/pull/315) |
+| [#257](https://github.com/ManiFed/TTN/issues/257) | Keychain read of the cloud API key denied on a non-admin launch | [#316](https://github.com/ManiFed/TTN/pull/316) |
+| [#258](https://github.com/ManiFed/TTN/issues/258) | Pending tonight decision refuses manual MCP slews | [#309](https://github.com/ManiFed/TTN/pull/309) |
+| [#259](https://github.com/ManiFed/TTN/issues/259) | Cloud interrupt plan restarts after `node_schedule_abort` | [#308](https://github.com/ManiFed/TTN/pull/308) |
+| [#260](https://github.com/ManiFed/TTN/issues/260) | Stack export named for a target the mount had left | [#310](https://github.com/ManiFed/TTN/pull/310) |
+| [#261](https://github.com/ManiFed/TTN/issues/261) | Trailed stars with `tracking: true`; mount clock sync | [#318](https://github.com/ManiFed/TTN/pull/318) |
+| [#262](https://github.com/ManiFed/TTN/issues/262) | ASTAP "No solution found!" on star-rich frames (Bayer fix merged, issue still open) | [#314](https://github.com/ManiFed/TTN/pull/314) |
+| [#264](https://github.com/ManiFed/TTN/issues/264), [#275](https://github.com/ManiFed/TTN/issues/275) | Auto-centering errors, stalls, and cancel not stopping the slew | [#307](https://github.com/ManiFed/TTN/pull/307) |
+| [#266](https://github.com/ManiFed/TTN/issues/266) | Node-to-Seestar read timeouts during stacking | [#312](https://github.com/ManiFed/TTN/pull/312) |
+| [#269](https://github.com/ManiFed/TTN/issues/269) | Pointing-based fallback WCS puts apertures on empty sky | [#313](https://github.com/ManiFed/TTN/pull/313) |
+| [#272](https://github.com/ManiFed/TTN/issues/272) | `node_expose` returns before the FITS is written | [#311](https://github.com/ManiFed/TTN/pull/311) |
+
+Only macOS is supported for the Node Agent for now.
+
+---
+
+## Chat interface (MCP)
+
+`telescope_mcp/` exposes the network and the local telescope as MCP tools.
+There are two servers, because the product has two backends:
+
+| Server | Tools | Who runs it |
+|---|---|---|
+| `python -m telescope_mcp.local_server` | 149 | the computer attached to a telescope (node agent + cloud) |
+| `python -m telescope_mcp.local_server --local` | 75 | standalone: this telescope only, no account, nothing uploaded |
+| `python -m telescope_mcp.cloud_server` | 73 | anyone, from anywhere (cloud API only) |
+
+(Counts measured on `main` at the time of writing.) The node server is a
+superset of the cloud server: linking a telescope spans both backends, so the
+machine that can reach both gets everything.
+
+Node-side tools cover discovery and connection, slewing, exposures, centering,
+autofocus and focuser moves, mount sync, live stacking, schedules, photometry
+and its queue, AAVSO status and submission, safety, logs, and the control lock
+(`node_take_control` / `node_release_control`: one client drives the scope at a
+time). Cloud-side tools cover sign-in, member nodes and stats, tonight's
+proposal (`tonight_accept`, `tonight_decline`, `stand_down`), light curves,
+network status, and admin/fleet-integrity checks.
+
+On a member's Mac there is nothing to set up by hand: the installer runs
+`scripts/register_mcp_client.py`, which adds the packaged agent (`--mcp`) to
+Claude Desktop's config. `TelescopeNetNode --doctor` checks the chain when the
+tools do not appear. Full details, configuration variables and safety rails are
+in [telescope_mcp/README.md](telescope_mcp/README.md).
+
+---
+
+## Simulation
 
 The network can be simulated offline as an evolving instrument: synthetic
 fleets (5–1,000 nodes), correlated weather, class-specific target physics,
 and the production CHORUS solver executed unchanged, compared against
-baseline schedulers on identical nights.  Deterministic per seed, no DB, no
+baseline schedulers on identical nights. Deterministic per seed, no DB, no
 live APIs.
 
 ```bash
 python -m sim list                          # scenario library
 python -m sim run --scenario beta_5_nodes   # one command, full comparison
-python -m pytest tests/test_sim.py          # CI-safe smoke tests (~8 s)
+python -m pytest tests/test_sim.py          # CI-safe smoke tests
 ```
 
-See `SIMULATION.md` (model + assumptions + how to run) and
-`docs/FLEET_DIGITAL_TWIN_REPORT.md` (partner-facing results).
+See [SIMULATION.md](SIMULATION.md) (model + assumptions + how to run).
+
+A separate simulated Seestar ([sim/observatory/README.md](sim/observatory/README.md))
+puts a fake Alpaca Seestar with a simulated sky behind it, so the Node Agent and
+MCP can run the whole nightly flow in daytime, with faults switched on at will:
+
+```bash
+python -m sim observatory                   # one Seestar on 127.0.0.1:32323
+python -m sim rig                           # 1 Seestar + 1 NodeAgent
+```
 
 ## Beta-node readiness
-
-For a complete captured-night review and local submission drafts, see
-[First observing night](docs/validation/FIRST_NIGHT.md). A hardware-free rehearsal
-is available with `python3 scripts/review_night.py --synthetic --out cloud_data/night-rehearsal`.
 
 ```bash
 make preflight        # read-only node/config/cloud/storage readiness check
@@ -48,12 +151,11 @@ make preflight-active # same, but actually authenticates to the cloud, writes
                        # — run this before each observing session
 make beta-init         # create the C1–C7 real-data capture corpus
 make beta-audit        # verify captured FITS checksums and campaign coverage
+make validate          # photometry regression suite + synthetic accuracy gates
 ```
 
 Add a frame with
 `python3 scripts/beta_capture.py add C1 frame.fits --node-id node042`.
-See `docs/validation/FIXTURE_MANIFEST.md` for campaign-specific collection
-instructions.
 
 ### Automatic commissioning after signup
 
@@ -66,90 +168,83 @@ and detector-range evidence. Progress appears in the local web UI and travels
 in cloud heartbeat conditions for remote support.
 
 Commissioning is deliberately non-invasive: it never slews or exposes a
-telescope outside the scheduler and safety system. `POST
-/api/commissioning/restart` re-runs it after hardware changes.
+telescope outside the scheduler and safety system. `POST /api/commissioning/restart`
+re-runs it after hardware changes.
 
 ## Repository Contents
 
 ```
-node_v1-main/
+TTN/
 ├── main.py               Dev-mode watchdog (auto-restarts src/dashboard.py)
 ├── config.yaml           Node configuration (edit before first run)
 │
-├── src/                  Node Agent source (moved for clean separation)
-│   ├── dashboard.py          Flask dashboard + control loop
-│   ├── main_service.py       Production entry point (used by installers, no subprocess)
-│   ├── sleep_prevention.py   Cross-platform OS sleep prevention
-│   ├── cloud_communicator.py Node → Cloud API client (heartbeat, plan, measurements)
-│   ├── photometry.py         Aperture photometry pipeline (ASTAP → comp stars → mag)
+├── src/                  Node Agent source
+│   ├── dashboard.py          Flask dashboard + local API (port 5173) + control loop
+│   ├── main_service.py       Production entry point (used by installers)
+│   ├── photometry.py         Aperture photometry pipeline (solve → comp stars → mag)
+│   ├── plate_solve.py        Plate-solve helpers
 │   ├── stacking.py           RANSAC live sub-pixel stacking
-│   ├── image_watcher.py      FSEvents/inotify watcher on the Seestar SMB share
-│   ├── aavso_submission.py   AAVSO Extended File Format + WebObs API (node-side)
-│   ├── fits_export.py        Enhanced FITS header writer
-│   ├── geolocation.py        IP-based location detection for auto-registration
-│   ├── shared_models.py      NodeInfo, TargetInfo, PlanItem, ObservationPlan, Measurement
-│   └── __init__.py           Package marker
+│   ├── image_watcher.py      Filesystem watcher on the Seestar SMB share
+│   ├── seestar_smb.py        Seestar SMB share mounting
+│   ├── aavso_submission.py   AAVSO Extended File Format + WebObs upload (node-side)
+│   ├── commissioning.py      Automatic post-signup commissioning checks
+│   ├── control_lock.py       One client drives the telescope at a time
+│   ├── self_update.py        Daylight self-update of the packaged macOS agent
+│   ├── cloud_communicator.py Node → Cloud API client (heartbeat, plan, measurements)
+│   └── …                     FITS export, setup UI, telemetry, supervisor, etc.
 │
-├── alpaca/               ALPACA protocol abstraction layer
-│   ├── telescope.py      Slew, track, park, RA/Dec query
+├── alpaca/               ALPACA protocol layer
+│   ├── client.py         ALPACA HTTP/JSON client
+│   ├── discovery.py      UDP discovery; Seestar serial from control port 4700
+│   ├── telescope.py      Slew, track, park, sync, RA/Dec query
 │   ├── camera.py         Expose, status, FITS export
 │   ├── focuser.py        Move, halt, position
 │   ├── autofocus.py      V-curve sweep → parabolic minimum
 │   ├── filterwheel.py    Filter position management
-│   ├── platesolve.py     ASTAP → WCS → closed-loop centering
-│   ├── safety_manager.py Altitude limits, auto-park, dawn detection
-│   └── device_manager.py Connect / disconnect all devices
+│   ├── platesolve.py     Plate solve → WCS → closed-loop centering
+│   └── safety_manager.py Altitude limits, auto-park, dawn detection
 │
-├── cloud/                Cloud server (runs on a VPS, not on the telescope host)
+├── telescope_mcp/        MCP servers (Claude Desktop / ChatGPT desktop)
+│   ├── local_server.py   Node + cloud tools, or --local for standalone
+│   ├── cloud_server.py   Cloud API tools (stdio or --http)
+│   └── tools/            Tool implementations
+│
+├── cloud/                Cloud server (PostgreSQL via DATABASE_URL)
 │   ├── main.py           Entry point — Flask API + background loops
 │   ├── server.py         All API routes (nodes, members, public, admin)
-│   ├── db.py             SQLite schema + migration system
+│   ├── db.py             PostgreSQL schema + migration system
 │   ├── registry.py       Node registration, auth, heartbeat, performance refresh
-│   ├── auth.py           Member registration, login, bearer token auth
-│   ├── alerts.py         Alert ingestion (ALeRCE, Gaia, TNS, ATLAS, ASAS-SN, AAVSO)
-│   ├── scoring.py        Composite (target × node) scoring engine
 │   ├── scheduler.py      Nightly plan generation
+│   ├── chorus/           CHORUS scheduler (see CHORUS.md)
+│   ├── nightly.py        Tonight accept / decline / stand-down
 │   ├── data_pipeline.py  Measurement ingestion, cross-validation, AAVSO batch
-│   ├── nights.py         Night summary generation, notification dispatch
-│   ├── conditions.py     Weather, moon, airmass utilities
-│   ├── tuning.py         Active scoring and scheduler weights
-│   └── config.yaml       Cloud configuration (fill in AAVSO credentials here)
+│   └── config.yaml       Cloud configuration
 │
-├── cloud_data/          Data files (database, batches, exports)
-│   ├── cloud.db          SQLite database
-│   └── aavso_batches/    Generated AAVSO submission batches
+├── realtime/             Optional separate live event-stream service
+├── sim/                  Fleet digital twin + simulated Seestar (sim/observatory)
+├── hardware/pod/         TTN Pod v0.2 enclosure design (OpenSCAD, BOM, assembly)
+├── website/              Marketing site (tour.html)
+├── scripts/              Admin CLI, preflight, validation, MCP registration
+├── tests/                Unit, gauntlet, fuzz, validation and MCP tests
 │
-├── website/             Marketing site
-│   ├── tour.html         Interactive founding network experience (main site)
-│   └── README.md         Website documentation and API integration guide
-│
-├── scripts/
-│   ├── manage.py         Admin CLI (status, ingest, batch, submit, check-aavso, generate-code)
-│   ├── seed_demo.py      Demo data generator for testing
-│   └── validate_photometry.py  Photometry validation engine (offline; `make validate`)
-│
-├── docs/validation/     Scientific credibility layer
-│   ├── VALIDATION_REPORT.md  Partner-facing photometry validation report (AAVSO)
-│   ├── RISK_MAP.md           Ranked photometric-error risk analysis
-│   ├── FIXTURE_MANIFEST.md   Real-data corpus spec for beta nodes
-│   └── evidence/             Latest validation run (report, results.json, figures)
-│
-├── build/                Installer build system
-│   ├── node_agent.spec   PyInstaller spec
-│   ├── build.py          Cross-platform build orchestration
-│   ├── config.template.yaml  Config template written by installers
-│   ├── windows/install.nsi   NSIS Windows installer
-│   ├── macos/            macOS .pkg + launchd plist
-│   └── linux/            systemd unit + install.sh
-│
+└── build/                Installer build system
+    ├── node_agent.spec   PyInstaller spec
+    ├── build.py          Build orchestration
+    ├── config.template.yaml  Config template written by installers
+    └── macos/            macOS .pkg, launch agent, setup assistant
 ```
+
+Further reading: [CHORUS.md](CHORUS.md), [LIVE_FLEET.md](LIVE_FLEET.md),
+[SCALING.md](SCALING.md), [SIMULATION.md](SIMULATION.md),
+[telescope_mcp/README.md](telescope_mcp/README.md),
+[website/README.md](website/README.md), and
+[hardware/pod/ASSEMBLY.md](hardware/pod/ASSEMBLY.md).
 
 ---
 
 ## Node Data Model
 
-> This is the most important architectural document in the repo. The `nodes` table
-> is the single source of truth the AI scheduler reads when deciding which telescope
+> The `nodes` table is the single source of truth the scheduler reads when deciding which telescope
 > points where. Every column exists for a reason.
 
 ### Location (observability)
@@ -189,9 +284,7 @@ node_v1-main/
 ### Hardware: Autonomy (unattended operation reliability)
 
 These four flags determine whether a node can run an entire night without human
-intervention. The scheduler does not assign a numeric penalty for missing them today,
-but nodes with all four tend to produce better `clear_nights_30d` and higher
-`aavso_accepted` counts — which flows directly into their `reliability_score` over time.
+intervention.
 
 | Column | Why it matters for the scheduler |
 |--------|----------------------------------|
@@ -226,14 +319,15 @@ claims it can deliver.
 
 ### Reliability Score
 
-`reliability_score` is a composite 0..1 value stored per-node and applied as a
-**multiplier** on every scheduler score for that node:
+`reliability_score` is a composite 0..1 value stored per node. The scheduler applies
+a **multiplier** based on `scheduler_trust_score` (reliability reduced by recent
+incident penalties, falling back to `reliability_score`):
 
 ```
-total_score = theoretical_score × (0.5 + 0.5 × reliability_score)
+total_score = theoretical_score × (0.5 + 0.5 × trust)
 ```
 
-| reliability | multiplier | meaning |
+| trust | multiplier | meaning |
 |-------------|-----------|---------|
 | 1.0 | ×1.00 | proven node — no penalty |
 | 0.5 | ×0.75 | new or data-sparse node — slight preference for proven peers |
@@ -243,14 +337,16 @@ total_score = theoretical_score × (0.5 + 0.5 × reliability_score)
 ```
 reliability = 0.40 × aavso_acceptance_rate
             + 0.25 × (1 − outlier_rate)
-            + 0.20 × min(1, clear_nights_30d / 30)
+            + 0.20 × observing_rate
             + 0.15 × precision_factor
+
+observing_rate   = clear nights in the last 30 / nights the node was available
+                   (nights the member opted out of are removed from the denominator)
 
 precision_factor = max(0, 1 − mean_uncertainty / 0.30)
 ```
 
-New nodes (< 10 observations) start at **0.50** and converge toward their true value
-over roughly 20–30 observations. The formula is intentionally multi-dimensional: a
+New nodes (< 10 observations) start at **0.50**. The formula is intentionally multi-dimensional: a
 node can't inflate its score by gaming one metric — it has to deliver across all four
 simultaneously.
 
@@ -258,45 +354,47 @@ simultaneously.
 
 ## Linking a Telescope
 
-> **There are no activation codes.** They were retired in July 2026. Members link
-> a telescope from the desktop app — nothing to request, nothing to copy into a
-> config file. `POST /api/v1/me/activation-code` and
+> **There are no activation codes.** They were retired in July 2026.
+> `POST /api/v1/me/activation-code` and
 > `POST /api/v1/admin/activation-codes` still exist only to return a 410 pointing
 > at the current flow, and `POST /api/v1/nodes/register` rejects any request that
 > carries an `activation_code`.
 
-Linking is what creates the `nodes` row — every field group described above gets
-populated from the attach payload.
+The retired Flutter member app was removed from the repo in December 2026.
+Members now set up a telescope through the one-time
+**Telescope Net Setup** assistant the macOS installer opens, and connect and link
+it through their AI assistant over MCP (`connect_my_telescope`, or
+`member_attach_node` when signed in).
 
 ```
-Member creates an account and signs in to the desktop app
+Member installs the Node Agent (.pkg); the setup assistant opens
+and the MCP server is registered with Claude Desktop
          ↓
-Member installs the Node Agent and taps "Connect telescope"
+Member says "connect my telescope"
          ↓
-App → POST /api/v1/me/nodes/attach   (member bearer token)
-      {latitude, longitude, location_name, telescope_model,
-       telescope_display_name, telescope_specs, portable}
+MCP → discover the telescope over ALPACA, connect the agent
+      → POST /api/v1/me/nodes/attach   (signed-in member)
+        or reuse this computer's existing node identity
          ↓
 Cloud creates the nodes row, generates node_id + api_key,
 and links it to the member (node_members)
-  · an identical telescope of this member's that has never
-    heartbeated is reused instead of minting a duplicate
-  · passing an existing {node_id, api_key} claims an
-    already-registered agent instead of creating a new one
          ↓
-App installs the credentials on the local agent:
+Credentials are installed on the local agent:
       POST http://localhost:5173/api/cloud/credentials
          ↓
-Agent saves node_id + api_key to data/cloud_state.json
-and every later call authenticates with those two headers
+Agent saves node_id + api_key and every later call
+authenticates with those two headers
 ```
 
-**If the app can't reach the agent** (different machine, firewall, headless box),
-the agent falls back to a pairing token. It prints a short token, shows it on its
-setup page at `http://localhost:5173`, and polls
-`GET /api/v1/nodes/pair/<token>`; the app pushes the credentials to that token
-with `POST /api/v1/nodes/pair`. Tokens are short-lived, and failed claims are
+**Pairing fallback.** If the credentials can't be written directly, the agent
+falls back to a pairing token. It prints a short token, shows it on its setup
+page at `http://localhost:5173`, and polls
+`GET /api/v1/nodes/pair/<token>`; the credentials are pushed to that token with
+`POST /api/v1/nodes/pair`. Tokens are short-lived, and failed claims are
 rate-limited per IP because the token space is small.
+
+A standalone telescope (`--local`) needs no account: `connect_telescope` finds
+and connects it, and nothing is uploaded.
 
 ---
 
@@ -304,7 +402,7 @@ rate-limited per IP because the token space is small.
 
 ### Low-cost cloud deployment (small fleets)
 
-The API now serves the live event stream at `https://api.thetelescope.net/api/v1/stream`.
+The API serves the live event stream at `https://api.thetelescope.net/api/v1/stream`.
 For a single telescope, deploy the API with `EMBED_REALTIME=1` (the default),
 point the node's `cloud.realtime_url` at the API URL, and then stop or remove
 the separate Railway realtime service. Update any already-installed node
@@ -313,39 +411,38 @@ at `https://realtime.thetelescope.net`. The node's regular plan polling remains
 available if a stream disconnects. Set `EMBED_REALTIME=0` if using a separate
 realtime service for a larger fleet.
 
-The default active heartbeat is now 30 seconds instead of 5 seconds, reducing
-active heartbeat requests and database writes by about 83% per node. Existing
-node configurations need the same `cloud.heartbeat_fast_interval: 30` change.
-This reduces live status update frequency to every 30 seconds; plan and
-interrupt signals still arrive over the event stream.
+The default active heartbeat is 30 seconds (`cloud.heartbeat_fast_interval: 30`).
 
 ```bash
-# 1. Clone and set up
-git clone https://github.com/telescopenet/node_v1 && cd node_v1-main
+# 1. Clone and set up (CI runs Python 3.12)
+git clone https://github.com/ManiFed/TTN.git && cd TTN
 python3 -m venv venv && source venv/bin/activate
-pip install flask pyyaml numpy astropy pillow requests watchdog photutils astroquery pyongc
+pip install -r requirements.txt
 
-# 2. Install ASTAP (required for plate-solving and photometry)
-#    https://www.hnsky.org/astap.htm — install the binary, then a star
-#    database: D20 (~435 MB, recommended default) is a good general-purpose
-#    choice; D05 (~140 MB) works for very wide fields, D50 (~940 MB) or D80
-#    (~1.3 GB) for narrow-field/long-focal-length setups. See "Plate Solving"
-#    in the Node Agent's Settings panel for the tradeoffs.
+# 2. Plate solver (running from source). The packaged installer bundles ASTAP
+#    and installs the star catalog on first run. From source, install ASTAP
+#    (https://www.hnsky.org/astap.htm) or Astrometry.net (solve-field), and set
+#    photometry.solver / astap_path / solve_field_path in config.yaml.
+#    Without a solver the pipeline falls back to an approximate pointing WCS.
 
 # 3. Configure (for a dry run, only these are required)
 nano config.yaml
 #    observatory.latitude / longitude
 #    image_watcher.watch_path (Seestar SMB share mount point)
-#    cloud.url  (credentials arrive from the app — there is no code to enter)
+#    cloud.url  (credentials arrive when the telescope is linked)
 
 # 4. Run (dev mode — auto-restarts src/dashboard.py on file changes)
 python3 main.py
 # Dashboard: http://localhost:5173
+
+# 5. Tests
+make test             # unit tests + reliability gauntlet
 ```
 
 ### First-Time Dry Run (no hardware)
 
-Set these in `config.yaml` to test the dashboard without a Seestar:
+Set these in `config.yaml` to test the dashboard without a Seestar, or run the
+simulated Seestar (`python -m sim rig`):
 
 ```yaml
 cloud:
@@ -368,13 +465,14 @@ control. Object catalog, config editor, logs, and API endpoints are all live.
 
 ## Quick Start — Cloud Server (Development)
 
+The cloud stores data in PostgreSQL (`DATABASE_URL`).
+
 ```bash
-cd cloud/
-pip install flask pyyaml requests
+pip install -r cloud/requirements.txt
+export DATABASE_URL=postgresql://…
 
 # Edit cloud/config.yaml:
 #   aavso.observer_code: MXXX
-#   aavso.username / aavso.password
 #   server.admin_key
 
 python3 -m cloud.main
@@ -384,71 +482,23 @@ python3 -m cloud.main
 
 ---
 
-## Marketing Site (`website/tour.html`) — Running the Founding Network Experience
+## Marketing Site (`website/tour.html`)
 
-The `tour.html` is a standalone, zero-dependency HTML+CSS+JS site that pitches The Telescope Net as the natural language interface for telescope control, backed by a real research program, and drives member acquisition. It pulls **live data from the cloud API** but renders gracefully even when the API is offline.
-
-### Quick Start — Website Dev
+`tour.html` is a standalone, zero-dependency HTML+CSS+JS site that pitches The
+Telescope Net and pulls **live data from the cloud API**, rendering gracefully
+even when the API is offline.
 
 ```bash
 # Terminal 1: Cloud API server (provides data)
-cd cloud/
-PYTHONPATH="$PWD:$PWD/src" python3 -m cloud.main
-# → serves on http://localhost:8800
+python3 -m cloud.main        # → http://localhost:8800
 
 # Terminal 2: Website (static file server)
 cd website/
 python3 -m http.server 4180 --directory .
 # → open http://localhost:4180/tour.html
-#   or just http://localhost:4180 (if index.html points to tour.html)
 ```
 
-### What the Site Shows
-
-| Section | Data source | Fallback |
-|---------|-------------|----------|
-| **Founding seats** (7 / 100) | `/api/v1/network/status` → `founded_member_count` | Static "07 / 100" |
-| **Online nodes** | `/api/v1/network/status` → `nodes_online` | "7 online" |
-| **AAVSO submissions** | `/api/v1/network/status` → `aavso_submitted` | "—" |
-| **Network reliability** | `/api/v1/network/status` → highest `reliability_score` | Sensible defaults |
-| **Live example** (SS Cygni) | `/api/v1/lightcurves/SS_Cyg` → recent observations | Empty chart |
-| **Network map dots** | `/api/v1/network/status` → node locations | No pins shown |
-| **Sky background** | Aladin Lite + RA/Dec per section | Star field rendered |
-
-### Architecture
-
-```
-tour.html
-├─ Embedded CSS (glassmorphism, dark theme, responsive)
-├─ Aladin Lite integration (CDN, sky visualization per scroll section)
-├─ API calls (fetch from cloud server, graceful fallback if offline)
-├─ Canvas visualization (Earth globe rotation, observer animations)
-└─ Email signup form + donation flow (JavaScript state, no backend)
-```
-
-**Browser compatibility:** Modern browsers (Chrome 90+, Firefox 88+, Safari 14+). Fallback text renders on older clients.
-
-### Seeding Demo Data
-
-The site looks better with realistic stats. Populate the database once:
-
-```bash
-python3 scripts/seed_demo.py --wipe
-# Creates 23 nodes across 14 countries + light curve for SS Cyg
-# Nodes are "online" for 15 minutes after seeding — re-run to refresh
-```
-
-Then refresh your browser and watch the stats, map, and light curve populate.
-
----
-
-### Key Features (Phase 1)
-
-- Real-time data from live cloud (no mock data in current main flows)
-- AI-powered help that can suggest and queue safe configuration patches for your node agent
-- Per-member stats, observation lists, target light curves
-- Notifications for completed nights and important events
-- Science program suggestion flow (sends to cloud for review)
+See [website/README.md](website/README.md) for details.
 
 ---
 
@@ -457,13 +507,11 @@ Then refresh your browser and watch the stats, map, and light curve populate.
 ```bash
 # 1. Set AAVSO credentials in cloud/config.yaml
 #    aavso.observer_code: MXXX
-#    aavso.username: ...
-#    aavso.password: ...
-#    AAVSO_SESSION_COOKIE: ...  (recommended — see below)
+#    aavso.session_cookie: '${AAVSO_SESSION_COOKIE}'   (add this key if missing)
+#    then export AAVSO_SESSION_COOKIE=...  (recommended — see below)
 
 # 2. Verify the Extended File Format looks correct (no live POST)
 python3 scripts/manage.py check-aavso
-# Prints a formatted test record with your observer code filled in
 
 # 3. Check that the network has active nodes
 python3 scripts/manage.py status
@@ -475,9 +523,8 @@ python3 scripts/manage.py ingest
 
 # 6. Preview the AAVSO batch before committing (dry run)
 python3 scripts/manage.py batch
-# Prints the exact Extended File Format that would be POSTed to WebObs
 
-# 7. Submit live (calls AAVSO WebObs API)
+# 7. Submit live (calls AAVSO WebObs)
 python3 scripts/manage.py submit
 
 # 8. Verify
@@ -489,32 +536,17 @@ API is read-only (`GET`/`DELETE` on `/v2/api/observations/photometry/`), so a
 submission has to go through the same authenticated upload form a person uses.
 Sign in to [WebObs 2.0](https://apps.aavso.org/v2/data/submit/photometry/) in a
 browser, copy the cookie string from the developer tools, and export it as
-`AAVSO_SESSION_COOKIE` (`sessionid=...; csrftoken=...`). `aavso.username` and
-`aavso.password` are the fallback; when Auth0 interposes a challenge only a
-browser can answer, the batch fails with a message saying the session expired
-rather than reporting a submission that never landed.
+`AAVSO_SESSION_COOKIE` (`sessionid=...; csrftoken=...`). The uploader reads the
+cookie from `aavso.session_cookie`, which expands `${AAVSO_SESSION_COOKIE}`;
+`cloud/config.production.yaml` ships that key, but `cloud/config.yaml` does not,
+so add `session_cookie: '${AAVSO_SESSION_COOKIE}'` under `aavso` there.
 
-**Success criterion (Phase 0):** One observation accepted by AAVSO with magnitude
-agreeing within 0.15 mag of the known value for the target.
-
----
-
-## Weight Tuning Monitor — Claude-Powered Observability Optimization
-
-The scoring engine is built on **six observability sub-weights** that balance how heavily each factor influences target assignment:
-
-```
-{
-  "light_pollution":  0.20,   Weight of sky brightness on assignment
-  "weather":          0.25,   Clearness likelihood (historical)
-  "moon":             0.15,   Lunar illumination + position
-  "airmass":          0.15,   Atmospheric extinction + target altitude
-  "window":           0.15,   Hours the target is visible each night
-  "telescope":        0.10,   Hardware capability match to target
-}
-```
-
-Config seeds these values; a row in the `tuning_state` table overrides them.
+**Where submission happens.** When `cloud.enabled` is true, the cloud owns
+AAVSO submission (one network batch under a single OBSCODE) and the node only
+saves its Extended-format file locally and uploads the measurement.
+`aavso.submit_from_node` defaults to true only for a standalone node with the
+cloud off. From chat, `node_aavso` shows submission status and
+`node_aavso_submit` previews or retries a point measured in this session.
 
 ---
 
@@ -529,6 +561,7 @@ batch           Dry-run preview of the pending AAVSO batch (does not POST)
 submit          Live AAVSO submission (ignores config dry_run setting)
 check-aavso     Verify credentials config, print a formatted test observation
 nights          Generate/backfill night summaries for all active nodes
+candidates      Discovery candidates (--confirm ID confirms one)
 ```
 
 ---
@@ -545,21 +578,26 @@ python3 build/build.py
 python3 build/build.py --bundle-only
 
 # Outputs:
-#   macOS    → dist/TelescopeNetNode-X.Y.Z.pkg
+#   macOS    → dist/TelescopeNetNode-X.Y.Z-macOS.pkg
 ```
 
 Only macOS is supported for the time being. The Windows (`build/windows/`) and
 Linux (`build/linux/`) installer scripts are kept but are not built, released,
-or supported.
+or supported. Signing and notarization are described in
+[build/macos/SIGNING.md](build/macos/SIGNING.md).
 
 **macOS (.pkg)**
-- Installs to `/Applications/TelescopeNetNode/`
-- Installs a launchd plist → `/Library/LaunchDaemons/` (auto-start at boot)
-- Calls `pmset -c sleep 0` to disable AC idle sleep
-- Data: `/Library/Application Support/TelescopeNet/NodeAgent/`
+- Installs `/Applications/TelescopeNetNode.app` and `/Applications/Telescope Net Setup.app`
+- Installs a per-user launch agent → `~/Library/LaunchAgents/com.telescopenet.nodeagent.plist` (starts at login)
+- Registers the MCP server with Claude Desktop
+- Opens **Telescope Net Setup** on a computer that is not set up yet
+- Data: `~/Library/Application Support/TelescopeNet/NodeAgent/`
+
+Releases are built by `.github/workflows/release.yml`. The packaged agent updates
+itself in daylight when nothing is observing (`src/self_update.py`), checking the
+published SHA-256 of the new bundle.
 
 ---
-
 ## Cloud API Reference
 
 ### Node-authenticated (headers: `X-Node-Id` + `X-Api-Key`)
@@ -567,11 +605,11 @@ or supported.
 | Method | Path | Description |
 |--------|------|-------------|
 | POST | `/api/v1/nodes/register` | First-boot self-registration (no member link). Rejects any `activation_code` with 410 |
-| POST | `/api/v1/nodes/heartbeat` | 60-second keepalive with optional conditions JSON |
+| POST | `/api/v1/nodes/heartbeat` | Keepalive with optional conditions JSON |
 | GET  | `/api/v1/nodes/me` | Own registry entry (all columns including performance metrics) |
 | GET  | `/api/v1/plan` | Tonight's observation plan |
 | POST | `/api/v1/measurements` | Upload a photometry result |
-| POST | `/api/v1/images` | Upload raw FITS (retained 14 days) |
+| POST | `/api/v1/images` | Upload raw FITS |
 | GET  | `/api/v1/interrupts` | High-priority target alerts |
 
 ### Member-authenticated (header: `Authorization: Bearer <token>`)
@@ -611,38 +649,21 @@ or supported.
 
 ---
 
-## Database Schema Updates
-
-### New Tables (Phase 0.5+)
-
-| Table | Purpose | Columns |
-|-------|---------|---------|
-| `tuning_state` | Active observability sub-weights | `id`, `obs_weights` (JSON), `updated_at` |
-| `weight_history` | Audit trail of all weight changes | `id`, `timestamp`, `old_weights`, `new_weights`, `reason`, `claude_reasoning` |
-
-### Schema Changes to Existing Tables
-
-| Table | Change | Notes |
-|-------|--------|-------|
-| `nodes` | Added `filters` column | Previously missing, needed for multi-band target assignment |
-
-**Migration:** All schema updates are applied automatically on cloud server startup via `db.py` migration system.
-
----
-
 ## Photometry Pipeline (`src/photometry.py`)
 
 Runs automatically on each new FITS file when `photometry.enabled: true`.
 
 ```
 FITS file
-  → 1. Ensure WCS         (check header; run ASTAP plate solve if absent)
+  → 1. Ensure WCS         (check header; plate solve if absent or force_plate_solve;
+                           Bayer mosaics are solved from a hot-pixel-cleaned luminance copy)
   → 2. Locate target      (world_to_pixel; reject if too close to edge)
-  → 3. Estimate FWHM      (DAOStarFinder + second-moment Gaussian stamps)
-  → 4. Comparison stars   (AAVSO VSP API → Gaia DR3 fallback; merge, deduplicate)
-  → 5. Aperture photometry (CircularAperture + sigma-clipped annulus background)
+  → 3. Estimate FWHM      (star detection + second-moment Gaussian stamps)
+  → 4. Comparison stars   (photometry.comparison_catalogs: AAVSO VSP, APASS, Gaia DR3)
+  → 5. Aperture photometry (circular aperture + sigma-clipped annulus background;
+                           Bayer frames measured on luminance)
   → 6. Differential photometry (weighted zero-point ensemble; Poisson + ZP scatter)
-  → 7. Ancillary data     (BJD_TCB via astropy, airmass from Alt/Az or header)
+  → 7. Ancillary data     (BJD_TDB at mid-exposure, airmass from Alt/Az or header)
   → 8. Quality flag       (good / acceptable / poor based on SNR, uncertainty, comp stars)
   → result dict
 ```
@@ -672,86 +693,58 @@ FITS file
 ## Architecture Overview
 
 ```
-src/dashboard.py (Flask, port 5173)
-  │
-  ├─ API endpoints (telescope, camera, schedule, photometry, config, logs, …)
-  │
-  ├─ SafetyManager (daemon thread)
-  │   heartbeat monitor, reconnect, dawn parking, horizon mask, SIGTERM handler
-  │
-  ├─ ImageWatcher (daemon thread, when enabled)
-  │   OS filesystem events → debounce → photometry pipeline
-  │
-  ├─ Photometry pipeline (photometry.py)
-  │   WCS → comp stars → aperture phot → differential → AAVSO submission
-  │
-  ├─ CloudCommunicator (daemon threads, when cloud.enabled)
-  │   auto-register → heartbeats → plan polling → measurement upload (retry queue)
-  │
-  └─ DeviceManager → AlpacaClient (HTTP/JSON)
-       Telescope, Camera, Focuser, FilterWheel
+AI assistant (Claude Desktop / ChatGPT desktop)
+  │  MCP (stdio)
+  ▼
+telescope_mcp.local_server ── HTTP ──► src/dashboard.py (Flask, 127.0.0.1:5173)
+  │  cloud tools                          │
+  ▼                                       ├─ SafetyManager (daemon thread)
+api.thetelescope.net                      │   heartbeat monitor, reconnect, dawn parking
+                                          ├─ ImageWatcher → photometry pipeline
+                                          ├─ Photometry → AAVSO (node or cloud)
+                                          ├─ CloudCommunicator → cloud API
+                                          └─ AlpacaClient (HTTP/JSON)
+                                               Telescope, Camera, Focuser, FilterWheel
 
-cloud/ (Flask, port 8800)
-  │
-  ├─ Background loops
-  │   alert-ingest → scoring → (optionally) replan  every 60 min
-  │   replan                                         every 120 min
-  │   aavso-batch                                    every 360 min
-  │   maintenance (image pruning, night summaries,   daily
-  │                performance refresh, LP refresh)
-  │
-  ├─ nodes table — the AI scheduler's view of each telescope
-  │   location → observability windows, airmass, moon
-  │   hardware → what the scope can see and how long it can expose
-  │   autonomy → likelihood of completing a night unattended
-  │   performance → what it has actually delivered to AAVSO
-  │   reliability_score → multiplier on every (target, node) score pair
-  │
-  └─ tuning_state table
+cloud/ (Flask, port 8800, PostgreSQL)
+  ├─ Background loops: alert ingest, scoring, replan, AAVSO batch, maintenance
+  ├─ CHORUS scheduler / nightly accept–decline–stand-down
+  └─ nodes table — the scheduler's view of each telescope
 ```
 
 ---
 
 ## Configuration Reference (`config.yaml`)
 
-### Cloud Configuration (when `enabled: true`)
+The checked-in `config.yaml` is the Starfront test node's configuration;
+`build/config.template.yaml` is what installers write.
+
+### Cloud
 
 ```yaml
 cloud:
   enabled: true
   url: https://api.thetelescope.net
-  # node_id / api_key are written by the app when you link the telescope.
+  # node_id / api_key are written when the telescope is linked.
   # There is no activation code — do not add one.
   auto_run_plans: true     # automatically execute observation plans from the cloud
+  heartbeat_fast_interval: 30
 ```
 
 ### Photometry
 
 ```yaml
 photometry:
-  enabled: false           # set true to auto-run on each new FITS file
-  node_id: "node_001"
-  filter_name: "CV"
-  gain: 1.0                # e-/ADU
-  read_noise: 5.0
-  target:
-    name: ""               # leave blank to use FITS header values
-    ra_deg: ~
-    dec_deg: ~
+  enabled: true
+  solver: astap            # astap | astrometry (code default: astap)
   astap_path: "astap"
-  astap_search_radius: 10
-  aperture_factor: 2.5
-  annulus_inner: 4.0
-  annulus_outer: 6.0
-  field_radius: 0.5
-  mag_limit: 15.0
+  solve_field_path: /opt/homebrew/bin/solve-field
+  force_plate_solve: true
+  comparison_catalogs: [aavso, apass, gaia]
+  max_exposure_s: 30       # single exposures longer than this are rejected
+  filter_name: "CV"
   min_comparison_stars: 3
-  snr_threshold: 20
   max_uncertainty: 0.3
-  max_airmass: 3.0
-  fits_export:
-    enabled: true
-    export_dir: "fits_export"
 ```
 
 ### AAVSO
@@ -759,10 +752,11 @@ photometry:
 ```yaml
 aavso:
   observer_code: ""        # AAVSO OBSCODE  ← required
-  username: ""             # AAVSO login    ← required to POST
+  username: ""             # or AAVSO_USERNAME / AAVSO_PASSWORD
   password: ""
+  session_cookie: ""       # or AAVSO_SESSION_COOKIE (WebObs 2.0)
   audit_dir: "aavso_submissions"
-  dry_run: false
+  submit_from_node: false  # default: true only when the cloud is off
   submit_poor_quality: false
   chart_id: ""
 ```
@@ -778,17 +772,6 @@ observatory:
   telescope: "ZWO Seestar S50"
   instrument: "ZWO Seestar S50 IMX462"
   observer: ""
-```
-
-### Cloud connection
-
-```yaml
-cloud:
-  enabled: true
-  url: https://api.thetelescope.net
-  # node_id / api_key are written by the app when you link the telescope.
-  # There is no activation code — do not add one.
-  auto_run_plans: true
 ```
 
 ### Safety
@@ -807,17 +790,24 @@ safety:
     longitude: 0.0
 ```
 
+### Control lock
+
+```yaml
+control_lock:
+  enabled: true
+  ttl_s: 600               # lock expires this long after the holder's last request
+```
+
 ### Image Watcher
 
 ```yaml
 image_watcher:
-  enabled: false
+  enabled: true
   watch_path: ""   # blank = auto-mount the Seestar's SMB share under the node's data dir
-  debounce_delay: 2.0
+  debounce_delay: 2
 ```
 
 ---
-
 ## Troubleshooting
 
 ### "No ALPACA servers found"
@@ -833,15 +823,15 @@ The ALPACA server responded but the device isn't initialised inside the Seestar 
 
 ### Plate solve fails
 - ASTAP not in PATH — set `photometry.astap_path` to the full binary path
-- Star database not installed — download D05/D20/D50/D80 from the ASTAP site (see the "Plate Solving" section of Settings for which to pick)
+- Star database not installed — download a catalogue from the ASTAP site
 - Increase `astap_search_radius` if the image is very wide field
 
 ### AAVSO submission rejected
-Check `aavso_submissions/YYYY-MM-DD/*_response.txt` for the raw WebObs error message. Common causes: invalid observer code, target name not in AAVSO VSX, date out of range. Use `dry_run: true` to validate format before a live submission.
+Check `aavso_submissions/YYYY-MM-DD/*_response.txt` for the raw WebObs error message. Common causes: invalid observer code, target name not in AAVSO VSX, date out of range. Preview with `node_aavso_submit` (dry run) or `aavso.dry_run: true` to validate format before a live submission.
 
 ### Photometry quality always "poor"
-- Low SNR: increase exposure time or check sky conditions
-- Too few comparison stars: Gaia DR3 fallback should help for targets outside AAVSO VSX coverage
+- Low SNR: increase exposure time (up to `photometry.max_exposure_s`) or check sky conditions
+- Too few comparison stars: APASS/Gaia fallbacks help for targets outside AAVSO VSX coverage
 - Large ZP scatter: poor seeing or clouds; scatter contributes directly to uncertainty
 
 ### "Host is down" despite Seestar app showing connected
@@ -850,7 +840,10 @@ The ALPACA HTTP server has wedged while the core firmware remains operational. T
 ### SafetyManager unsafe after a disconnect
 If the telescope is unreachable for longer than `disconnect_timeout`, the SafetyManager parks and marks itself unsafe. This clears by itself on the first successful heartbeat or reconnect; a restart is no longer needed. A dawn latch also clears itself once the sun is back below the threshold.
 
-Root causes: Seestar WiFi drop, Seestar app crash, host machine sleep. Prevention: fix WiFi signal quality, ensure `sleep_prevention` is active. An outage that lasts 20 minutes after dark is reported to the cloud as `telescope_unreachable`, and the owner is told how to fix it the next morning (see [docs/NIGHT_VERDICTS.md](docs/NIGHT_VERDICTS.md)).
+Root causes: Seestar WiFi drop, Seestar app crash, host machine sleep.
+
+### MCP tools do not appear in Claude
+Run `TelescopeNetNode --doctor`. Claude reads its tool list only at startup, so quit and reopen it after the installer registers the server.
 
 ### "ErrorNumber 1024: Method Unpark is not implemented"
 The Seestar S50 ALPACA driver does not implement `Unpark`. Unpark from within the Seestar app. The dashboard Unpark button has no effect on this device.
@@ -868,15 +861,20 @@ Non-fatal — no cover calibrator device is configured at ALPACA index 0. Suppre
 
 | Layer | Technology | Notes |
 |-------|-----------|-------|
-| Node Agent | Python 3.10+ / Flask | Supported on macOS only for now; pip only |
+| Node Agent | Python 3.12 (CI) / Flask | Supported on macOS only for now |
+| Chat interface | MCP (`mcp>=2.0`) | `telescope_mcp/`, registered with Claude Desktop by the installer |
 | Telescope control | ALPACA REST — Seestar's native server (Station mode) or [seestar_alp](https://github.com/smart-underworld/seestar_alp) | Vendor-neutral; node agent is a pure ALPACA client either way |
-| Plate solving | ASTAP + D05/D20/D50/D80 catalogue | Fast, offline, accurate on Seestar images |
+| Plate solving | ASTAP or Astrometry.net (`solve-field`) | Bayer frames solved from a luminance copy |
 | Image stacking | NumPy + RANSAC | Sub-pixel alignment, no external binaries |
-| Photometry | astropy + custom aperture code | Differential against AAVSO/Gaia comp stars |
-| Cloud server | Python / Flask | Upgrade to FastAPI + async at Phase 2 scale |
-| Database | SQLite (WAL mode) | Zero-config; migrate to Postgres at ~50 nodes |
+| Photometry | astropy + photutils + custom aperture code | Differential against AAVSO/APASS/Gaia comp stars |
+| Cloud server | Python / Flask + gunicorn | Deployed on Railway |
+| Database | PostgreSQL | `DATABASE_URL` |
 | Member auth | PBKDF2-SHA256 + bearer tokens | 260K rounds, per-user salt, hashed token storage |
 | Sleep prevention | OS-native APIs | `caffeinate` (Mac) |
-| Packaging | PyInstaller one-file | pkgbuild/productbuild (Mac) |
+| Packaging | PyInstaller | signed/notarized .pkg (Mac) |
 | Marketing site | HTML/CSS/JavaScript (static) | `tour.html` — interactive scrollytelling, Aladin Lite sky vis, live API data |
-| AI member support | OpenRouter (Claude Haiku) | Rate-limited chat in-app; queues safe config patches for node agents |
+| AI member support | OpenRouter (Claude Haiku) | Rate-limited help chat; queues safe config patches for node agents |
+
+## License
+
+MIT — see [LICENSE](LICENSE).

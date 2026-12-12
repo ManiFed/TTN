@@ -29,6 +29,23 @@ _TRACKING_STOP_VERIFY_TIMEOUT_S = 5.0
 _TRACKING_STOP_READ_TIMEOUT_S = 2.0
 
 
+class SlewCancelled(Exception):
+    """A slew was stopped by its cancel_check; the mount was told to abort."""
+
+
+def is_equipment_moving_error(exc: BaseException) -> bool:
+    """True when the driver refused a command because the mount is still moving.
+
+    The Seestar answers a goto sent mid-slew with ErrorNumber 1279 and a
+    message naming ``equipment_is_moving`` (issue #264). That is a "try again
+    when it stops" answer, not a failure of the goto itself.
+    """
+    if not isinstance(exc, AlpacaError):
+        return False
+    text = str(exc).lower()
+    return "equipment_is_moving" in text or "equipment is moving" in text
+
+
 def is_transient_position_error(exc: BaseException) -> bool:
     """True for the Seestar 1279 missing-key position read (see above)."""
     if not isinstance(exc, AlpacaError):
@@ -125,6 +142,13 @@ class Telescope:
 
     def is_slewing(self) -> bool:
         return bool(self._c._get("slewing"))
+
+    def slewing_state(self) -> "bool | None":
+        """Slewing as the driver reported it: True, False, or None when the
+        value is not a boolean (e.g. null). ``is_slewing`` turns null into
+        False, which must not count as "the mount stopped" (#275)."""
+        raw = self._c._get("slewing")
+        return raw if isinstance(raw, bool) else None
 
     def is_parked(self) -> bool:
         return bool(self._c._get("atpark"))
@@ -273,12 +297,22 @@ class Telescope:
         self._c._put("slewtoaltazasync", timeout=30, Altitude=alt, Azimuth=az)
         logger.info("Alt-Az slew commanded: Alt=%.4f °  Az=%.4f °", alt, az)
 
-    def slew_to_coordinates(self, ra: float, dec: float) -> bool:
+    def abort_slew(self) -> None:
+        """Stop any mount motion now (ALPACA AbortSlew)."""
+        self._c._put("abortslew", timeout=10)
+        logger.warning("Slew aborted")
+
+    def slew_to_coordinates(self, ra: float, dec: float,
+                            cancel_check: Optional[Any] = None) -> bool:
         """
         Slew to equatorial coordinates and wait until the mount stops moving.
 
         ra  – Right ascension in decimal hours (0–24)
         dec – Declination in decimal degrees (-90 to +90)
+        cancel_check – optional zero-arg callable polled while the mount
+                       moves. When it returns True the slew is aborted
+                       (AbortSlew) and SlewCancelled is raised, so a cancelled
+                       caller does not ride the goto to its end (issue #275).
 
         Returns True when the slew was seen to start (or the mount moved),
         False when the mount never reported Slewing=True and its position did
@@ -333,13 +367,40 @@ class Telescope:
             )
             return succeeded
 
-        self._c.wait_for(lambda: not self.is_slewing(), timeout=120, label="slew complete")
+        if cancel_check is None:
+            self._c.wait_for(lambda: not self.is_slewing(), timeout=120,
+                             label="slew complete")
+        else:
+            self._wait_slew_or_cancel(cancel_check, timeout=120)
         end_ra, end_dec = self.ra(), self.dec()
         logger.info(
             "Slew complete — RA=%.4f h  Dec=%.4f °  (ΔRA=%.4f h  ΔDec=%.4f °)",
             end_ra, end_dec, end_ra - start_ra, end_dec - start_dec,
         )
         return True
+
+    def _wait_slew_or_cancel(self, cancel_check, timeout: float,
+                             poll_interval: float = 0.5) -> None:
+        """Wait for the slew to end; abort it as soon as cancel_check is True."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            cancelled = False
+            try:
+                cancelled = bool(cancel_check())
+            except Exception as exc:  # noqa: BLE001 - a bad check never hangs a slew
+                logger.debug("Slew cancel check failed: %s", exc)
+            if cancelled:
+                try:
+                    self.abort_slew()
+                except Exception as exc:  # noqa: BLE001 - report, still stop waiting
+                    logger.error("AbortSlew failed after cancel: %s", exc)
+                    raise SlewCancelled(
+                        f"Slew cancelled, but AbortSlew failed: {exc}") from exc
+                raise SlewCancelled("Slew cancelled; mount told to stop")
+            if not self.is_slewing():
+                return
+            time.sleep(poll_interval)
+        raise TimeoutError("Timed out waiting for: slew complete")
 
     def verify_movement(self, ra_delta: float = 0.1, dec_delta: float = 0.0) -> bool:
         """
