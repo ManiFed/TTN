@@ -13,15 +13,33 @@ reusing the photometry pipeline's FWHM estimator.
 """
 
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
 
+# Fewest detected stars that count as a focus measurement. One or two stray
+# detections (hot pixels, a lone bright star) give a meaningless FWHM.
+AUTOFOCUS_MIN_STARS = 3
+
 
 class AutofocusError(Exception):
-    """Raised when autofocus cannot determine a best-focus position."""
+    """Raised when autofocus cannot determine a best-focus position.
+
+    restored is True when the focuser was confirmed back at start_position,
+    False when the return move failed (the focuser may still be at a sweep
+    position), and None when no restore was attempted.
+    """
+
+    def __init__(self, message: str, *, restored: Optional[bool] = None,
+                 start_position: Optional[int] = None,
+                 restore_error: Optional[str] = None):
+        super().__init__(message)
+        self.restored = restored
+        self.start_position = start_position
+        self.restore_error = restore_error
 
 
 class AutofocusCancelled(Exception):
@@ -87,6 +105,7 @@ def run_autofocus(
     samples_per_point: int = 1,
     cancel_check: Optional[Callable[[], bool]] = None,
     progress_cb: Optional[Callable[[FocusSample, int, int], None]] = None,
+    position_fn: Optional[Callable[[], int]] = None,
 ) -> AutofocusResult:
     """
     Sweep the focuser symmetrically around ``start_position`` and return the
@@ -173,14 +192,36 @@ def run_autofocus(
 
     measured = [s for s in samples if s.fwhm is not None]
     if not measured:
-        # Nothing usable — leave the focuser where it started.
+        # Nothing usable — put the focuser back where it started, and say
+        # whether that return move was actually acknowledged.
+        restored = True
+        restore_error = None
         try:
             move_fn(start_position)
-        except Exception:
-            pass
+            if position_fn is not None:
+                # A completed move is not proof of where it ended: confirm
+                # the read-back matches before reporting the restore.
+                readback = int(position_fn())
+                if readback != int(start_position):
+                    raise RuntimeError(
+                        f"focuser reads back position {readback}, "
+                        f"not {start_position}")
+        except Exception as exc:
+            restored = False
+            restore_error = str(exc)
+            logger.error("Failed to restore focuser to %d: %s", start_position, exc)
+        restore_note = (
+            f" Focuser returned to start position {start_position}."
+            if restored else
+            f" WARNING: could not confirm the focuser returned to start position "
+            f"{start_position} ({restore_error}); it may still be at a sweep position."
+        )
         raise AutofocusError(
             "Autofocus failed: no stars detected at any focuser position. "
             "Check that the target field contains stars and the exposure is long enough."
+            + restore_note,
+            restored=restored, start_position=start_position,
+            restore_error=restore_error,
         )
 
     # Discrete minimum among measured samples.
@@ -270,10 +311,14 @@ def autofocus_device(
         # so the FWHM stamps line up with the image the same way photometry sees it.
         if data.ndim == 2:
             data = data.T
-        fwhm = _estimate_fwhm(data)
-        # _estimate_fwhm returns its 4.0 px sentinel when it finds no stars; we
-        # can't distinguish that from a genuine 4 px result, so treat the whole
-        # sweep's relative shape as the signal and keep the value.
+        # Ask for NaN instead of the 4.0 px photometry fallback, so a frame
+        # with too few stars reads as "no stars" (None) rather than as a sharp
+        # 4 px sample. Badly defocused frames lose their stars first, and the
+        # fallback used to win the sweep and park the focuser out of focus.
+        fwhm = _estimate_fwhm(data, fallback_px=float("nan"),
+                              min_sources=AUTOFOCUS_MIN_STARS)
+        if not math.isfinite(fwhm):
+            return None
         return fwhm
 
     return run_autofocus(
@@ -288,4 +333,5 @@ def autofocus_device(
         samples_per_point=samples_per_point,
         cancel_check=cancel_check,
         progress_cb=progress_cb,
+        position_fn=focuser.position,
     )

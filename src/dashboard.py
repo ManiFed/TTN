@@ -3286,6 +3286,7 @@ _focus_state: dict = {
     "total":      0,     # total positions in the sweep
     "result":     None,  # AutofocusResult.as_dict() on success
     "error":      None,
+    "focuser_restored": None,  # False: failed run could not confirm restore
 }
 
 
@@ -3297,13 +3298,31 @@ def _run_autofocus_bg(
     samples_per_point: int,
     min_position: Optional[int],
     max_position: Optional[int],
+    run_id: Optional[int] = None,
 ) -> None:
-    """Background thread: sweep the focuser and drive it to best focus."""
+    """Background thread: sweep the focuser and drive it to best focus.
+
+    run_id is the ownership token reserved at admission; only the owning
+    run may publish progress or its terminal status.
+    """
     with _focus_lock:
-        _focus_state.update({
-            "running": True, "cancelled": False, "samples": [],
-            "current": 0, "total": 0, "result": None, "error": None,
-        })
+        if run_id is None:
+            run_id = int(_focus_state.get("run_id") or 0) + 1
+            _focus_state["run_id"] = run_id
+            _focus_state["running"] = False  # initialised just below
+        elif _focus_state.get("run_id") != run_id:
+            return
+        else:
+            run_id = run_id  # admission already initialised this run's state
+        if _focus_state.get("run_id") == run_id and not _focus_state.get("running"):
+            _focus_state.update({
+                "focuser_restored": None,
+                "running": True, "cancelled": False, "samples": [],
+                "current": 0, "total": 0, "result": None, "error": None,
+            })
+
+    def _owns() -> bool:
+        return _focus_state.get("run_id") == run_id
     with _state_lock:
         _state["focuser"]["autofocus_running"] = True
 
@@ -3335,24 +3354,35 @@ def _run_autofocus_bg(
                 progress_cb=_progress,
             )
         with _focus_lock:
-            _focus_state["result"]  = result.as_dict()
-            _focus_state["running"] = False
+            if _owns():
+                _focus_state["result"]  = result.as_dict()
+                _focus_state["error"]   = None
+                _focus_state["focuser_restored"] = None
+                _focus_state["running"] = False
         with _state_lock:
             _state["focuser"]["position"] = result.best_position
         logger.info("Autofocus finished — best position %d", result.best_position)
     except AutofocusCancelled:
         with _focus_lock:
-            _focus_state["error"]   = "cancelled"
-            _focus_state["running"] = False
+            if _owns():
+                _focus_state["error"]   = "cancelled"
+                _focus_state["running"] = False
         logger.warning("Autofocus cancelled by user")
     except (AutofocusError, Exception) as exc:
         with _focus_lock:
+            if not _owns():
+                return
             _focus_state["error"]   = str(exc)
             _focus_state["running"] = False
+            # Distinguish "no measurement, focuser restored" from "no
+            # measurement and the focuser position is unconfirmed".
+            _focus_state["focuser_restored"] = getattr(exc, "restored", None)
         logger.error("Autofocus failed: %s", exc)
     finally:
-        with _state_lock:
-            _state["focuser"]["autofocus_running"] = False
+        with _focus_lock:
+            if _owns():
+                with _state_lock:
+                    _state["focuser"]["autofocus_running"] = False
 
 
 # ── Auto-centering (plate-solve goto refinement) state ────────────────────────
@@ -7720,13 +7750,40 @@ def api_autofocus_start():
     min_pos = int(min_pos) if min_pos is not None else None
     max_pos = int(max_pos) if max_pos is not None else None
 
+    # Reserve the run at admission so a second start cannot race this one
+    # and attach its result or restore outcome to the wrong run.
+    with _focus_lock:
+        if _focus_state["running"]:
+            return jsonify({"error": "Autofocus already running"}), 409
+        run_id = int(_focus_state.get("run_id") or 0) + 1
+        # Initialise all per-run state here, at admission, so a cancel that
+        # arrives before the worker starts is kept for this run.
+        _focus_state.update({
+            "run_id": run_id, "running": True, "cancelled": False,
+            "samples": [], "current": 0, "total": 0, "result": None,
+            "error": None, "focuser_restored": None,
+        })
+        # Lock order everywhere here: _focus_lock, then _state_lock.
+        with _state_lock:
+            _state["focuser"]["autofocus_running"] = True
     t = threading.Thread(
         target=_run_autofocus_bg,
         args=(exposure_s, step_size, steps_per_side, settle_s, samples, min_pos, max_pos),
+        kwargs={"run_id": run_id},
         daemon=True,
         name="autofocus",
     )
-    t.start()
+    try:
+        t.start()
+    except Exception:
+        # Ownership check and both flag clears happen under _focus_lock, so a
+        # newer run admitted meanwhile keeps its polling flag.
+        with _focus_lock:
+            if _focus_state.get("run_id") == run_id:
+                _focus_state["running"] = False
+                with _state_lock:
+                    _state["focuser"]["autofocus_running"] = False
+        raise
     logger.info(
         "Autofocus started (exp=%.1fs step=%d ±%d settle=%.1fs samples=%d)",
         exposure_s, step_size, steps_per_side, settle_s, samples,
