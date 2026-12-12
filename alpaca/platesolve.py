@@ -181,8 +181,16 @@ def center_on_target(
     target_ra / target_dec     – desired frame centre, in **degrees**.
     tolerance_arcmin           – stop once the centre is within this of target.
     max_iterations             – give up after this many solve attempts.
-    max_correction_deg         – clamp per-step correction (guards against a wild
-                                 mis-solve flinging the mount away).
+    max_correction_deg         – per-step correction clamp for solved misses up
+                                 to this size (guards a near-target refinement
+                                 against a small mis-solve). A solved miss
+                                 LARGER than this is corrected in full in one
+                                 step, without sync (issue #263: a constant
+                                 ~9-19 deg pointing-model error must be
+                                 recoverable on the default no-sync device
+                                 path). Exposure: a wild mis-solve above this
+                                 size can command a large slew; each such slew
+                                 is plate-solved again before success.
     cancel_check()             – polled each iteration; True raises CenteringCancelled.
     progress_cb(iteration)     – called after each iteration with a CenterIteration.
     sync_fn(ra_hours, dec_deg) – optional mount sync. Used once, when the solved
