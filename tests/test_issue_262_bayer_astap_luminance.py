@@ -183,3 +183,24 @@ def test_centering_device_passes_bayer_flag(monkeypatch):
     monkeypatch.setattr(platesolve, "center_on_target", fake_center)
     platesolve.center_on_target_device(object(), object(), RA, DEC, solver="astap")
     assert calls and calls[0].get("bayer") is True
+
+
+def test_hot_pixels_are_removed_before_luminance_but_stars_stay(tmp_path, astap):
+    """Hot pixels spread by the 2x2 luminance mean looked like stars and broke solves."""
+    frame = _mosaic(tmp_path / "W And_01.fits")
+    with fits.open(frame, mode="update") as hdul:
+        d = hdul[0].data
+        yy, xx = np.mgrid[0:108, 0:192]
+        star = 9000 * np.exp(-((yy - 50) ** 2 + (xx - 90) ** 2) / (2 * 1.5 ** 2))
+        d += star.astype(np.float32)
+        for y, x in ((20, 30), (21, 31), (70, 140), (90, 11)):
+            d[y, x] += 12000
+        hdul.flush()
+        before = hdul[0].data.copy()
+    assert phot._run_astap(frame, RA, DEC, "astap", 10)
+    seen = astap[0].data
+    for y, x in ((20, 30), (21, 31), (70, 140), (90, 11)):
+        assert seen[y, x] < 2000, (y, x, seen[y, x])
+    assert seen[50, 90] > 5000  # the real star survives
+    with fits.open(frame) as hdul:
+        assert np.array_equal(hdul[0].data, before)  # frame itself untouched

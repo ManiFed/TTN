@@ -1723,6 +1723,33 @@ def _count_stars(fits_path: str) -> Optional[int]:
         return None
 
 
+def _replace_hot_pixels(data: np.ndarray) -> np.ndarray:
+    """Raw mosaic with isolated hot/dead-pixel spikes replaced, for solving.
+
+    A hot pixel is one spike; a star covers several same-colour pixels. On the
+    raw mosaic the sim solver (and real ASTAP's star detection) rejects such
+    spikes, but bayer_luminance() spreads each spike over its 2x2 window, where
+    it looks like a star. Those fake stars filled the solver's brightest-star
+    list and every luminance solve failed (CI: simulated centering tests).
+    A pixel is replaced by the median of its four same-colour neighbours (2 px
+    away) only when it stands more than 8 sigma above all four of them.
+    """
+    a = np.asarray(data, dtype=np.float32)
+    if a.ndim != 2 or min(a.shape) < 5:
+        return a
+    pad = np.pad(a, 2, mode="edge")
+    h, w = a.shape
+    nb = np.stack([pad[0:h, 2:2 + w], pad[4:4 + h, 2:2 + w],
+                   pad[2:2 + h, 0:w], pad[2:2 + h, 4:4 + w]])
+    med_nb = np.median(nb, axis=0)
+    sigma = float(np.median(np.abs(a - np.median(a)))) * 1.4826
+    margin = 8.0 * max(sigma, 1.0)
+    bad = (a - nb.max(axis=0)) > margin
+    out = a.copy()
+    out[bad] = med_nb[bad]
+    return out
+
+
 def _bayer_luminance_copy(fits_path: str) -> Optional[str]:
     """Write a luminance copy of a Bayer-mosaic frame for ASTAP, or None.
 
@@ -1743,7 +1770,7 @@ def _bayer_luminance_copy(fits_path: str) -> Optional[str]:
             if data is None or np.ndim(data) != 2:
                 return None
             from src.telescope_specs import bayer_luminance
-            lum = bayer_luminance(data, hdr.get("SATURATE"))
+            lum = bayer_luminance(_replace_hot_pixels(data), hdr.get("SATURATE"))
             out_hdr = hdr.copy()
         for key in ("BAYERPAT", "XBAYROFF", "YBAYROFF", "BSCALE", "BZERO"):
             out_hdr.remove(key, ignore_missing=True, remove_all=True)
