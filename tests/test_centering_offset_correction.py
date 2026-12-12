@@ -141,5 +141,20 @@ class OffsetCorrectionTest(unittest.TestCase):
         self.assertAlmostEqual(moves[1][0] - moves[0][0], 20.0)
 
 
+    def test_high_declination_small_sky_miss_is_not_clamped_in_ra(self):
+        """At Dec 85 deg a 6 deg RA difference is ~0.5 deg on the sky: the
+        clamp must not cut that correction to 5 deg of RA."""
+        moves = []
+
+        def slew(ra_h, dec):
+            moves.append((ra_h * 15.0, dec))
+
+        with patch.object(platesolve.time, "sleep"):
+            center_on_target(slew, lambda: object(),
+                             lambda *_a: (114.0, 85.0), 120.0, 85.0,
+                             settle_s=0, max_iterations=2)
+        self.assertAlmostEqual(moves[1][0] - moves[0][0], 6.0)
+
+
 if __name__ == "__main__":
     unittest.main()

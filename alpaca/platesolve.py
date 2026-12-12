@@ -355,7 +355,13 @@ def center_on_target(
         else:
             d_ra, d_dec = step
         if not sync_refused and error <= max_correction_deg * 60.0:
-            d_ra = _clamp(d_ra, -max_correction_deg, max_correction_deg)
+            # The clamp bounds the step's size ON THE SKY. An RA step in raw
+            # degrees spans only cos(dec) of that on the sky, so near the pole
+            # a legitimate small correction can exceed max_correction_deg in
+            # RA; scale the RA limit so it does not stall convergence.
+            cos_dec = max(math.cos(math.radians(solved_dec)), 1e-3)
+            ra_limit = min(180.0, max_correction_deg / cos_dec)
+            d_ra = _clamp(d_ra, -ra_limit, ra_limit)
             d_dec = _clamp(d_dec, -max_correction_deg, max_correction_deg)
         commanded_ra = (commanded_ra + d_ra) % 360.0
         commanded_dec = _clamp(commanded_dec + d_dec, -90.0, 90.0)
