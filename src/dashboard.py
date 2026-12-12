@@ -7881,7 +7881,9 @@ def api_aavso_submit():
                          "(aavso.submit_from_node is false); nothing was posted",
                 "problems": ["aavso.submit_from_node: false"],
             }), 409
-        sub = _maybe_aavso_submit(measurement, cfg)
+        # Same snapshot as the preflight and the reported observer_code: the
+        # lock is already held, so no second reload.
+        sub = _maybe_aavso_submit_locked(measurement, cfg)
         with _state_lock:
             _state["aavso"]["last_submission"] = sub
     logger.info("Manual AAVSO submission: %s status=%s accepted=%d rejected=%d — %s",
