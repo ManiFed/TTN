@@ -6198,7 +6198,7 @@ def _slew_failed_response(exc: Exception):
 
 def _monitor_slew_residual(commanded_ra_h: float, commanded_dec_deg: float,
                            *, timeout_s: float = 90.0, slew_gen: int = None,
-                           telescope=None) -> None:
+                           telescope=None, command_record=None) -> None:
     """Log the mount-reported residual after an equatorial goto settles.
 
     This is diagnostic against the mount's own RA/Dec readback. It does not
@@ -6216,7 +6216,15 @@ def _monitor_slew_residual(commanded_ra_h: float, commanded_dec_deg: float,
     idle_reads = 0
 
     def _superseded() -> bool:
-        return telescope is not _tel or (slew_gen is not None and slew_gen != _slew_gen)
+        if telescope is not _tel or (slew_gen is not None and slew_gen != _slew_gen):
+            return True
+        if command_record is not None:
+            # A nudge or any other commanded move replaces the record without
+            # advancing the slew generation; its endpoint is not ours.
+            with _state_lock:
+                if _state.get("last_commanded_slew") is not command_record:
+                    return True
+        return False
 
     while time.monotonic() < deadline:
         if _superseded():
@@ -6418,11 +6426,19 @@ def api_slew():
             _mark_slew_started()
             slew_gen = _slew_gen
             telescope = _tel
-            threading.Thread(
-                target=_monitor_slew_residual, args=(ra, dec),
-                kwargs={"slew_gen": slew_gen, "telescope": telescope},
-                name="slew-residual-monitor", daemon=True,
-            ).start()
+            with _state_lock:
+                command_record = _state.get("last_commanded_slew")
+            try:
+                threading.Thread(
+                    target=_monitor_slew_residual, args=(ra, dec),
+                    kwargs={"slew_gen": slew_gen, "telescope": telescope,
+                            "command_record": command_record},
+                    name="slew-residual-monitor", daemon=True,
+                ).start()
+            except Exception as mon_exc:
+                # The mount already accepted the slew; a diagnostic that cannot
+                # start must not turn that into a reported failure.
+                logger.warning("Slew residual monitoring unavailable: %s", mon_exc)
         except Exception as exc:
             if (busy := _slew_busy_response(exc)) is not None:
                 return busy

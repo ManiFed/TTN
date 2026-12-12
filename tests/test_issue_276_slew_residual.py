@@ -37,3 +37,15 @@ def test_out_of_range_dec_is_unavailable(caplog):
     text = _run(_fake_tel(2.0, 123.0), caplog)
     assert "Slew settled" not in text
     assert "invalid position readback" in text
+
+
+def test_superseded_by_nudge_is_not_reported(caplog):
+    tel = _fake_tel(2.0, 40.0)
+    record = {"ra": 2.0, "dec": 40.0, "label": "api_slew"}
+    nudge = {"ra": 2.01, "dec": 40.0, "label": "nudge"}
+    with patch.object(dash, "_tel", tel), patch.object(dash, "_slew_gen", 7), \
+            patch.dict(dash._state, {"last_commanded_slew": nudge}), \
+            patch("src.dashboard.time.sleep"), caplog.at_level(logging.INFO):
+        dash._monitor_slew_residual(2.0, 40.0, slew_gen=7, telescope=tel,
+                                    command_record=record)
+    assert "Slew settled" not in caplog.text
