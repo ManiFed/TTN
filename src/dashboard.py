@@ -4822,28 +4822,56 @@ _tonight: dict = {}
 # companion paths able to slew. This latch stays set until explicit re-arm.
 _stand_down_latch = False
 _stand_down_latch_reason = ""
+# Who armed it (issue #258): "local" (POST /api/standdown) or "tonight"
+# (the cloud's tonight intent), so a refusal can say so.
+_stand_down_latch_source = ""
 _stand_down_latch_lock = threading.Lock()
 
+#: Tonight statuses that mean "nobody has decided yet", not "stop". The cloud
+#: reports them as observing=false ("Awaiting a decision; the recommendation
+#: will run automatically if nobody answers."), which used to arm the latch
+#: and refuse the owner's own MCP slews (issue #258). Unattended plans stay
+#: held by the intent itself; directed work is not blocked.
+_TONIGHT_PENDING_STATUSES = frozenset({"proposed"})
 
-def _set_stand_down_latch(reason: str = "") -> None:
+
+def _set_stand_down_latch(reason: str = "", source: str = "local") -> None:
     """Arm the local stand-down latch — blocks auto slews/exposes/schedules."""
-    global _stand_down_latch, _stand_down_latch_reason
+    global _stand_down_latch, _stand_down_latch_reason, _stand_down_latch_source
     with _stand_down_latch_lock:
         _stand_down_latch = True
         _stand_down_latch_reason = (reason or "stand-down")[:300]
-    logger.warning("Stand-down latch ARMED (%s) — auto imaging blocked until re-arm "
-                   "(issue #135)", _stand_down_latch_reason)
+        _stand_down_latch_source = source or "local"
+    logger.warning("Stand-down latch ARMED by %s (%s) — auto imaging blocked "
+                   "until re-arm (issue #135)", _stand_down_latch_source,
+                   _stand_down_latch_reason)
 
 
 def _clear_stand_down_latch(reason: str = "re-arm") -> None:
     """Clear the local stand-down latch (tonight accept / explicit re-arm)."""
-    global _stand_down_latch, _stand_down_latch_reason
+    global _stand_down_latch, _stand_down_latch_reason, _stand_down_latch_source
     with _stand_down_latch_lock:
         was = _stand_down_latch
         _stand_down_latch = False
         _stand_down_latch_reason = ""
+        _stand_down_latch_source = ""
     if was:
         logger.info("Stand-down latch CLEARED (%s)", reason)
+
+
+def _stand_down_latch_detail() -> str:
+    """Who armed the latch and why, for refusal messages (issue #258)."""
+    with _stand_down_latch_lock:
+        reason = _stand_down_latch_reason or "latch"
+        source = _stand_down_latch_source
+    if source == "tonight":
+        who = "armed by tonight's intent from the cloud"
+    elif source == "local":
+        who = "armed by a stand-down on this node"
+    else:
+        who = "armed"
+    return (f"{who}: {reason}. Clear it with node_rearm (directed work only) "
+            "or by accepting tonight")
 
 
 def _stand_down_latched() -> bool:
@@ -4880,7 +4908,17 @@ def _on_cloud_tonight(intent: dict) -> None:
         return
 
     reason = intent.get("reason") or intent.get("status") or "no reason given"
-    _set_stand_down_latch(reason)
+    if str(intent.get("status") or "").strip().lower() in _TONIGHT_PENDING_STATUSES:
+        # A pending decision is not a stand-down (issue #258): unattended
+        # plans wait on the intent, but nothing is cancelled or parked and the
+        # owner can still drive the scope.
+        logger.info("Tonight: awaiting a decision — unattended plans wait (%s)",
+                    reason)
+        _telemetry.event("tonight_awaiting_decision", severity="info",
+                         detail={"status": intent.get("status", ""),
+                                 "reason": str(reason)[:200]})
+        return
+    _set_stand_down_latch(reason, source="tonight")
     logger.warning("Tonight: not observing — %s", reason)
 
     with _sched_lock:
@@ -6785,7 +6823,7 @@ def api_telescope_sync():
     if _stand_down_latched():
         return jsonify({
             "error": f"Stood down — refusing mount sync "
-                     f"({_stand_down_latch_reason or 'latch'})",
+                     f"({_stand_down_latch_detail()})",
             "blocked": True,
             "stood_down": True,
         }), 409
@@ -6862,7 +6900,7 @@ def api_telescope_sync():
                 if _stand_down_latched():
                     return jsonify({
                         "error": f"Stood down — refusing mount sync "
-                                 f"({_stand_down_latch_reason or 'latch'})",
+                                 f"({_stand_down_latch_detail()})",
                         "blocked": True,
                         "stood_down": True,
                     }), 409
@@ -7076,7 +7114,7 @@ def api_slew():
         }), 409
     if _stand_down_latched() and not bool(data.get("force", False)):
         return jsonify({
-            "error": f"Stood down — refusing slew ({_stand_down_latch_reason or 'latch'}) "
+            "error": f"Stood down — refusing slew ({_stand_down_latch_detail()}) "
                      f"(issue #135)",
             "blocked": True,
             "stood_down": True,
@@ -9700,8 +9738,24 @@ def _run_schedule_observation(idx: int, item: dict) -> None:
     if wait_s > 0:
         logger.info("Schedule: waiting %.0f s for %s", wait_s, target)
         deadline = time.monotonic() + wait_s
-        while time.monotonic() < deadline and not _sched_cancelled():
+        while (time.monotonic() < deadline and not _sched_cancelled()
+               and _tonight_allows_observing()):
             time.sleep(1)
+
+    # Issue #258: a pending decision no longer cancels a running schedule, so
+    # an item that was waiting for its start time must look at tonight's
+    # intent again before it slews (review on #309).
+    if not _sched_cancelled() and not _tonight_allows_observing():
+        reason = (_tonight_intent().get("reason")
+                  or _tonight_intent().get("status")
+                  or "tonight intent says stop")
+        logger.info("Schedule: not slewing to %s — tonight's intent says stop (%s)",
+                    target, reason)
+        with _sched_lock:
+            _sched_state["current_item_outcome"] = "skipped"
+            _sched_state["current_failure_reason"] = (
+                f"tonight intent: {reason}")[:300]
+        return
 
     if latest_start_utc:
         try:
@@ -9753,6 +9807,23 @@ def _run_schedule_observation(idx: int, item: dict) -> None:
         logger.info("Schedule: slewing to %s RA=%.4f h Dec=%.4f°", target, ra, dec)
         try:
             with _device_lock:
+                # Issue #258 review: the wait for the device lock can be long.
+                # Look at the cancel flag and tonight's intent again once the
+                # lock is held, right before the command goes out.
+                if _sched_cancelled():
+                    return
+                if not _tonight_allows_observing():
+                    reason = (_tonight_intent().get("reason")
+                              or _tonight_intent().get("status")
+                              or "tonight intent says stop")
+                    logger.info("Schedule: not slewing to %s — tonight's "
+                                "intent changed while waiting for the mount "
+                                "(%s)", target, reason)
+                    with _sched_lock:
+                        _sched_state["current_item_outcome"] = "skipped"
+                        _sched_state["current_failure_reason"] = (
+                            f"tonight intent: {reason}")[:300]
+                    return
                 _tel.begin_slew(ra, dec)
                 _remember_commanded_slew(ra, dec, label=f"schedule:{target}")
             slew_ok = _wait_slew_complete(timeout=180.0)
@@ -10601,7 +10672,16 @@ def api_standdown_rearm():
                 cfg, default_flow_style=False, sort_keys=False, allow_unicode=True))
         except Exception as exc:
             logger.warning("Could not persist auto_run_plans: %s", exc)
-    return jsonify({"ok": True, "stood_down": False})
+    # Re-arming only lifts the local hold: it starts no plan (issue #258).
+    # Unattended plans still follow tonight's intent from the cloud.
+    observing = _tonight_allows_observing()
+    return jsonify({
+        "ok": True, "stood_down": False,
+        "tonight_observing": observing,
+        "message": ("Re-armed for directed work. No schedule was started"
+                    + ("." if observing else
+                       "; cloud plans still wait for tonight to be accepted.")),
+    })
 
 
 @app.route("/api/standdown", methods=["GET"])
@@ -10609,9 +10689,15 @@ def api_standdown_status():
     with _stand_down_latch_lock:
         latched = bool(_stand_down_latch)
         reason = _stand_down_latch_reason
+        source = _stand_down_latch_source
     return jsonify({
         "stood_down": latched or (not _tonight_allows_observing()),
         "latch": latched,
+        # Issue #258: what armed the latch ("local" or "tonight"), and whether
+        # directed slews are refused (only the latch refuses them).
+        "latch_source": source or None,
+        "directed_work_blocked": latched,
+        "tonight_status": _tonight_intent().get("status") or None,
         "reason": reason or (
             (_tonight_intent().get("reason") or "") if not _tonight_allows_observing() else ""
         ),
@@ -10627,7 +10713,7 @@ def api_schedule_run():
     if _stand_down_latched():
         return jsonify({
             "error": f"Stood down — schedule blocked until re-arm "
-                     f"({_stand_down_latch_reason or 'latch'}) (issue #135)",
+                     f"({_stand_down_latch_detail()}) (issue #135)",
             "stood_down": True,
         }), 409
     if not _tonight_allows_observing():
