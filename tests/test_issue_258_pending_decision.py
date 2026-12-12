@@ -72,7 +72,8 @@ class PendingDecisionTest(_NodeState):
     def test_slew_refusal_names_a_local_stand_down(self):
         dash = self.dash
         dash._set_stand_down_latch("owner stopped it", source="local")
-        with patch.object(dash, "_science_capture_active", return_value=False):
+        with patch.object(dash, "_science_capture_active", return_value=False), \
+                patch.object(dash, "_tel", MagicMock()):
             resp = dash.app.test_client().post(
                 "/api/slew", json={"ra": 21.71, "dec": 43.59})
         self.assertEqual(resp.status_code, 409)
