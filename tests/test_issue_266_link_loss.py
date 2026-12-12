@@ -1,0 +1,144 @@
+"""Issue #266: a lost telescope/camera link is one clear status, a live stack
+waits for it, and /api/fits/list stays responsive.
+
+Starfront 2026-12-10: the node's link to the Seestar timed out for several
+minutes during a stack. Only log lines said so, the stack kept capturing
+frames that failed, and node_fits_list timed out while the Seestar's network
+share hung.
+"""
+
+import threading
+import time
+import unittest
+from unittest.mock import MagicMock, patch
+
+import src.dashboard as dash
+
+
+class LinkStatusTest(unittest.TestCase):
+    def setUp(self):
+        dash._link_lost.clear()
+        dash._link_lost_since.clear()
+        self.addCleanup(dash._link_lost.clear)
+        self.addCleanup(dash._link_lost_since.clear)
+
+    def test_healthy(self):
+        st = dash._link_status()
+        self.assertTrue(st["ok"])
+        self.assertEqual(st["lost"], [])
+        self.assertNotIn("message", st)
+
+    def test_lost_link_is_one_status_with_a_message(self):
+        with patch.object(dash._telemetry, "event") as ev:
+            dash._mark_link_lost("telescope")
+            dash._mark_link_lost("telescope")  # a second failed poll
+            dash._mark_link_lost("camera")
+        self.assertEqual(ev.call_count, 2)  # one event per device outage
+        dash._link_lost_since["telescope"] = time.time() - 125
+        st = dash._link_status()
+        self.assertFalse(st["ok"])
+        self.assertEqual(st["lost"], ["camera", "telescope"])
+        self.assertGreaterEqual(st["down_s"], 124)
+        self.assertIn("camera and telescope", st["message"])
+
+    def test_restored_link_clears_and_reports_downtime(self):
+        dash._mark_link_lost("camera")
+        dash._link_lost_since["camera"] = time.time() - 30
+        with patch.object(dash._telemetry, "event") as ev:
+            dash._mark_link_ok("camera")
+            dash._mark_link_ok("camera")  # already fine: no second event
+        self.assertEqual(ev.call_count, 1)
+        self.assertEqual(ev.call_args.args[0], "link_restored")
+        self.assertGreaterEqual(ev.call_args.kwargs["detail"]["down_s"], 29)
+        self.assertTrue(dash._link_status()["ok"])
+
+    def test_api_status_carries_the_link_block(self):
+        dash._mark_link_lost("telescope")
+        body = dash.app.test_client().get("/api/status").get_json()
+        self.assertIn("link", body)
+        self.assertFalse(body["link"]["ok"])
+
+
+class StackWaitsForLinkTest(unittest.TestCase):
+    def setUp(self):
+        dash._link_lost.clear()
+        self.addCleanup(dash._link_lost.clear)
+        patches = [
+            patch.dict(dash._stack_state, {"running": True, "cancelled": False,
+                                           "status": "running",
+                                           "waiting_on": None}),
+            patch.object(dash, "_manual_disconnect", False),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_no_wait_when_link_ok(self):
+        self.assertTrue(dash._stack_wait_for_link(lambda: False))
+
+    def test_pauses_then_resumes_when_link_returns(self):
+        dash._link_lost.add("camera")
+        seen = {}
+
+        def restore():
+            time.sleep(0.3)
+            seen["status"] = dash._stack_state["status"]
+            seen["waiting_on"] = dash._stack_state["waiting_on"]
+            dash._link_lost.clear()
+
+        t = threading.Thread(target=restore)
+        t.start()
+        ok = dash._stack_wait_for_link(lambda: False)
+        t.join()
+        self.assertTrue(ok)
+        self.assertEqual(seen["status"], "waiting_for_link")
+        self.assertIn("camera", seen["waiting_on"])
+        self.assertEqual(dash._stack_state["status"], "running")
+
+    def test_gives_up_after_the_wait(self):
+        dash._link_lost.add("telescope")
+        with patch.object(dash, "_STACK_LINK_WAIT_S", 0.2):
+            self.assertFalse(dash._stack_wait_for_link(lambda: False))
+
+    def test_cancel_ends_the_wait(self):
+        dash._link_lost.add("telescope")
+        self.assertFalse(dash._stack_wait_for_link(lambda: True))
+
+    def test_capture_failure_during_outage_does_not_count(self):
+        src = __import__("inspect").getsource(dash._run_stacking_bg)
+        self.assertIn("_stack_wait_for_link", src)
+        self.assertIn("if not _link_lost:", src)
+
+
+class FitsListStaysResponsiveTest(unittest.TestCase):
+    def test_hung_share_is_skipped_not_waited_on(self, ):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def hung_walk(root, source, export_dir):
+            if source == "image_watcher":
+                release.wait(30)
+            return []
+
+        with patch.object(dash, "_walk_fits_root", side_effect=hung_walk), \
+                patch.object(dash, "_FITS_SHARE_TIMEOUT_S", 0.3), \
+                patch.dict(dash._state["image_watcher"],
+                           {"watch_path": "/Volumes/EMMC Images/MyWorks"}):
+            t0 = time.monotonic()
+            body = dash.app.test_client().get("/api/fits/list").get_json()
+            first = time.monotonic() - t0
+            # A second request does not pile up another stuck read.
+            t0 = time.monotonic()
+            body2 = dash.app.test_client().get("/api/fits/list").get_json()
+            second = time.monotonic() - t0
+        self.assertLess(first, 3.0)
+        self.assertLess(second, 1.0)
+        self.assertEqual(body["skipped"][0]["source"], "image_watcher")
+        self.assertIn("earlier read", body2["skipped"][0]["reason"])
+
+    def test_bounded_io_returns_result(self):
+        self.assertEqual(dash._bounded_io("t:ok", lambda: 42, 1.0), (42, None))
+
+
+if __name__ == "__main__":
+    unittest.main()
