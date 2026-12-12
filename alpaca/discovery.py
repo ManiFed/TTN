@@ -123,7 +123,13 @@ def _fetch_seestar_serial(address: str, timeout: float = _SEESTAR_SERIAL_TIMEOUT
                     # unsolicited events, so scan every complete line.
                     lines = buf.split(b"\n")
                     buf = lines.pop()
-                    for line in lines + [buf]:
+                    if not chunk:
+                        # Peer closed: a final reply may lack its newline.
+                        lines.append(buf)
+                        buf = b""
+                    # Only complete lines are parsed; the unfinished tail
+                    # stays buffered until its newline arrives.
+                    for line in lines:
                         line = line.strip()
                         if not line:
                             continue
@@ -139,9 +145,10 @@ def _fetch_seestar_serial(address: str, timeout: float = _SEESTAR_SERIAL_TIMEOUT
                             answered = True  # this method replied without a serial
                     if answered:
                         break
-                    if len(buf) > 1_000_000:
+                    if not chunk or len(buf) > 1_000_000:
                         return ""
-    except OSError:
+    except Exception:
+        # Never let a control-protocol failure erase the ALPACA identity.
         return ""
     return ""
 

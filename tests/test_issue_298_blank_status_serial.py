@@ -104,6 +104,17 @@ class SeestarSerialFallback(unittest.TestCase):
         self.assertEqual(_fetch_seestar_serial("127.0.0.1"), "SN-INFO")
         self.assertIn("get_device_info", srv.methods)
 
+    def test_reply_split_before_its_newline_does_not_break_fallback(self):
+        # Review on #303: a reply delivered without its trailing newline must
+        # not be re-parsed later and mistaken for the next method's answer.
+        chunks = [b'{"id":1,"result":{"device":{}}}', b'\r\n',
+                  b'{"id":2,"result":{"device":{"sn":"SN-SPLIT"}}}\r\n']
+        sock = MagicMock()
+        sock.__enter__.return_value = sock
+        sock.recv.side_effect = chunks + [b""] * 10
+        with patch.object(discovery.socket, "socket", return_value=sock):
+            self.assertEqual(_fetch_seestar_serial("127.0.0.1"), "SN-SPLIT")
+
     def test_closed_port_returns_blank(self):
         s = socket.socket()
         s.bind(("127.0.0.1", 0))
@@ -172,6 +183,7 @@ class StatusShowsSerial(unittest.TestCase):
              patch("alpaca.discovery.requests.get",
                    return_value=_mgmt_response("Seestar Alpaca Telescope", "")), \
              patch("alpaca.discovery._fetch_seestar_serial", return_value="SN-298"), \
+             patch.object(dash, "_connect_optional", return_value=None), \
              patch("src.config_patch.apply_config_patch") as apply, \
              patch.object(dash, "_tel", None), patch.object(dash, "_cam", None), \
              patch.object(dash, "_foc", None), patch.object(dash, "_cover", None):
