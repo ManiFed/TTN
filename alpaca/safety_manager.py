@@ -108,6 +108,11 @@ def _solar_elevation(lat_deg: float, lon_deg: float, utc_unix: float) -> float:
 
 # ── SafetyManager ─────────────────────────────────────────────────────────────
 
+# A shutdown signal waits for an in-flight park to finish. Telescope.park()
+# can spend up to 180 s on the Park request and another 180 s polling atpark,
+# plus a disconnect, so the wait must cover the whole operation.
+_PARK_WAIT_S = 180.0 + 180.0 + 30.0
+
 class SafetyManager:
     """
     Watchdog that monitors telescope connectivity and environmental conditions,
@@ -172,6 +177,7 @@ class SafetyManager:
         self._lock           = threading.Lock()
         self._park_condition = threading.Condition(self._lock)
         self._park_in_flight_count = 0
+        self._park_owner_threads: set = set()  # idents running _emergency_park
         self._park_refresh_pending = False
         self._stop_event     = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -656,7 +662,10 @@ class SafetyManager:
         with self._lock:
             tel = self._tel
             generation = self._park_generation
-            if tel is None or self._park_refresh_pending:
+            if (tel is None or self._park_refresh_pending
+                    or self._park_in_flight_count > 0):
+                # A read started during a park could sample a pre-park False
+                # and commit after the park confirms; skip it.
                 return None
             self._park_refresh_pending = True
 
@@ -767,12 +776,16 @@ class SafetyManager:
         with self._lock:
             already_latched = self._park_latched
             if already_latched:
+                # One stop per safety episode: keep the episode's reason, as
+                # the base did once parked. Replacing a completed twilight
+                # stop with a later reason (e.g. a cloud timeout) would leave
+                # a non-solar stop that darkness can never clear, and the
+                # dashboard's error would not follow the change.
                 self._safe = False
-                if (not self._reason or
-                        (is_twilight_stop_reason(self._reason)
-                         and not is_twilight_stop_reason(reason))):
+                if not self._reason:
                     self._reason = reason
                 in_flight = self._park_in_flight_count > 0
+                owns_park = threading.get_ident() in self._park_owner_threads
                 tel = self._tel
                 generation = None
             else:
@@ -784,11 +797,15 @@ class SafetyManager:
                 self._reason = reason
                 tel = self._tel
                 self._park_in_flight_count += 1
+                self._park_owner_threads.add(threading.get_ident())
                 in_flight = True
 
         if already_latched:
-            if wait_if_inflight and in_flight:
-                deadline = time.monotonic() + 180.0
+            # A nested signal on the thread that already owns the park (it
+            # interrupted that park's frame) must not wait for work only the
+            # interrupted frame can finish; defer to it.
+            if wait_if_inflight and in_flight and not owns_park:
+                deadline = time.monotonic() + _PARK_WAIT_S
                 with self._park_condition:
                     while self._park_in_flight_count:
                         remaining = deadline - time.monotonic()
@@ -805,6 +822,7 @@ class SafetyManager:
                 logger.warning("SafetyManager: on_unsafe callback raised: %s", exc)
 
         parked = False
+        park_known = False  # True once the park command gave a definite answer
         try:
             if tel is None:
                 logger.error("SafetyManager: no telescope attached; park was not issued")
@@ -812,6 +830,7 @@ class SafetyManager:
                 try:
                     logger.info("SafetyManager: sending park command to telescope…")
                     result = tel.park()
+                    park_known = True
                     if result == PARK_TRACKING_STOPPED:
                         logger.warning(
                             "SafetyManager: Park unsupported by this driver — "
@@ -821,7 +840,14 @@ class SafetyManager:
                         parked = True
                         logger.info("SafetyManager: telescope parked successfully")
                 except Exception as exc:
+                    # The mount may still have parked; leave parked state to
+                    # the next atpark read instead of asserting False.
                     logger.error("SafetyManager: park command failed: %s", exc)
+                # Publish a confirmed outcome before the disconnect request.
+                with self._lock:
+                    if (park_known and tel is self._tel
+                            and generation == self._park_generation):
+                        self._parked = parked
                 try:
                     tel.disconnect()
                 except Exception:
@@ -829,8 +855,11 @@ class SafetyManager:
         finally:
             with self._park_condition:
                 if tel is self._tel and generation == self._park_generation:
-                    self._parked = parked
-                    # Do not bump generation here; a post-park atpark refresh
-                    # for the same attachment/generation is still valid.
+                    if park_known:
+                        self._parked = parked
+                    # Invalidate any refresh that began before completion; a
+                    # refresh started after this point captures the new value.
+                    self._park_generation += 1
                 self._park_in_flight_count = max(0, self._park_in_flight_count - 1)
+                self._park_owner_threads.discard(threading.get_ident())
                 self._park_condition.notify_all()

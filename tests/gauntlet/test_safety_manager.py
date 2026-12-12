@@ -385,5 +385,80 @@ class PointingSafetyTest(unittest.TestCase):
         self.assertTrue(mgr.is_pointing_safe(0.5, 123.0))
 
 
+
+class ParkStateRaceTest(unittest.TestCase):
+    """#273 follow-ups: parked state and shutdown waits around an in-flight park."""
+
+    def test_refresh_is_not_started_during_an_in_flight_park(self):
+        tel = FakeTelescope()
+        tel.at_park = True
+        mgr = _mgr(tel)
+        with mgr._lock:
+            mgr._park_in_flight_count = 1
+            mgr._parked = False
+        mgr._sync_parked_from_mount()
+        self.assertFalse(mgr._park_refresh_pending)
+        time.sleep(0.05)
+        self.assertFalse(mgr.status()["parked"])
+
+    def test_park_completion_invalidates_earlier_refreshes(self):
+        tel = FakeTelescope()
+        mgr = _mgr(tel)
+        before = mgr._park_generation
+        mgr.emergency_park("high wind")
+        self.assertEqual(mgr._park_generation, before + 2)
+        self.assertTrue(mgr.status()["parked"])
+
+    def test_latched_episode_keeps_its_reason(self):
+        tel = FakeTelescope()
+        mgr = _mgr(tel)
+        evening = "twilight (evening) — sun -4.2° > threshold -6.0° (civil)"
+        mgr.emergency_park(evening)
+        mgr.emergency_park("cloud disconnected for 600 s")
+        self.assertEqual(mgr.status()["reason"], evening)
+        self.assertEqual(tel.park_calls, 1)
+
+    def test_nested_signal_on_park_owner_thread_does_not_wait(self):
+        import threading
+        mgr = _mgr(FakeTelescope())
+        with mgr._lock:
+            mgr._park_latched = True
+            mgr._park_in_flight_count = 1
+            mgr._park_owner_threads.add(threading.get_ident())
+        with patch.object(safety_manager, "_PARK_WAIT_S", 5.0):
+            t0 = time.monotonic()
+            mgr._emergency_park("SIGTERM", wait_if_inflight=True)
+            self.assertLess(time.monotonic() - t0, 1.0)
+
+    def test_signal_waits_for_a_park_on_another_thread(self):
+        mgr = _mgr(FakeTelescope())
+        with mgr._lock:
+            mgr._park_latched = True
+            mgr._park_in_flight_count = 1
+            mgr._park_owner_threads.add(-1)
+        with patch.object(safety_manager, "_PARK_WAIT_S", 0.2):
+            t0 = time.monotonic()
+            mgr._emergency_park("SIGTERM", wait_if_inflight=True)
+            self.assertGreaterEqual(time.monotonic() - t0, 0.15)
+
+    def test_failed_park_does_not_assert_an_unparked_mount_after_the_fact(self):
+        tel = FakeTelescope()
+        tel.park_raises = True
+        mgr = _mgr(tel)
+        mgr.emergency_park("test failure")
+        self.assertFalse(mgr.status()["parked"])  # reset at park start only
+        # The mount parked anyway; the next refresh is allowed to record it.
+        tel.at_park = True
+        tel.device_connected = True
+        mgr._sync_parked_from_mount()
+        for _ in range(50):
+            if mgr.status()["parked"]:
+                break
+            time.sleep(0.01)
+        self.assertTrue(mgr.status()["parked"])
+
+    def test_shutdown_wait_covers_park_and_atpark_budgets(self):
+        self.assertGreaterEqual(safety_manager._PARK_WAIT_S, 360.0)
+
 if __name__ == "__main__":
     unittest.main()
