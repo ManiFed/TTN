@@ -52,6 +52,7 @@ class MaxExposureLimitTest(unittest.TestCase):
             "_capture_image": dashboard._capture_image,
             "_enqueue_photometry": dashboard._enqueue_photometry,
             "_load_config": dashboard._load_config,
+            "_store_history_image": dashboard._store_history_image,
         }
         self._prev_camera_state = dict(dashboard._state["camera"])
         self._tmp = tempfile.TemporaryDirectory()
@@ -64,6 +65,9 @@ class MaxExposureLimitTest(unittest.TestCase):
         }
         dashboard._capture_image = _fake_capture_image
         dashboard._enqueue_photometry = lambda *a, **k: None
+        # Keep accepted captures out of the checkout's data/camera_history.json
+        # and data/images/ (CodeRabbit review on #299).
+        dashboard._store_history_image = lambda *a, **k: "img_test"
         dashboard._tel = None
         self.cam = _FakeCam()
         dashboard._cam = self.cam
