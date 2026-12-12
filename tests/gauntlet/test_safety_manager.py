@@ -465,7 +465,7 @@ class ParkStateRaceTest(unittest.TestCase):
         import threading
         mgr = _mgr(FakeTelescope())
         with mgr._lock:
-            mgr._park_owner_threads.add(threading.get_ident())
+            mgr._park_owner_threads = mgr._park_owner_threads | {threading.get_ident()}
         mgr._handle_sigterm(15, None)  # must not raise SystemExit
         self.assertTrue(mgr._exit_after_park)
 
@@ -475,7 +475,7 @@ class ParkStateRaceTest(unittest.TestCase):
         with mgr._lock:
             mgr._park_latched = True
             mgr._park_in_flight_count = 1
-            mgr._park_owner_threads.add(threading.get_ident())
+            mgr._park_owner_threads = mgr._park_owner_threads | {threading.get_ident()}
         with patch.object(safety_manager, "_PARK_WAIT_S", 5.0):
             t0 = time.monotonic()
             mgr._emergency_park("SIGTERM", wait_if_inflight=True)
@@ -486,7 +486,7 @@ class ParkStateRaceTest(unittest.TestCase):
         with mgr._lock:
             mgr._park_latched = True
             mgr._park_in_flight_count = 1
-            mgr._park_owner_threads.add(-1)
+            mgr._park_owner_threads = mgr._park_owner_threads | {-1}
         with patch.object(safety_manager, "_PARK_WAIT_S", 0.2):
             t0 = time.monotonic()
             mgr._emergency_park("SIGTERM", wait_if_inflight=True)
@@ -526,11 +526,26 @@ class ParkStateRaceTest(unittest.TestCase):
         mgr._on_unsafe = lambda: calls.append(mgr.status()["reason"])
         mgr.emergency_park("twilight (evening) — sun -4.2° > threshold -6.0° (civil)")
         n_before = len(calls)
-        with patch.object(threading.Thread, "start", delayed_start):
+        wrappers = []
+        real_thread = threading.Thread
+
+        def delayed_start2(t):
+            if t.name == "safety-reason-update":
+                def run():
+                    gate.wait(5)
+                    t._target(*t._args, **t._kwargs)
+                w = real_thread(target=run, daemon=True)
+                wrappers.append(w)
+                return real_start(w)
+            return real_start(t)
+
+        with patch.object(threading.Thread, "start", delayed_start2):
             mgr.emergency_park("cloud disconnected for 600 s")
         mgr.reset()
         gate.set()
-        time.sleep(0.2)
+        self.assertEqual(len(wrappers), 1)
+        wrappers[0].join(5)
+        self.assertFalse(wrappers[0].is_alive())
         self.assertTrue(mgr.is_safe())
         self.assertEqual(len(calls), n_before)
 
@@ -539,3 +554,69 @@ class ParkStateRaceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ParkEpisodeFollowupTest(unittest.TestCase):
+    def test_upgrade_notice_survives_normal_park_completion(self):
+        import threading
+        calls = []
+        gate = threading.Event()
+        real_start = threading.Thread.start
+        wrappers = []
+
+        def delayed_start(t):
+            if t.name == "safety-reason-update":
+                def run():
+                    gate.wait(5)
+                    t._target(*t._args, **t._kwargs)
+                w = threading.Thread(target=run, daemon=True)
+                wrappers.append(w)
+                return real_start(w)
+            return real_start(t)
+
+        mgr = _mgr(FakeTelescope())
+        mgr._on_unsafe = lambda: calls.append(mgr.status()["reason"])
+        mgr.emergency_park("twilight (evening) — sun -4.2° > threshold -6.0° (civil)")
+        with mgr._lock:
+            mgr._park_in_flight_count = 1  # park still running when cloud times out
+        with patch.object(threading.Thread, "start", delayed_start):
+            mgr.emergency_park("cloud disconnected for 600 s")
+        with mgr._lock:
+            mgr._park_in_flight_count = 0
+            mgr._park_generation += 1  # normal park completion bumps this
+        gate.set()
+        self.assertEqual(len(wrappers), 1)
+        wrappers[0].join(5)
+        self.assertFalse(wrappers[0].is_alive())
+        self.assertIn("cloud disconnected for 600 s", calls)
+
+    def test_shutdown_waits_for_outstanding_park_after_reset(self):
+        import threading
+        mgr = _mgr(FakeTelescope())
+        mgr.emergency_park("cloud disconnected for 600 s")
+        with mgr._lock:
+            mgr._park_in_flight_count = 1  # original park still finishing
+        mgr.reset()
+        released = threading.Event()
+
+        def finish():
+            time.sleep(0.3)
+            with mgr._park_condition:
+                mgr._park_in_flight_count = 0
+                mgr._park_condition.notify_all()
+            released.set()
+
+        threading.Thread(target=finish, daemon=True).start()
+        mgr._emergency_park("SIGTERM", wait_if_inflight=True)
+        self.assertTrue(released.is_set(), "shutdown returned before the earlier park finished")
+
+    def test_nested_signal_check_does_not_need_the_lock(self):
+        import threading
+        mgr = _mgr(FakeTelescope())
+        mgr._park_owner_threads = mgr._park_owner_threads | {threading.get_ident()}
+        mgr._lock.acquire()  # the interrupted frame holds the lock
+        try:
+            # Called on the owning thread itself, as a nested signal would be.
+            self.assertTrue(mgr._signal_interrupts_own_park())
+        finally:
+            mgr._lock.release()

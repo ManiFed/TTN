@@ -177,7 +177,7 @@ class SafetyManager:
         self._lock           = threading.Lock()
         self._park_condition = threading.Condition(self._lock)
         self._park_in_flight_count = 0
-        self._park_owner_threads: set = set()  # idents running _emergency_park
+        self._park_owner_threads: frozenset = frozenset()  # idents running _emergency_park
         self._exit_after_park = False  # a nested signal deferred to the park
         self._park_refresh_pending = None
         self._stop_event     = threading.Event()
@@ -204,6 +204,9 @@ class SafetyManager:
         self._park_latched     : bool            = False
         # Invalidates a mount-state read if a park or telescope swap overtakes it.
         self._park_generation  : int             = 0
+        # Safety episode: bumped when a stop is reset, recovered or the
+        # telescope is re-attached, but NOT by normal park completion.
+        self._safety_episode   : int             = 0
         self._reason           : str             = ""
         self._twilight          : bool            = False
         self._heartbeat_ok     : bool            = True
@@ -260,6 +263,7 @@ class SafetyManager:
         with self._lock:
             self._tel              = telescope
             self._park_generation += 1
+            self._safety_episode += 1
             self._disconnect_since = None
             self._telescope_attached_at = time.monotonic() if telescope is not None else None
             if telescope is not None:
@@ -341,6 +345,7 @@ class SafetyManager:
             self._safe             = True
             self._parked           = False
             self._park_latched     = False
+            self._safety_episode  += 1
             self._reason           = ""
             self._heartbeat_ok     = True
             self._disconnect_since = None
@@ -446,8 +451,9 @@ class SafetyManager:
     def _signal_interrupts_own_park(self) -> bool:
         """True when this signal arrived on a thread mid-way through its own
         emergency park; the interrupted handler must finish park+disconnect."""
-        with self._lock:
-            return threading.get_ident() in self._park_owner_threads
+        # No lock: the interrupted frame may hold _lock. The frozenset is
+        # replaced atomically, so a plain membership read is safe.
+        return threading.get_ident() in self._park_owner_threads
 
     def _handle_sigint(self, signum, frame) -> None:
         if self._signal_interrupts_own_park():
@@ -533,6 +539,7 @@ class SafetyManager:
                     self._parked = False
                     self._park_latched = False
                     self._park_generation += 1  # invalidate stale in-flight park commits
+                    self._safety_episode += 1
                     self._reason = ""
             self._sync_parked_from_mount()
             if was_lost:
@@ -558,6 +565,7 @@ class SafetyManager:
                     self._parked = False
                     self._park_latched = False
                     self._park_generation += 1  # invalidate stale in-flight park commits
+                    self._safety_episode += 1
                     self._reason = ""
             self._sync_parked_from_mount()
             if stale_latch:
@@ -793,12 +801,27 @@ class SafetyManager:
         return bool(reason) and (is_twilight_stop_reason(reason)
                                  or reason.startswith("telescope unreachable"))
 
+    def _wait_for_other_parks(self) -> None:
+        deadline = time.monotonic() + _PARK_WAIT_S
+        with self._park_condition:
+            while self._park_in_flight_count > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._park_condition.wait(timeout=remaining)
+
     def _emergency_park(self, reason: str, *, wait_if_inflight: bool = False) -> None:
         """Mark the system unsafe and park once for the current safety episode.
 
         Duplicate triggers still record a stronger non-solar stop reason. Signal
         handlers wait for every in-flight park to finish before shutdown.
         """
+        if (wait_if_inflight
+                and threading.get_ident() not in self._park_owner_threads):
+            # A shutdown signal waits for every park still outstanding, even
+            # when reset() cleared the latch, before it starts its own park.
+            self._wait_for_other_parks()
+
         with self._lock:
             already_latched = self._park_latched
             if already_latched:
@@ -820,7 +843,7 @@ class SafetyManager:
                     # during the same outage.
                     self._reason = reason
                     upgraded = True
-                    upgraded_generation = self._park_generation
+                    upgraded_generation = self._safety_episode
                     upgraded_reason = reason
                 in_flight = self._park_in_flight_count > 0
                 owns_park = threading.get_ident() in self._park_owner_threads
@@ -836,7 +859,7 @@ class SafetyManager:
                 self._reason = reason
                 tel = self._tel
                 self._park_in_flight_count += 1
-                self._park_owner_threads.add(threading.get_ident())
+                self._park_owner_threads = self._park_owner_threads | {threading.get_ident()}
                 in_flight = True
 
         if already_latched and upgraded and self._on_unsafe:
@@ -849,7 +872,7 @@ class SafetyManager:
                     # The episode was reset or replaced before this ran: a
                     # late notice must not cancel a successor schedule.
                     if (self._safe or not self._park_latched
-                            or self._park_generation != episode
+                            or self._safety_episode != episode
                             or self._reason != expected):
                         logger.info("SafetyManager: skipping stale stop-reason update")
                         return
@@ -924,7 +947,7 @@ class SafetyManager:
                     # refresh started after this point captures the new value.
                     self._park_generation += 1
                 self._park_in_flight_count = max(0, self._park_in_flight_count - 1)
-                self._park_owner_threads.discard(threading.get_ident())
+                self._park_owner_threads = self._park_owner_threads - {threading.get_ident()}
                 self._park_condition.notify_all()
         if (self._exit_after_park
                 and threading.current_thread() is threading.main_thread()):
