@@ -140,6 +140,54 @@ class MountSyncRouteTest(unittest.TestCase):
         self.assertTrue(r.get_json()["retryable"])
         self.tel.sync_to_coordinates.assert_not_called()
 
+    def test_unreadable_or_unknown_motion_state_fails_closed(self):
+        for value in (RuntimeError("boom"), None):
+            with self.subTest(value=value):
+                self.tel.sync_to_coordinates.reset_mock()
+                if isinstance(value, Exception):
+                    self.tel.is_slewing.side_effect = value
+                else:
+                    self.tel.is_slewing.side_effect = None
+                    self.tel.is_slewing.return_value = value
+                r = self._post(ra=SOLVED_RA_H, dec=SOLVED_DEC)
+                self.assertEqual(r.status_code, 502)
+                self.tel.sync_to_coordinates.assert_not_called()
+
+    def test_centering_run_blocks(self):
+        with patch.dict(dash._center_state, {"running": True}):
+            r = self._post(ra=SOLVED_RA_H, dec=SOLVED_DEC)
+        self.assertEqual(r.status_code, 409)
+        self.tel.sync_to_coordinates.assert_not_called()
+
+    def test_exposure_reserved_under_the_lock_blocks(self):
+        # An exposure that reserved the camera after the early check but before
+        # the sync took the lock must still refuse the sync.
+        calls = iter([False, True])
+        with patch.object(dash, "_science_capture_active",
+                          side_effect=lambda: next(calls)):
+            r = self._post(ra=SOLVED_RA_H, dec=SOLVED_DEC)
+        self.assertEqual(r.status_code, 409)
+        self.tel.sync_to_coordinates.assert_not_called()
+
+    def test_goto_record_is_cleared_before_the_driver_call(self):
+        # If the mount applies the sync but the reply is lost, the stale goto
+        # must already be gone.
+        with dash._state_lock:
+            dash._state["last_commanded_slew"] = {"ra": 1.0, "dec": 2.0, "ts": 1.0}
+
+        def lost_reply(*_a):
+            self.assertIsNone(dash._state.get("last_commanded_slew"))
+            raise AlpacaError("timed out", code=1279)
+
+        self.tel.sync_to_coordinates.side_effect = lost_reply
+        try:
+            r = self._post(ra=SOLVED_RA_H, dec=SOLVED_DEC)
+            self.assertEqual(r.status_code, 502)
+            self.assertIsNone(dash._state.get("last_commanded_slew"))
+        finally:
+            with dash._state_lock:
+                dash._state["last_commanded_slew"] = None
+
     def test_far_from_mount_readback_is_refused(self):
         # A solve in degrees passed as hours, or a wrong field: ~9 deg is fine
         # for a sync, but 40 deg is not.

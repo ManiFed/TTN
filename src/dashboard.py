@@ -6344,34 +6344,69 @@ def api_telescope_sync():
         return jsonify({"error": msg, "blocked": True}), 403
 
     try:
-        with _device_lock:
-            _check_mount_idle_for_slew()
-            try:
-                before_ra, before_dec = float(_tel.ra()), float(_tel.dec())
-            except Exception as exc:
-                logger.warning("Mount sync refused: cannot read mount position: %s", exc)
-                return jsonify({"error": "Cannot read the mount's current "
-                                         "position, so the sync offset can't be "
-                                         "checked"}), 502
-            if not (math.isfinite(before_ra) and math.isfinite(before_dec)):
-                return jsonify({"error": "Mount reported a non-finite position"}), 502
-            offset = _sky_separation_deg(before_ra, before_dec, ra, dec)
-            if offset > MAX_MOUNT_SYNC_OFFSET_DEG:
-                msg = (f"Mount sync rejected — requested position is "
-                       f"{offset:.1f}° from the mount's reported position "
-                       f"(limit {MAX_MOUNT_SYNC_OFFSET_DEG:.0f}°). Check the solve "
-                       f"and that RA is in hours.")
-                logger.warning(msg)
-                return jsonify({"error": msg, "blocked": True,
-                                "offset_deg": round(offset, 3)}), 422
-            _tel.sync_to_coordinates(ra, dec)
-            # A sync moves the mount's coordinate frame, so any recorded goto is
-            # stale; the next expose guards the live position (as in centering).
-            _forget_commanded_slew()
-            try:
-                after_ra, after_dec = float(_tel.ra()), float(_tel.dec())
-            except Exception:
-                after_ra = after_dec = None
+        # _center_lock is the same lock /api/expose holds while it reserves the
+        # camera, so an exposure either reserved first (refused here) or
+        # starts after the sync and reads the cleared goto record.
+        with _center_lock:
+            if _center_state.get("running"):
+                return jsonify({"error": "Auto-centering in progress — "
+                                         "refusing mount sync",
+                                "blocked": True}), 409
+            if _science_capture_active():
+                return jsonify({
+                    "error": "Science capture active — refusing mount sync",
+                    "blocked": True,
+                }), 409
+            with _device_lock:
+                # Fail closed: unlike the slew routes, an unreadable motion
+                # state is a refusal, not a pass.
+                try:
+                    slewing = _tel.is_slewing()
+                except Exception as exc:
+                    logger.warning("Mount sync refused: cannot read mount "
+                                   "motion: %s", exc)
+                    return jsonify({"error": "Cannot read whether the mount "
+                                             "is slewing, so the sync is "
+                                             "refused"}), 502
+                if slewing is True:
+                    return jsonify({
+                        "error": "Mount is slewing. Wait for it to stop, then "
+                                 "retry.",
+                        "slewing": True, "retryable": True}), 409
+                if slewing is not False:
+                    return jsonify({"error": "Mount motion state is unknown, "
+                                             "so the sync is refused"}), 502
+                try:
+                    before_ra, before_dec = float(_tel.ra()), float(_tel.dec())
+                except Exception as exc:
+                    logger.warning("Mount sync refused: cannot read mount "
+                                   "position: %s", exc)
+                    return jsonify({"error": "Cannot read the mount's current "
+                                             "position, so the sync offset "
+                                             "can't be checked"}), 502
+                if not (math.isfinite(before_ra) and math.isfinite(before_dec)):
+                    return jsonify({"error": "Mount reported a non-finite "
+                                             "position"}), 502
+                offset = _sky_separation_deg(before_ra, before_dec, ra, dec)
+                if offset > MAX_MOUNT_SYNC_OFFSET_DEG:
+                    msg = (f"Mount sync rejected — requested position is "
+                           f"{offset:.1f}° from the mount's reported position "
+                           f"(limit {MAX_MOUNT_SYNC_OFFSET_DEG:.0f}°). Check "
+                           f"the solve and that RA is in hours.")
+                    logger.warning(msg)
+                    return jsonify({"error": msg, "blocked": True,
+                                    "offset_deg": round(offset, 3)}), 422
+                # A sync moves the mount's coordinate frame, so any recorded
+                # goto is stale. Forget it BEFORE the driver call: if the mount
+                # applies the sync but the reply is lost, the next expose must
+                # guard the live position, not the old-frame goto (as in
+                # centering). A refused sync just falls back to live coords.
+                _forget_commanded_slew()
+                _tel.sync_to_coordinates(ra, dec)
+                try:
+                    after_ra, after_dec = float(_tel.ra()), float(_tel.dec())
+                except Exception:
+                    after_ra = after_dec = None
     except Exception as exc:
         if (busy := _slew_busy_response(exc)) is not None:
             return busy
