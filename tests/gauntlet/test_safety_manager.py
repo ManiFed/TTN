@@ -432,6 +432,10 @@ class ParkStateRaceTest(unittest.TestCase):
         mgr.emergency_park("cloud disconnected for 600 s")
         self.assertEqual(mgr.status()["reason"], "cloud disconnected for 600 s")
         self.assertEqual(tel.park_calls, 1)  # no second park
+        for _ in range(200):  # the reason update is published off-thread
+            if calls and calls[-1] == "cloud disconnected for 600 s":
+                break
+            time.sleep(0.01)
         self.assertEqual(calls[-1], "cloud disconnected for 600 s")
 
     def test_park_start_keeps_the_last_mount_observation(self):

@@ -838,10 +838,18 @@ class SafetyManager:
 
         if already_latched and upgraded and self._on_unsafe:
             # Let the dashboard publish the stronger reason; no second park.
+            # Run it off this thread: a signal handler must never block on a
+            # lock the interrupted main thread may hold.
+            def _notify(cb=self._on_unsafe) -> None:
+                try:
+                    cb()
+                except Exception as exc:
+                    logger.warning("SafetyManager: on_unsafe callback raised: %s", exc)
             try:
-                self._on_unsafe()
+                threading.Thread(target=_notify, daemon=True,
+                                 name="safety-reason-update").start()
             except Exception as exc:
-                logger.warning("SafetyManager: on_unsafe callback raised: %s", exc)
+                logger.warning("SafetyManager: could not publish new stop reason: %s", exc)
 
         if already_latched:
             # A nested signal on the thread that already owns the park (it
