@@ -326,12 +326,15 @@ class Telescope:
     ) -> None:
         """Poll until the mount reports an explicit Boolean tracking=false.
 
-        The whole check is bounded by *timeout*: each GET is given only the
-        time left in the budget (capped at _TRACKING_STOP_READ_TIMEOUT_S),
-        and a reading that arrives after the deadline is not accepted. That
-        keeps a slow driver from holding the dashboard's device lock or
-        delaying a safety disconnect for the HTTP client's default ten
-        seconds per read.
+        Polling is bounded by *timeout*: each GET is given only the time
+        left in the budget (capped at _TRACKING_STOP_READ_TIMEOUT_S), no new
+        read starts after the deadline, and a reading that arrives after the
+        deadline is not accepted. That keeps an unresponsive driver from
+        holding the dashboard's device lock or delaying a safety disconnect
+        for the HTTP client's default ten seconds per read. Requests applies
+        that timeout per socket read, so a driver that trickles its response
+        a byte at a time can still stretch the one in-flight read past the
+        budget; such a reading is then rejected as late.
 
         A missing/null value can pass _require_value() and would be coerced
         to False by is_tracking(), so only False itself confirms. Raises
