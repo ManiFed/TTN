@@ -2653,7 +2653,10 @@ def _run_survey_only(fits_path: str, cfg: dict, *, local_only: bool = False) -> 
 _TRAIL_CHECK_MIN_EXPOSURE_S = 2.0
 #: At most one trailing warning event per this many seconds.
 _TRAIL_EVENT_INTERVAL_S = 600.0
-_trail_last_event_mono = 0.0
+#: Monotonic time of the last trailing event; None until one is sent. Not 0.0:
+#: time.monotonic() starts near zero after a reboot, so 0.0 would hold back
+#: the first warning for up to _TRAIL_EVENT_INTERVAL_S after boot.
+_trail_last_event_mono: Optional[float] = None
 
 
 def _check_frame_trailing(fits_path: str) -> Optional[dict]:
@@ -2707,7 +2710,8 @@ def _check_frame_trailing(fits_path: str) -> Optional[dict]:
                 + ". Shorter exposures stay usable until it is fixed.")
             logger.warning("%s", result["message"])
             now = time.monotonic()
-            if now - _trail_last_event_mono >= _TRAIL_EVENT_INTERVAL_S:
+            if (_trail_last_event_mono is None
+                    or now - _trail_last_event_mono >= _TRAIL_EVENT_INTERVAL_S):
                 _trail_last_event_mono = now
                 _telemetry.event(
                     "stars_trailing_while_tracking", severity="warning",

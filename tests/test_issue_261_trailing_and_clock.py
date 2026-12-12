@@ -93,7 +93,7 @@ class TrailingCheckTest(unittest.TestCase):
     def setUp(self):
         import tempfile
         self.tmp = tempfile.TemporaryDirectory()
-        dash._trail_last_event_mono = 0.0
+        dash._trail_last_event_mono = None
         with dash._state_lock:
             self._saved = (dash._state["telescope"].get("tracking"),
                            dash._state["telescope"].get("trailing"),
@@ -140,6 +140,15 @@ class TrailingCheckTest(unittest.TestCase):
             dash._check_frame_trailing(frame)
         self.assertEqual(event.call_count, 1)
 
+    def test_first_event_is_sent_soon_after_boot(self):
+        # time.monotonic() is near zero on a freshly booted node or CI runner;
+        # the first warning must not wait out the rate-limit interval.
+        frame = _frame(self.path("e.fits"), 4.0, trailed=True)
+        with patch.object(dash.time, "monotonic", return_value=5.0), \
+                patch.object(dash._telemetry, "event") as event:
+            dash._check_frame_trailing(frame)
+        self.assertEqual(event.call_count, 1)
+
     def test_unreadable_file_never_raises(self):
         self.assertIsNone(dash._check_frame_trailing(self.path("missing.fits")))
 
@@ -150,7 +159,7 @@ class TrackingSampledAtCaptureTest(unittest.TestCase):
     def setUp(self):
         import tempfile
         self.tmp = tempfile.TemporaryDirectory()
-        dash._trail_last_event_mono = 0.0
+        dash._trail_last_event_mono = None
         with dash._frame_tracking_lock:
             dash._frame_tracking_at_capture.clear()
         with dash._state_lock:
