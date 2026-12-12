@@ -293,7 +293,10 @@ class AgentClient:
             resp = self._session.get(
                 f"{self.base}{self.PROBE_PATH}",
                 headers={CLIENT_HEADER: None},
-                timeout=self.PROBE_TIMEOUT_S, stream=True)
+                timeout=self.PROBE_TIMEOUT_S, stream=True,
+                # A redirect body would be buffered before the byte cap
+                # applies; a redirect is not the node answering anyway.
+                allow_redirects=False)
         except requests.Timeout:
             return f"no answer within {self.PROBE_TIMEOUT_S:.0f}s"
         except requests.RequestException as exc:
@@ -309,7 +312,8 @@ class AgentClient:
         reason = ""
         try:
             reason = str(json.loads(body or "{}").get("error") or "")
-        except (ValueError, AttributeError):
+        except Exception:  # noqa: BLE001 -- incl. RecursionError on deep JSON
+            # The diagnostic must never suppress the command-outcome warning.
             reason = " ".join((body or "").split())[:120]
         detail = f": {reason[:200]}" if reason else ""
         return f"HTTP {resp.status_code}{detail}"

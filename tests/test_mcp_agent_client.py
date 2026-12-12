@@ -258,3 +258,16 @@ class RefusalTest(_ScriptedClient):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProbeHardeningTest(_ScriptedClient):
+    def test_deeply_nested_probe_body_still_reports(self):
+        deep = "[" * 3000 + "]" * 3000
+        agent = self.make([refused()], [_Response(502, deep)])
+        exc = self.failed(agent, lambda a: a.get("/api/safety"))
+        self.assertIn("HTTP 502", exc.message)
+
+    def test_probe_does_not_follow_redirects(self):
+        agent = self.make([refused()], [_Response(302, "")])
+        self.failed(agent, lambda a: a.get("/api/safety"))
+        self.assertIs(self.sessions[1].get_kwargs.get("allow_redirects"), False)
