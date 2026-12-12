@@ -3061,6 +3061,7 @@ _focus_state: dict = {
     "total":      0,     # total positions in the sweep
     "result":     None,  # AutofocusResult.as_dict() on success
     "error":      None,
+    "focuser_restored": None,  # False: failed run could not confirm restore
 }
 
 
@@ -3076,6 +3077,7 @@ def _run_autofocus_bg(
     """Background thread: sweep the focuser and drive it to best focus."""
     with _focus_lock:
         _focus_state.update({
+            "focuser_restored": None,
             "running": True, "cancelled": False, "samples": [],
             "current": 0, "total": 0, "result": None, "error": None,
         })
@@ -3124,6 +3126,9 @@ def _run_autofocus_bg(
         with _focus_lock:
             _focus_state["error"]   = str(exc)
             _focus_state["running"] = False
+            # Distinguish "no measurement, focuser restored" from "no
+            # measurement and the focuser position is unconfirmed".
+            _focus_state["focuser_restored"] = getattr(exc, "restored", None)
         logger.error("Autofocus failed: %s", exc)
     finally:
         with _state_lock:

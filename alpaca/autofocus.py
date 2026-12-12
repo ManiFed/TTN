@@ -26,7 +26,20 @@ AUTOFOCUS_MIN_STARS = 3
 
 
 class AutofocusError(Exception):
-    """Raised when autofocus cannot determine a best-focus position."""
+    """Raised when autofocus cannot determine a best-focus position.
+
+    restored is True when the focuser was confirmed back at start_position,
+    False when the return move failed (the focuser may still be at a sweep
+    position), and None when no restore was attempted.
+    """
+
+    def __init__(self, message: str, *, restored: Optional[bool] = None,
+                 start_position: Optional[int] = None,
+                 restore_error: Optional[str] = None):
+        super().__init__(message)
+        self.restored = restored
+        self.start_position = start_position
+        self.restore_error = restore_error
 
 
 class AutofocusCancelled(Exception):
@@ -178,14 +191,28 @@ def run_autofocus(
 
     measured = [s for s in samples if s.fwhm is not None]
     if not measured:
-        # Nothing usable — leave the focuser where it started.
+        # Nothing usable — put the focuser back where it started, and say
+        # whether that return move was actually acknowledged.
+        restored = True
+        restore_error = None
         try:
             move_fn(start_position)
-        except Exception:
-            pass
+        except Exception as exc:
+            restored = False
+            restore_error = str(exc)
+            logger.error("Failed to restore focuser to %d: %s", start_position, exc)
+        restore_note = (
+            f" Focuser returned to start position {start_position}."
+            if restored else
+            f" WARNING: could not confirm the focuser returned to start position "
+            f"{start_position} ({restore_error}); it may still be at a sweep position."
+        )
         raise AutofocusError(
             "Autofocus failed: no stars detected at any focuser position. "
             "Check that the target field contains stars and the exposure is long enough."
+            + restore_note,
+            restored=restored, start_position=start_position,
+            restore_error=restore_error,
         )
 
     # Discrete minimum among measured samples.

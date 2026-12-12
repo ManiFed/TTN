@@ -83,6 +83,26 @@ def test_all_blank_sweep_fails_and_restores_start():
             return _frame(3.0, 0).T
 
     foc = FakeFocuser(1500)
-    with pytest.raises(Exception, match="no stars"):
+    with pytest.raises(Exception, match="no stars") as info:
         autofocus_device(foc, Blank(foc), settle_s=0, steps_per_side=2)
     assert foc.pos == 1500
+    assert info.value.restored is True
+    assert "returned to start position 1500" in str(info.value)
+
+
+def test_all_blank_sweep_reports_failed_restore():
+    from alpaca.autofocus import AutofocusError, run_autofocus
+
+    moves = []
+
+    def move(p):
+        moves.append(p)
+        if len(moves) > 5:  # the return move after a 5-point sweep
+            raise RuntimeError("focuser refused move")
+
+    with pytest.raises(AutofocusError) as info:
+        run_autofocus(move, lambda: None, start_position=1500, step_size=10,
+                      steps_per_side=2, settle_s=0)
+    assert info.value.restored is False
+    assert "could not confirm" in str(info.value)
+    assert "focuser refused move" in info.value.restore_error
