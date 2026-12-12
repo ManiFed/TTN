@@ -4613,6 +4613,9 @@ def _run_imaging_block(target: Optional[dict] = None) -> None:
                          detail={"target": name, "error": str(exc)[:200]})
         return
 
+    with _center_lock:
+        run_before = _center_state.get("run_id")
+    centering_raised = False
     try:
         _run_centering_bg(
             ra * 15.0, dec,
@@ -4622,6 +4625,7 @@ def _run_imaging_block(target: Optional[dict] = None) -> None:
             _num(centering, "settle_s", 2.0, float),
         )
     except Exception as exc:
+        centering_raised = True
         # Centring is an improvement, not a requirement: an uncentred frame is
         # still a frame, and giving up here would waste the rest of the night.
         logger.info("Imaging: centring on %s failed (%s) — stacking anyway",
@@ -4629,19 +4633,29 @@ def _run_imaging_block(target: Optional[dict] = None) -> None:
     if provisional_slew:
         # The initial slew was only provisionally accepted (no visible move,
         # readback inside tolerance). Science stacking needs the field
-        # established first: require centering to have solved it.
+        # established first: require THIS centering invocation to have solved
+        # it -- never an earlier run's result left in the shared status.
         with _center_lock:
-            center_result = _center_state.get("result") or {}
-        if not center_result.get("success"):
+            own_run = (_center_state.get("run_id") != run_before
+                       and _center_state.get("target_ra_deg") == ra * 15.0
+                       and _center_state.get("target_dec_deg") == dec)
+            center_result = (_center_state.get("result") or {}) if own_run else {}
+        verified = (not centering_raised and own_run
+                    and bool(center_result.get("success")))
+        if not verified:
+            busy_refusal = centering_raised and not own_run
             msg = ("mount did not visibly slew and centering could not "
-                   "confirm the field")
+                   "confirm the field"
+                   + (" (centering was refused: device busy)" if busy_refusal else ""))
             logger.warning("Imaging: %s for %s — not stacking", msg, name)
-            try:
-                with _device_lock:
-                    _tel.park()
-            except Exception as park_exc:
-                logger.error("Imaging: could not park after unconfirmed field: %s",
-                             park_exc)
+            if not busy_refusal:
+                # Centering ran and failed: nothing else owns the mount.
+                try:
+                    with _device_lock:
+                        _tel.park()
+                except Exception as park_exc:
+                    logger.error("Imaging: could not park after unconfirmed field: %s",
+                                 park_exc)
             with _imaging_lock:
                 _imaging_state.update({"running": False, "error": msg})
             _telemetry.event("imaging_failed", severity="warning",
