@@ -8,6 +8,7 @@ check gate the swap, and a version that won't stay up is rolled back.
 from __future__ import annotations
 
 import hashlib
+import shutil
 import plistlib
 import subprocess
 import tempfile
@@ -243,6 +244,111 @@ class BundleSafetyTest(_UpdaterBase):
                 crashing.rollback({"from": "1.2.0", "to": "1.3.0"}, reason="test")
         self.assertTrue((self.app / "Contents").is_dir())
         self.assertEqual(self.installed(), "1.3.0")
+
+    def test_health_check_waits_out_an_in_progress_swap(self):
+        """A health check racing the two renames in _swap() must not see the
+        window where Contents is absent (false app_bundle_broken)."""
+        import threading
+        upd = self.updater()
+        real = Path.rename
+        in_window = threading.Event()
+        release = threading.Event()
+
+        def rename(path, target):
+            result = real(path, target)
+            if path.name == "Contents" and Path(target).name == "Contents.previous":
+                in_window.set()          # Contents is gone right now
+                release.wait(5)
+            return result
+
+        results = []
+        with patch.object(self_update.telemetry, "event",
+                          side_effect=lambda n, **k: self.events.append((n, k))), \
+                patch.object(Path, "rename", rename):
+            swapper = threading.Thread(target=lambda: upd._swap(self.app / ".new"))
+            (self.app / ".new" / "Contents").mkdir(parents=True)
+            swapper.start()
+            self.assertTrue(in_window.wait(5))
+            self.assertFalse((self.app / "Contents").exists())
+            checkers = [threading.Thread(target=lambda: results.append(upd.check_bundle()))
+                        for _ in range(4)]
+            for c in checkers:
+                c.start()
+            for c in checkers:
+                c.join(0.3)
+            # Every checker is blocked on the swap, none has answered yet.
+            self.assertEqual(results, [])
+            release.set()
+            swapper.join(5)
+            for c in checkers:
+                c.join(5)
+        # The swapped-in bundle here has no executable, so a real problem is
+        # reported exactly once, but only after the swap finished.
+        self.assertEqual(len(results), 4)
+        self.assertEqual(self.names().count("app_bundle_broken"), 1)
+        self.assertIn("no executable", upd.problem)
+
+    def test_concurrent_health_checks_during_repeated_swaps_stay_quiet(self):
+        import threading
+        upd = self.updater()
+        stop = threading.Event()
+        seen = []
+
+        def hammer():
+            while not stop.is_set():
+                seen.append(upd.check_bundle())
+
+        staged = self.app / ".new"
+        with patch.object(self_update.telemetry, "event",
+                          side_effect=lambda n, **k: self.events.append((n, k))):
+            threads = [threading.Thread(target=hammer) for _ in range(4)]
+            for th in threads:
+                th.start()
+            try:
+                for _ in range(100):
+                    exe = staged / "Contents" / "MacOS" / "TelescopeNetNode"
+                    exe.parent.mkdir(parents=True)
+                    exe.write_text("x")
+                    upd._swap(staged)
+                    shutil.rmtree(staged, ignore_errors=True)
+            finally:
+                stop.set()
+                for th in threads:
+                    th.join(5)
+        self.assertTrue(seen)
+        self.assertEqual(set(seen), {None})
+        self.assertNotIn("app_bundle_broken", self.names())
+
+    def test_rollback_is_also_atomic_for_health_checks(self):
+        import threading
+        self.run_check(self.updater())
+        upd = self.updater(current="1.3.0")
+        real = Path.rename
+        in_window, release, results = threading.Event(), threading.Event(), []
+
+        def rename(path, target):
+            result = real(path, target)
+            if path.name == "Contents" and Path(target).name == "Contents.failed":
+                in_window.set()
+                release.wait(5)
+            return result
+
+        with patch.object(self_update.telemetry, "event",
+                          side_effect=lambda n, **k: self.events.append((n, k))), \
+                patch.object(Path, "rename", rename):
+            rb = threading.Thread(target=lambda: upd.rollback(
+                {"from": "1.2.0", "to": "1.3.0"}, reason="test"))
+            rb.start()
+            self.assertTrue(in_window.wait(5))
+            chk = threading.Thread(target=lambda: results.append(upd.check_bundle()))
+            chk.start()
+            chk.join(0.3)
+            self.assertEqual(results, [])
+            release.set()
+            rb.join(5)
+            chk.join(5)
+        self.assertEqual(results, [None])
+        self.assertNotIn("app_bundle_broken", self.names())
 
 
 class VersionTest(unittest.TestCase):

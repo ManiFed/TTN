@@ -105,6 +105,10 @@ class SelfUpdater:
         self._started_mono = time.monotonic()
         #: Why the installed app is not launchable, once noticed (#256).
         self.problem: Optional[str] = None
+        #: Held while Contents is being renamed (install swap, rollback) so a
+        #: concurrent health check never sees the window between the two
+        #: renames and reports a false app_bundle_broken (#256).
+        self._bundle_lock = threading.RLock()
 
     # ── markers ────────────────────────────────────────────────────────────
 
@@ -168,14 +172,15 @@ class SelfUpdater:
                                     "reason": reason})
             return
         failed = self.app / "Contents.failed"
-        shutil.rmtree(failed, ignore_errors=True)
-        (self.app / "Contents").rename(failed)
-        try:
-            previous.rename(self.app / "Contents")
-        except OSError:
-            # Never leave the bundle without Contents (#256).
-            failed.rename(self.app / "Contents")
-            raise
+        with self._bundle_lock:
+            shutil.rmtree(failed, ignore_errors=True)
+            (self.app / "Contents").rename(failed)
+            try:
+                previous.rename(self.app / "Contents")
+            except OSError:
+                # Never leave the bundle without Contents (#256).
+                failed.rename(self.app / "Contents")
+                raise
         shutil.rmtree(failed, ignore_errors=True)
         self._clear(PENDING_FILE)
         self._write(SKIP_FILE, {"version": pending.get("to")})
@@ -198,13 +203,16 @@ class SelfUpdater:
         """
         if self.app is None:
             return None
-        if not self.app.is_dir():
-            return f"the installed app is missing: {self.app} does not exist"
-        exe = self.app / "Contents" / "MacOS" / self.app.stem
-        if not exe.is_file():
-            return (f"the installed app at {self.app} has no executable "
-                    f"(Contents/MacOS/{self.app.stem})")
-        return None
+        # Wait out an in-progress Contents swap instead of observing the
+        # transient window between its two renames.
+        with self._bundle_lock:
+            if not self.app.is_dir():
+                return f"the installed app is missing: {self.app} does not exist"
+            exe = self.app / "Contents" / "MacOS" / self.app.stem
+            if not exe.is_file():
+                return (f"the installed app at {self.app} has no executable "
+                        f"(Contents/MacOS/{self.app.stem})")
+            return None
 
     def check_bundle(self) -> Optional[str]:
         """Report, once per problem, when the installed app is not launchable."""
@@ -325,16 +333,17 @@ class SelfUpdater:
         contents = self.app / "Contents"
         previous = self.app / "Contents.previous"
         shutil.rmtree(previous, ignore_errors=True)
-        contents.rename(previous)
-        try:
-            (new_app / "Contents").rename(contents)
-        except OSError as exc:
+        with self._bundle_lock:
+            contents.rename(previous)
             try:
-                previous.rename(contents)
-            except OSError as restore_exc:
-                raise OSError(f"{exc}; restoring the previous version also "
-                              f"failed: {restore_exc}") from exc
-            raise
+                (new_app / "Contents").rename(contents)
+            except OSError as exc:
+                try:
+                    previous.rename(contents)
+                except OSError as restore_exc:
+                    raise OSError(f"{exc}; restoring the previous version also "
+                                  f"failed: {restore_exc}") from exc
+                raise
 
     # ── background loop ────────────────────────────────────────────────────
 
