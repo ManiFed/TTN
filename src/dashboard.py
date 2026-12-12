@@ -202,6 +202,9 @@ _state: dict[str, Any] = {
         "arm_state": None,
         "arm_busy":  False,
         "site_time": None,      # last mount site/UTC sync + read-back (issue #149)
+        # Star shape of the last frame checked while the mount said it was
+        # tracking (issue #261): trailed stars mean it is not, whatever it says.
+        "trailing":  None,
         # ISO-8601 UTC time of the last successful device read (issue #208);
         # /api/status adds age_s computed from it at request time.
         "updated_at": None,
@@ -2605,6 +2608,75 @@ def _run_survey_only(fits_path: str, cfg: dict, *, local_only: bool = False) -> 
     _maybe_report_characterization()
 
 
+#: Shortest exposure whose star shape says anything about tracking: below
+#: this even a non-tracking alt-az mount leaves round stars (issue #261).
+_TRAIL_CHECK_MIN_EXPOSURE_S = 2.0
+#: At most one trailing warning event per this many seconds.
+_TRAIL_EVENT_INTERVAL_S = 600.0
+_trail_last_event_mono = 0.0
+
+
+def _check_frame_trailing(fits_path: str) -> Optional[dict]:
+    """Issue #261: notice when stars trail while the mount reports tracking.
+
+    An alt-az Seestar with a wrong clock keeps reporting ``tracking: true``
+    and steady RA/Dec while every star in a 4-10 s frame is a streak, so the
+    mount's own readings cannot show it. The frame can. Never raises; the
+    result is kept under ``_state["telescope"]["trailing"]`` for /api/status.
+    """
+    global _trail_last_event_mono
+    try:
+        from astropy.io import fits as _fits
+        from src.photometry import _TRAILED_ELONGATION, _median_star_elongation
+
+        hdr = _fits.getheader(fits_path, ignore_missing_simple=True)
+        exposure = hdr.get("EXPTIME", hdr.get("EXPOSURE"))
+        exposure = float(exposure) if exposure is not None else None
+        if exposure is None or exposure < _TRAIL_CHECK_MIN_EXPOSURE_S:
+            return None
+        with _state_lock:
+            tracking = _state["telescope"].get("tracking")
+            site_time = copy.deepcopy(_state["telescope"].get("site_time")) or {}
+        elongation = _median_star_elongation(fits_path)
+        if elongation is None:
+            return None
+        trailed = elongation >= _TRAILED_ELONGATION
+        result = {
+            "file": os.path.basename(fits_path),
+            "exposure_s": exposure,
+            "elongation": round(elongation, 2),
+            "trailed": trailed,
+            "tracking_reported": tracking,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if trailed and tracking:
+            offset = site_time.get("clock_offset_s")
+            result["message"] = (
+                f"Stars are trailed (elongation {elongation:.1f}) in a "
+                f"{exposure:g} s frame while the mount reports tracking: it is "
+                "not actually tracking. Check the mount's clock and site "
+                "(node_mount_site_time)"
+                + (f"; its clock was {offset:+.1f} s off at the last check"
+                   if isinstance(offset, (int, float)) else "")
+                + ". Shorter exposures stay usable until it is fixed.")
+            logger.warning("%s", result["message"])
+            now = time.monotonic()
+            if now - _trail_last_event_mono >= _TRAIL_EVENT_INTERVAL_S:
+                _trail_last_event_mono = now
+                _telemetry.event(
+                    "stars_trailing_while_tracking", severity="warning",
+                    target=str(hdr.get("OBJECT") or ""),
+                    detail={k: result[k] for k in
+                            ("file", "exposure_s", "elongation")}
+                    | {"clock_offset_s": offset})
+        with _state_lock:
+            _state["telescope"]["trailing"] = result
+        return result
+    except Exception as exc:  # noqa: BLE001 - diagnostics must never block photometry
+        logger.debug("Trailing check failed for %s: %s", fits_path, exc)
+        return None
+
+
 def _run_photometry_bg(fits_path: str, target_name: str | None = None,
                        auid: str | None = None,
                        ra_deg: float | None = None,
@@ -2626,6 +2698,7 @@ def _run_photometry_bg(fits_path: str, target_name: str | None = None,
     with _state_lock:
         _state["photometry"]["running"] = True
     try:
+        _check_frame_trailing(fits_path)
         cfg = _load_config()
         override = _normalize_target_override(target_name)
         override_auid = _normalize_target_override(auid)
@@ -4192,6 +4265,10 @@ def _public_site_time(raw: Any) -> Optional[dict]:
                        for k, v in sent.items()}
         out["put_failed"] = sorted(str(k) for k in (raw.get("put_errors") or {}))
         out["ok"] = bool(raw.get("ok"))
+        if isinstance(raw.get("clock_corrected"), bool):
+            out["clock_corrected"] = raw["clock_corrected"]
+        if isinstance(raw.get("warning"), str):
+            out["warning"] = raw["warning"]
     for key in ("reason", "synced_at"):
         if isinstance(raw.get(key), str):
             out[key] = raw[key]
@@ -4230,6 +4307,10 @@ def _sync_mount_site_time(reason: str) -> Optional[dict]:
     result["reason"] = reason
     result["synced_at"] = datetime.now(timezone.utc).isoformat()
     result = _public_site_time(result)
+    if result.get("clock_corrected") is False:
+        _telemetry.event("mount_clock_not_corrected", severity="warning",
+                         detail={"reason": reason,
+                                 "clock_offset_s": result.get("clock_offset_s")})
     with _state_lock:
         _state["telescope"]["site_time"] = copy.deepcopy(result)
     return result
