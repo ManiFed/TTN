@@ -113,7 +113,7 @@ class HardwareToolGatingTest(unittest.TestCase):
         "node_arm_open", "node_autofocus_start", "node_center_start",
         "node_horizon_scan_start", "node_schedule_run", "node_safety_reset",
         "node_set_tracking", "sky_tour", "start_stacking", "run_imaging_program",
-        "node_filter_set",
+        "node_filter_set", "node_focuser_move",
     )
 
     #: Stopping activity must always be possible, including in production --

@@ -3298,6 +3298,9 @@ _focus_state: dict = {
     "result":     None,  # AutofocusResult.as_dict() on success
     "error":      None,
     "focuser_restored": None,  # False: failed run could not confirm restore
+    # Focuser position before the last sweep started; POST /api/focus/move
+    # with restore=true goes back there (issue #292).
+    "start_position": None,
 }
 
 
@@ -3352,6 +3355,13 @@ def _run_autofocus_bg(
 
     try:
         with _device_lock:
+            try:
+                start_pos = int(_foc.position())
+            except Exception:
+                start_pos = None
+            with _focus_lock:
+                if _owns():
+                    _focus_state["start_position"] = start_pos
             result = autofocus_device(
                 _foc, _cam,
                 exposure_s=exposure_s,
@@ -3373,12 +3383,17 @@ def _run_autofocus_bg(
         with _state_lock:
             _state["focuser"]["position"] = result.best_position
         logger.info("Autofocus finished — best position %d", result.best_position)
-    except AutofocusCancelled:
+    except AutofocusCancelled as exc:
         with _focus_lock:
             if _owns():
                 _focus_state["error"]   = "cancelled"
                 _focus_state["running"] = False
-        logger.warning("Autofocus cancelled by user")
+                # Say whether the focuser is back where it started, so a
+                # cancelled run never leaves its position unknown (#292).
+                _focus_state["focuser_restored"] = getattr(exc, "restored", None)
+                if getattr(exc, "start_position", None) is not None:
+                    _focus_state["start_position"] = exc.start_position
+        logger.warning("Autofocus cancelled by user: %s", exc)
     except (AutofocusError, Exception) as exc:
         with _focus_lock:
             if not _owns():
@@ -7908,6 +7923,92 @@ def api_autofocus_cancel():
 def api_autofocus_status():
     with _focus_lock:
         return jsonify(dict(_focus_state))
+
+
+@app.route("/api/focus/position", methods=["GET"])
+def api_focus_position():
+    """Where the focuser is now, and where the last autofocus started."""
+    with _focus_lock:
+        start_pos = _focus_state.get("start_position")
+        af_running = bool(_focus_state.get("running"))
+        restored = _focus_state.get("focuser_restored")
+    if _foc is None:
+        return jsonify({"connected": False, "position": None,
+                        "autofocus_start_position": start_pos,
+                        "autofocus_running": af_running})
+    try:
+        position = int(_foc.position())
+        moving = bool(_foc.is_moving())
+    except Exception as exc:
+        return jsonify({"connected": True, "position": None,
+                        "error": f"Could not read the focuser: {exc}",
+                        "autofocus_start_position": start_pos,
+                        "autofocus_running": af_running}), 502
+    return jsonify({"connected": True, "position": position, "moving": moving,
+                    "autofocus_start_position": start_pos,
+                    "autofocus_running": af_running,
+                    "last_autofocus_restored": restored})
+
+
+@app.route("/api/focus/move", methods=["POST"])
+def api_focus_move():
+    """Move the focuser to an absolute position, or back to where the last
+    autofocus started (restore=true) — the recovery path after a cancelled or
+    failed sweep (issue #292)."""
+    if _foc is None:
+        with _state_lock:
+            reason = _state["focuser"]["error"]
+        return jsonify({"error": reason or "Focuser not connected"}), 400
+    with _focus_lock:
+        if _focus_state["running"]:
+            return jsonify({"error": "Autofocus running — cancel it first"}), 409
+        start_pos = _focus_state.get("start_position")
+    with _sched_lock:
+        if _sched_state.get("running"):
+            return jsonify({"error": "Schedule running — abort it first"}), 409
+    if not _preview_commands_allowed():
+        return jsonify({"error": "Science capture active — refusing to move "
+                                 "the focuser mid-exposure"}), 409
+
+    data = request.get_json(force=True, silent=True) or {}
+    if data.get("restore"):
+        if start_pos is None:
+            return jsonify({"error": "No autofocus start position recorded — "
+                                     "pass an explicit position"}), 400
+        target = int(start_pos)
+    else:
+        try:
+            target = int(data["position"])
+        except (KeyError, TypeError, ValueError):
+            return jsonify({"error": "Provide an integer 'position', or "
+                                     "restore=true"}), 400
+    cfg = _load_config().get("autofocus", {}) or {}
+    lo, hi = cfg.get("min_position"), cfg.get("max_position")
+    if target < 0 or (lo is not None and target < int(lo)) or \
+            (hi is not None and target > int(hi)):
+        return jsonify({"error": f"Position {target} is outside the focuser's "
+                                 f"allowed travel"}), 400
+
+    if not _device_lock.acquire(timeout=5.0):
+        return jsonify({"error": "Devices busy — try again shortly"}), 409
+    try:
+        _foc.move(target)
+        readback = int(_foc.position())
+    except Exception as exc:
+        logger.error("Focuser move to %d failed: %s", target, exc)
+        return jsonify({"error": f"Focuser move failed: {exc}",
+                        "requested": target}), 502
+    finally:
+        _device_lock.release()
+    with _state_lock:
+        _state["focuser"]["position"] = readback
+    if data.get("restore") and readback == target:
+        with _focus_lock:
+            if not _focus_state["running"]:
+                _focus_state["focuser_restored"] = True
+    logger.info("Focuser moved to %d (requested %d)", readback, target)
+    return jsonify({"ok": readback == target, "position": readback,
+                    "requested": target})
 
 
 # ── Auto-centering (plate-solve goto refinement) ──────────────────────────────
