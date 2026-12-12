@@ -284,6 +284,12 @@ class AgentClient:
         on the strength of a gateway's 502 would send the member to the wrong
         cause, which is the mistake this whole report exists to avoid.
         """
+        prev = getattr(self, "_probe_worker", None)
+        if prev is not None and prev.is_alive():
+            # At most one unfinished diagnostic at a time: a stuck earlier
+            # read must not pile up workers and connections.
+            self._drop_session()
+            return "an earlier status read is still unanswered"
         self._drop_session()
         # The whole diagnostic (connect, headers, body) runs on a worker with
         # a hard wall-clock deadline: a trickling body or an unexpected error
@@ -299,6 +305,7 @@ class AgentClient:
 
         worker = threading.Thread(target=run, daemon=True,
                                   name="mcp-status-probe")
+        self._probe_worker = worker
         worker.start()
         worker.join(self.PROBE_TIMEOUT_S + 0.5)
         if worker.is_alive():

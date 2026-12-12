@@ -300,5 +300,19 @@ class ProbeDeadlineTest(_ScriptedClient):
         self.assertIn("may still have arrived", exc.message)
 
 
+
+class ProbeWorkerBoundTest(_ScriptedClient):
+    def test_a_stuck_probe_is_not_joined_by_another(self):
+        import time as _time
+        agent = self.make([refused()], [], [refused()], [], [])
+        agent.PROBE_TIMEOUT_S = 0.1
+        calls = []
+        agent._probe_once = lambda: (calls.append(1), _time.sleep(2))
+        self.failed(agent, lambda a: a.get("/api/safety"))
+        exc = self.failed(agent, lambda a: a.get("/api/safety"))
+        self.assertEqual(len(calls), 1)
+        self.assertIn("still unanswered", exc.message)
+
+
 if __name__ == "__main__":
     unittest.main()
