@@ -50,8 +50,9 @@ def _smeared_light(lum: np.ndarray) -> bool:
     blocks, the trail keeps its level while the noise drops eightfold, so it
     shows as a run of neighbouring blocks far above the binned noise.  The
     smooth background (amp glow, a gradient) is taken off first so that a
-    capped sensor with glow in its corners still reads as flat; a stray warm
-    pixel lifts one block, two at most where it sits on a block edge.
+    capped sensor with glow in its corners or bias bands along its columns or
+    rows still reads as flat; a stray warm pixel lifts one block, two at most
+    where it sits on a block edge.
     """
     from astropy.stats import sigma_clipped_stats
     from scipy import ndimage
@@ -62,6 +63,10 @@ def _smeared_light(lum: np.ndarray) -> bool:
     if h2 < 4 * b or w2 < 4 * b:
         return False
     binned = lum[:h2, :w2].reshape(h2 // b, b, w2 // b, b).mean(axis=(1, 3))
+    # Column and row bias bands run the whole sensor; a trail lifts only a few
+    # blocks of any column or row, so their medians are the bias alone.
+    binned = binned - np.median(binned, axis=0, keepdims=True)
+    binned = binned - np.median(binned, axis=1, keepdims=True)
     resid = binned - ndimage.median_filter(binned, size=TRAIL_BG_BLOCKS, mode="nearest")
     _, med, std = sigma_clipped_stats(resid, sigma=3.0)
     if not std > 0:

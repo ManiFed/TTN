@@ -65,3 +65,17 @@ def _capped(seed, glow=False):
 def test_capped_sensor_is_still_blank(seed, glow):
     report = inspect_frame(_capped(seed, glow), exposure_s=10.0)
     assert report and report["reason_code"] == "no_light_reaching_sensor"
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize("offset", [0, 3])
+def test_capped_sensor_with_bias_bands_is_still_blank(axis, offset):
+    data = np.random.default_rng(20261206).normal(100, 2.3, (1024, 1024)).astype(np.float32)
+    for start in (128, 512, 896):
+        band = slice(start + offset, start + offset + 8)
+        if axis == 0:
+            data[:, band] += 2.0   # column bias bands
+        else:
+            data[band, :] += 2.0   # row bias bands
+    report = inspect_frame(data, exposure_s=10.0)
+    assert report and report["reason_code"] == "no_light_reaching_sensor"
