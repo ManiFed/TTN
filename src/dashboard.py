@@ -6208,6 +6208,106 @@ def _slew_failed_response(exc: Exception):
     return jsonify({"error": message}), 500
 
 
+def _monitor_slew_residual(commanded_ra_h: float, commanded_dec_deg: float,
+                           *, timeout_s: float = 90.0, slew_gen: int = None,
+                           telescope=None, command_record=None) -> None:
+    """Log the mount-reported residual after an equatorial goto settles.
+
+    This is diagnostic against the mount's own RA/Dec readback. It does not
+    establish physical sky position; use plate-solve centering for that.
+    """
+    telescope = _tel if telescope is None else telescope
+    if telescope is None:
+        return
+    started_at = time.monotonic()
+    deadline = started_at + timeout_s
+    startup_deadline = started_at + 5.0
+    # Require observed motion before interpreting idle reads as completion.
+    # Some async drivers take a few seconds to report Slewing=True.
+    slew_seen = False
+    idle_reads = 0
+
+    def _superseded() -> bool:
+        if telescope is not _tel or (slew_gen is not None and slew_gen != _slew_gen):
+            return True
+        if command_record is not None:
+            # A nudge or any other commanded move replaces the record without
+            # advancing the slew generation; its endpoint is not ours.
+            with _state_lock:
+                if _state.get("last_commanded_slew") is not command_record:
+                    return True
+        return False
+
+    while time.monotonic() < deadline:
+        if _superseded():
+            return
+        try:
+            # Validate raw Slewing before Telescope.is_slewing() coerces values.
+            raw_slewing = telescope._c._get("slewing")
+            if type(raw_slewing) is not bool:
+                logger.warning("Slew residual unavailable: mount returned an invalid Slewing value")
+                return
+            slewing = raw_slewing
+            if slewing:
+                slew_seen = True
+                idle_reads = 0
+            else:
+                if not slew_seen:
+                    # Don't treat pre-motion idle reads as completion.
+                    if time.monotonic() >= startup_deadline:
+                        logger.warning(
+                            "Slew residual unavailable: mount never reported motion after slew command"
+                        )
+                        return
+                else:
+                    idle_reads += 1
+                    if idle_reads >= 2:
+                        if _superseded():
+                            return
+                        actual_ra_h = float(telescope.ra())
+                        actual_dec_deg = float(telescope.dec())
+                        if _superseded():
+                            return
+                        if not (math.isfinite(actual_ra_h) and math.isfinite(actual_dec_deg)
+                                and 0.0 <= actual_ra_h <= 24.0
+                                and -90.0 <= actual_dec_deg <= 90.0):
+                            logger.warning(
+                                "Slew residual unavailable: mount returned an invalid "
+                                "position readback (RA=%r h, Dec=%r°)",
+                                actual_ra_h, actual_dec_deg,
+                            )
+                            return
+                        from alpaca.platesolve import angular_separation_arcmin
+                        residual_arcmin = angular_separation_arcmin(
+                            actual_ra_h * 15.0, actual_dec_deg,
+                            commanded_ra_h * 15.0, commanded_dec_deg,
+                        )
+                        residual_ra_h = (actual_ra_h - commanded_ra_h + 12.0) % 24.0 - 12.0
+                        residual_dec_deg = actual_dec_deg - commanded_dec_deg
+                        level = logging.WARNING if residual_arcmin > 10.0 else logging.INFO
+                        logger.log(
+                            level,
+                            "Slew settled: mount-reported RA=%.6fh Dec=%+.6f°; "
+                            "residual ΔRA=%+.6fh ΔDec=%+.6f° (%.2f′)%s",
+                            actual_ra_h, actual_dec_deg, residual_ra_h,
+                            residual_dec_deg, residual_arcmin,
+                            " — plate solve required to confirm physical pointing"
+                            if residual_arcmin > 10.0 else "",
+                        )
+                        return
+        except Exception as exc:
+            if _superseded():
+                return
+            logger.warning("Slew residual unavailable: %s", exc)
+            return
+        time.sleep(0.5)
+    if not _superseded():
+        logger.warning(
+            "Slew residual unavailable: mount did not report a stable settled "
+            "position within %.0fs", timeout_s,
+        )
+
+
 @app.route("/api/slew", methods=["POST"])
 def api_slew():
     if _tel is None:
@@ -6335,7 +6435,24 @@ def api_slew():
                 _sync_mount_site_time("slew")
                 _tel.begin_slew(ra, dec)
                 _remember_commanded_slew(ra, dec, label="api_slew")
-            _mark_slew_started()
+                # Capture ownership while still holding the device lock, so a
+                # nudge cannot slip in and hand its record to this monitor.
+                _mark_slew_started()
+                slew_gen = _slew_gen
+                telescope = _tel
+                with _state_lock:
+                    command_record = _state.get("last_commanded_slew")
+            try:
+                threading.Thread(
+                    target=_monitor_slew_residual, args=(ra, dec),
+                    kwargs={"slew_gen": slew_gen, "telescope": telescope,
+                            "command_record": command_record},
+                    name="slew-residual-monitor", daemon=True,
+                ).start()
+            except Exception as mon_exc:
+                # The mount already accepted the slew; a diagnostic that cannot
+                # start must not turn that into a reported failure.
+                logger.warning("Slew residual monitoring unavailable: %s", mon_exc)
         except Exception as exc:
             if (busy := _slew_busy_response(exc)) is not None:
                 return busy
