@@ -3084,13 +3084,17 @@ def _run_autofocus_bg(
         if run_id is None:
             run_id = int(_focus_state.get("run_id") or 0) + 1
             _focus_state["run_id"] = run_id
+            _focus_state["running"] = False  # initialised just below
         elif _focus_state.get("run_id") != run_id:
             return
-        _focus_state.update({
-            "focuser_restored": None,
-            "running": True, "cancelled": False, "samples": [],
-            "current": 0, "total": 0, "result": None, "error": None,
-        })
+        else:
+            run_id = run_id  # admission already initialised this run's state
+        if _focus_state.get("run_id") == run_id and not _focus_state.get("running"):
+            _focus_state.update({
+                "focuser_restored": None,
+                "running": True, "cancelled": False, "samples": [],
+                "current": 0, "total": 0, "result": None, "error": None,
+            })
 
     def _owns() -> bool:
         return _focus_state.get("run_id") == run_id
@@ -7339,8 +7343,15 @@ def api_autofocus_start():
         if _focus_state["running"]:
             return jsonify({"error": "Autofocus already running"}), 409
         run_id = int(_focus_state.get("run_id") or 0) + 1
-        _focus_state["run_id"] = run_id
-        _focus_state["running"] = True
+        # Initialise all per-run state here, at admission, so a cancel that
+        # arrives before the worker starts is kept for this run.
+        _focus_state.update({
+            "run_id": run_id, "running": True, "cancelled": False,
+            "samples": [], "current": 0, "total": 0, "result": None,
+            "error": None, "focuser_restored": None,
+        })
+    with _state_lock:
+        _state["focuser"]["autofocus_running"] = True
     t = threading.Thread(
         target=_run_autofocus_bg,
         args=(exposure_s, step_size, steps_per_side, settle_s, samples, min_pos, max_pos),
@@ -7352,8 +7363,12 @@ def api_autofocus_start():
         t.start()
     except Exception:
         with _focus_lock:
-            if _focus_state.get("run_id") == run_id:
+            owner = _focus_state.get("run_id") == run_id
+            if owner:
                 _focus_state["running"] = False
+        if owner:
+            with _state_lock:
+                _state["focuser"]["autofocus_running"] = False
         raise
     logger.info(
         "Autofocus started (exp=%.1fs step=%d ±%d settle=%.1fs samples=%d)",
