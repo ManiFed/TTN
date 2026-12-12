@@ -89,8 +89,10 @@ class EndpointTest(_Base):
         self.assertFalse(body["submitted"])
         self.assertEqual(body["observer_code"], "SMZA")
         self.assertEqual(body["submission"]["status"], "dry_run")
-        text = Path(body["submission"]["file_path"]).read_text()
-        self.assertIn("/previews/", body["submission"]["file_path"])
+        text = body["file_text"]
+        self.assertTrue(body["submission"]["file_saved"])
+        self.assertTrue(body["submission"]["audit_dir"].endswith("previews"))
+        self.assertTrue(any((Path(self.cfg["aavso"]["audit_dir"]) / "previews").rglob("*.txt")))
         self.assertIn("#OBSCODE=SMZA", text)
         self.assertIn("W And", text)
         # A preview must not look like a real submission to the status tool.
@@ -202,7 +204,36 @@ class EndpointTest(_Base):
 
     def test_bad_bjd_is_a_400(self):
         self._add(_measurement())
-        self.assertEqual(self._post(bjd="nope").status_code, 400)
+        for bad in ("nope", "nan", "inf", "-inf"):
+            self.assertEqual(self._post(bjd=bad).status_code, 400, bad)
+
+    def test_dry_run_switched_on_while_waiting_for_the_lock_still_wins(self):
+        import threading
+        self._add(_measurement("SS Cyg", bjd=2461385.60), _measurement())
+        started, release = threading.Event(), threading.Event()
+
+        def slow(m, cfg):
+            started.set()
+            release.wait(5)
+            return {"status": "accepted", "accepted": 1, "rejected": 0, "file_path": "f",
+                    "response_path": None, "record_path": None, "message": "ok"}
+
+        out = {}
+        with patch.object(dash, "_aavso_submit", side_effect=slow) as sub:
+            auto = threading.Thread(target=dash._maybe_aavso_submit,
+                                    args=(_measurement("SS Cyg", bjd=2461385.60), self.cfg))
+            auto.start()
+            self.assertTrue(started.wait(5))
+            manual = threading.Thread(target=lambda: out.update(
+                r=self._post(target_name="W And", dry_run=False, confirm=True)))
+            manual.start()
+            manual.join(0.3)
+            self.cfg["aavso"]["dry_run"] = True      # operator flips it mid-wait
+            release.set()
+            auto.join(5)
+            manual.join(5)
+        self.assertEqual(sub.call_count, 1)          # only the automatic one posted
+        self.assertEqual(out["r"].status_code, 409)
 
     def test_string_booleans_do_not_enable_a_real_send(self):
         self._add(_measurement())

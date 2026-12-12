@@ -292,7 +292,7 @@ _state_lock = threading.Lock()
 _RECENT_RESULTS_MAX = 10
 # Serialises the duplicate check, WebObs POST and acceptance record so the
 # automatic worker and a manual submit can never both post the same point.
-_aavso_submit_lock = threading.Lock()
+_aavso_submit_lock = threading.RLock()
 
 # Bounded queue for photometry jobs.  A single worker thread drains this queue
 # so rapid captures don't race each other and multi-frame sequences don't lose
@@ -7663,43 +7663,61 @@ def _aavso_candidate_summary(m: dict) -> dict:
 
 _AAVSO_STATUS_MESSAGES = {
     "accepted": "accepted by AAVSO WebObs",
-    "rejected": "rejected by AAVSO WebObs; see the response file",
+    "rejected": "rejected by AAVSO WebObs; see the response file in the audit directory",
     "dry_run":  "dry_run: file saved, no POST",
     "audit":    "cloud owns submission; node saved audit file only",
     "skipped":  "skipped; see NodeAgent log",
     "error":    "AAVSO submission failed; see NodeAgent log",
 }
+_AAVSO_SKIP_MESSAGES = (
+    ("quality=poor", "quality=poor, submission skipped"),
+    ("duplicate suppressed",
+     "duplicate suppressed: this target was already submitted within "
+     "aavso.min_submit_interval_hours"),
+    ("credentials not configured", "credentials not configured"),
+)
 
 
-def _aavso_public_result(sub: dict) -> dict:
-    """The submit() result, with a fixed message per status.
+def _aavso_public_result(sub: dict, audit_dir: str = "") -> dict:
+    """What an API caller sees of a submit() result.
 
-    submit() messages can embed exception text from the network or filesystem;
-    that detail stays in the NodeAgent log and is not echoed to API callers.
+    submit() messages can embed exception text from the network or filesystem.
+    That detail stays in the NodeAgent log; callers get a fixed message per
+    status and booleans, never strings built from the result dict.
     """
-    status = str(sub.get("status") or "error")
-    message = _AAVSO_STATUS_MESSAGES.get(status, _AAVSO_STATUS_MESSAGES["error"])
-    raw = str(sub.get("message") or "")
+    raw_status = str(sub.get("status") or "error")
+    status = raw_status if raw_status in _AAVSO_STATUS_MESSAGES else "error"
+    message = _AAVSO_STATUS_MESSAGES[status]
     if status == "skipped":
-        for prefix, text in (
-            ("quality=poor", "quality=poor, submission skipped"),
-            ("duplicate suppressed", raw),
-            ("credentials not configured", "credentials not configured"),
-        ):
+        raw = str(sub.get("message") or "")
+        for prefix, text in _AAVSO_SKIP_MESSAGES:
             if raw.startswith(prefix):
-                message = text if prefix != "duplicate suppressed" else (
-                    "duplicate suppressed: this target was submitted within "
-                    "aavso.min_submit_interval_hours")
+                message = text
                 break
     return {
         "status": status,
-        "accepted": int(sub.get("accepted") or 0),
-        "rejected": int(sub.get("rejected") or 0),
-        "file_path": sub.get("file_path"),
-        "response_path": sub.get("response_path"),
-        "record_path": sub.get("record_path"),
+        "accepted": 1 if status == "accepted" else 0,
+        "rejected": 1 if status == "rejected" else 0,
+        "file_saved": sub.get("file_path") is not None,
+        "audit_dir": audit_dir or None,
         "message": message,
     }
+
+
+def _read_preview_text(sub: dict, audit_dir: str) -> Optional[str]:
+    """The Extended-format file a preview saved, only if it is in audit_dir."""
+    path = sub.get("file_path")
+    if not path:
+        return None
+    try:
+        real = os.path.realpath(str(path))
+        root = os.path.realpath(audit_dir)
+        if not real.startswith(root + os.sep):
+            return None
+        with open(real, encoding="utf-8") as fh:
+            return fh.read(20000)
+    except OSError:
+        return None
 
 
 def _pick_aavso_measurement(recent: list, target: str, bjd: Optional[float]) -> Optional[dict]:
@@ -7744,8 +7762,10 @@ def api_aavso_submit():
     bjd_raw = data.get("bjd")
     try:
         bjd = float(bjd_raw) if bjd_raw not in (None, "", 0, 0.0) else None
+        if bjd is not None and not math.isfinite(bjd):
+            raise ValueError("bjd must be finite")
     except (TypeError, ValueError):
-        return jsonify({"ok": False, "error": "bjd must be a number"}), 400
+        return jsonify({"ok": False, "error": "bjd must be a finite number"}), 400
     dry_arg = data.get("dry_run", True)
     if isinstance(dry_arg, str):
         dry_arg = dry_arg.strip().lower() not in ("0", "false", "no", "off")
@@ -7789,7 +7809,8 @@ def api_aavso_submit():
             "dry_run": True, "submitted": False,
             "observer_code": observer_code,
             "measurement": _aavso_candidate_summary(measurement),
-            "submission": _aavso_public_result(sub),
+            "submission": _aavso_public_result(sub, preview_cfg["aavso"]["audit_dir"]),
+            "file_text": _read_preview_text(sub, preview_cfg["aavso"]["audit_dir"]),
         })
 
     # ── real submission: every gate must hold ──
@@ -7806,23 +7827,28 @@ def api_aavso_submit():
                      "only be previewed, never submitted",
             "problems": ["rehearsal frame (local files only)"],
         }), 409
-    pf = _aavso_preflight(cfg, cloud_connected=_cloud is not None)
-    if not pf.get("ok") or pf.get("dry_run"):
-        return jsonify({
-            "ok": False, "submitted": False, "observer_code": observer_code,
-            "error": pf.get("message") or "AAVSO preflight failed",
-            "problems": pf.get("problems") or ["aavso.dry_run: true"],
-        }), 409
-    if not pf.get("submit_from_node"):
-        return jsonify({
-            "ok": False, "submitted": False, "observer_code": observer_code,
-            "error": "the cloud owns AAVSO submission for this node "
-                     "(aavso.submit_from_node is false); nothing was posted",
-            "problems": ["aavso.submit_from_node: false"],
-        }), 409
-    sub = _maybe_aavso_submit(measurement, cfg)
-    with _state_lock:
-        _state["aavso"]["last_submission"] = sub
+    # Gates are checked under the same lock as the POST, against a freshly
+    # loaded config, so a dry_run switched on while this waited behind an
+    # automatic submission still wins.
+    with _aavso_submit_lock:
+        cfg = _load_config()
+        pf = _aavso_preflight(cfg, cloud_connected=_cloud is not None)
+        if not pf.get("ok") or pf.get("dry_run"):
+            return jsonify({
+                "ok": False, "submitted": False, "observer_code": observer_code,
+                "error": pf.get("message") or "AAVSO preflight failed",
+                "problems": pf.get("problems") or ["aavso.dry_run: true"],
+            }), 409
+        if not pf.get("submit_from_node"):
+            return jsonify({
+                "ok": False, "submitted": False, "observer_code": observer_code,
+                "error": "the cloud owns AAVSO submission for this node "
+                         "(aavso.submit_from_node is false); nothing was posted",
+                "problems": ["aavso.submit_from_node: false"],
+            }), 409
+        sub = _maybe_aavso_submit(measurement, cfg)
+        with _state_lock:
+            _state["aavso"]["last_submission"] = sub
     logger.info("Manual AAVSO submission: %s status=%s accepted=%d rejected=%d — %s",
                 measurement.get("target_name"), sub["status"], sub["accepted"],
                 sub["rejected"], sub["message"])
