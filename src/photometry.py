@@ -1974,77 +1974,89 @@ def _run_astap_on(fits_path: str, ra_deg: float, dec_deg: float,
 _BLIND_SOLVE_RADIUS = 180.0
 # Fewer stars than this and a blind search is unlikely to find the field.
 _BLIND_SOLVE_MIN_STARS = 30
-# Median star elongation (major/minor axis) above which stars are trailed.
-_TRAILED_ELONGATION = 1.6
+# Star elongation (long over short axis of the frame's light) above which stars are trailed.
+_TRAILED_ELONGATION = 1.5
+#: Half-width in pixels of the autocorrelation window the shape is read from.
+#: A 90 px trail still shows as a long ridge inside it.
+_ELONGATION_WINDOW_PX = 40
+#: The ridge is the part of the autocorrelation above this fraction of its
+#: zero-lag value. Lower keeps a long faint trail joined to the centre.
+_ELONGATION_RIDGE_FRACTION = 0.1
 
 
 def _median_star_elongation(fits_path: str) -> Optional[float]:
-    """Median major/minor axis ratio of the brightest stars, or None.
+    """How stretched the stars in a frame are, or None if it can't tell.
 
     Round stars give about 1.0; a mount that is not tracking smears them
-    into lines that ASTAP's star matching cannot use (#262, #261).
+    into lines that ASTAP's star matching cannot use (#262, #261). A trail
+    of 6 px reads about 1.7 and a 40 px one about 8.
+
+    The shape is read from the autocorrelation of the frame's light, so
+    every star counts, faint trails included. Measuring the brightest local
+    peaks one by one did not work on a Seestar: its brightest single pixels
+    are hot pixels, and their shape is noise, so still frames read as
+    trailed and long faint trails had no peak at all.
     """
     try:
+        from scipy import ndimage
+
         data = np.asarray(fits.getdata(fits_path, ignore_missing_simple=True),
-                          dtype=float)
+                          dtype=np.float32)
         while data.ndim > 2:
             data = data[0]
-        if data.ndim != 2 or min(data.shape) < 40:
+        half = _ELONGATION_WINDOW_PX
+        if data.ndim != 2 or min(data.shape) < 4 * half:
             return None
-        median = float(np.median(data))
+        # A 3x3 median removes hot pixels and cosmic rays and keeps stars.
+        data = ndimage.median_filter(data, size=3)
+        # Coarse background (sky glow, gradients) from an 8x subsample.
+        bg = ndimage.median_filter(data[::8, ::8], size=9, mode="nearest")
+        bg = ndimage.zoom(bg, 8, order=1)
+        sub = data - bg[:data.shape[0], :data.shape[1]]
         # Robust noise from the median absolute deviation: trails would
         # inflate a plain standard deviation.
-        std = 1.4826 * float(np.median(np.abs(data - median)))
+        std = 1.4826 * float(np.median(np.abs(sub - np.median(sub))))
         if not std > 0:
             return None
-        sub = data - median
-        # Local maxima well above the noise. A peak detector, not a PSF
-        # fitter: a star finder tuned for round stars rejects the trailed
-        # ones this is meant to catch.
-        r = 10
-        core = sub[1:-1, 1:-1]
-        peak = core > 10.0 * std
-        for dy in (-1, 0, 1):
-            for dx in (-1, 0, 1):
-                if dy or dx:
-                    peak &= core >= sub[1 + dy:sub.shape[0] - 1 + dy,
-                                        1 + dx:sub.shape[1] - 1 + dx]
-        ys, xs = np.nonzero(peak)
-        ys, xs = ys + 1, xs + 1
-        order = np.argsort(sub[ys, xs])[::-1]
-        h, w = sub.shape
-        taken = []
-        ratios = []
-        yy, xx = np.mgrid[-r:r + 1, -r:r + 1]
-        for k in order:
-            if len(ratios) >= 25:
-                break
-            iy, ix = int(ys[k]), int(xs[k])
-            if not (r <= ix < w - r and r <= iy < h - r):
-                continue
-            if any(abs(iy - ty) <= 2 * r and abs(ix - tx) <= 2 * r
-                   for ty, tx in taken):
-                continue
-            taken.append((iy, ix))
-            cut = sub[iy - r:iy + r + 1, ix - r:ix + r + 1]
-            cut = np.where(cut > 3.0 * std, cut, 0.0)
-            tot = float(cut.sum())
-            if tot <= 0:
-                continue
-            mx = float((cut * xx).sum() / tot)
-            my = float((cut * yy).sum() / tot)
-            sxx = float((cut * (xx - mx) ** 2).sum() / tot)
-            syy = float((cut * (yy - my) ** 2).sum() / tot)
-            sxy = float((cut * (xx - mx) * (yy - my)).sum() / tot)
-            half_tr = (sxx + syy) / 2.0
-            root = math.sqrt(max(((sxx - syy) / 2.0) ** 2 + sxy ** 2, 0.0))
-            lmax, lmin = half_tr + root, half_tr - root
-            if lmin <= 0:
-                continue
-            ratios.append(math.sqrt(lmax / lmin))
-        if len(ratios) < 3:
+        lit = sub > 3.0 * std
+        # Light comes in groups of pixels that rise well above the noise;
+        # noise spikes above 3 sigma don't, and on a frame with no light
+        # they are all there is.
+        labels, n = ndimage.label(lit, structure=np.ones((3, 3)))
+        if n == 0:
             return None
-        return float(np.median(ratios))
+        sizes = np.bincount(labels.ravel())
+        peaks = np.zeros(n + 1)
+        peaks[1:] = ndimage.maximum(sub, labels, index=np.arange(1, n + 1))
+        keep = (sizes >= 4) & (peaks > 5.0 * std)
+        keep[0] = False
+        lit = keep[labels]
+        if np.count_nonzero(lit) < 50:
+            return None
+        light = np.where(lit, sub, 0.0)
+        # One bright star must not stand in for the whole field.
+        light = np.clip(light, 0.0, 50.0 * std)
+        spec = np.fft.rfft2(light)
+        ac = np.fft.fftshift(np.fft.irfft2(spec * np.conj(spec), s=light.shape))
+        cy, cx = ac.shape[0] // 2, ac.shape[1] // 2
+        win = ac[cy - half:cy + half + 1, cx - half:cx + half + 1]
+        win = win - float(np.median(win[[0, -1], :]))
+        centre = float(win[half, half])
+        if not centre > 0:
+            return None
+        labels, _ = ndimage.label(win > _ELONGATION_RIDGE_FRACTION * centre)
+        ridge = np.where(labels == labels[half, half], win, 0.0)
+        tot = float(ridge.sum())
+        yy, xx = np.mgrid[-half:half + 1, -half:half + 1]
+        sxx = float((ridge * xx ** 2).sum() / tot)
+        syy = float((ridge * yy ** 2).sum() / tot)
+        sxy = float((ridge * xx * yy).sum() / tot)
+        half_tr = (sxx + syy) / 2.0
+        root = math.sqrt(max(((sxx - syy) / 2.0) ** 2 + sxy ** 2, 0.0))
+        lmax, lmin = half_tr + root, half_tr - root
+        if lmin <= 0:
+            return None
+        return float(math.sqrt(lmax / lmin))
     except Exception as exc:
         logger.debug("Star elongation for solve diagnostics failed: %s", exc)
         return None

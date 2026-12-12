@@ -93,7 +93,7 @@ class TrailingCheckTest(unittest.TestCase):
     def setUp(self):
         import tempfile
         self.tmp = tempfile.TemporaryDirectory()
-        dash._trail_last_event_mono = 0.0
+        dash._trail_last_event_mono = None
         with dash._state_lock:
             self._saved = (dash._state["telescope"].get("tracking"),
                            dash._state["telescope"].get("trailing"),
@@ -150,7 +150,7 @@ class TrackingSampledAtCaptureTest(unittest.TestCase):
     def setUp(self):
         import tempfile
         self.tmp = tempfile.TemporaryDirectory()
-        dash._trail_last_event_mono = 0.0
+        dash._trail_last_event_mono = None
         with dash._frame_tracking_lock:
             dash._frame_tracking_at_capture.clear()
         with dash._state_lock:
