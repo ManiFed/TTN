@@ -285,6 +285,31 @@ class AgentClient:
         cause, which is the mistake this whole report exists to avoid.
         """
         self._drop_session()
+        # The whole diagnostic (connect, headers, body) runs on a worker with
+        # a hard wall-clock deadline: a trickling body or an unexpected error
+        # inside Requests must never hold or suppress the command's report.
+        outcome: dict = {}
+
+        def run() -> None:
+            try:
+                outcome["value"] = self._probe_once()
+            except Exception as exc:  # noqa: BLE001 -- diagnostic only
+                outcome["value"] = (f"the status read itself failed "
+                                    f"({type(exc).__name__})")
+
+        worker = threading.Thread(target=run, daemon=True,
+                                  name="mcp-status-probe")
+        worker.start()
+        worker.join(self.PROBE_TIMEOUT_S + 0.5)
+        if worker.is_alive():
+            # Abandon the stuck read: close its pool and start a clean one so
+            # later calls do not share it.
+            self._drop_session()
+            return f"no complete answer within {self.PROBE_TIMEOUT_S:.0f}s"
+        return outcome.get("value", "the status read returned nothing")
+
+    def _probe_once(self) -> str | None:
+        """One status read on the current (fresh) pool; see _probe."""
         deadline = time.monotonic() + self.PROBE_TIMEOUT_S
         try:
             # The fresh pool from _drop_session, but with CLIENT_HEADER
@@ -418,7 +443,7 @@ def _decode(resp, peer: str = "The server") -> Any:
     text = resp.text or ""
     try:
         payload = json.loads(text) if text.strip() else {}
-    except ValueError:
+    except (ValueError, RecursionError):
         if 200 <= resp.status_code < 300:
             raise ApiError(resp.status_code, "Unexpected response from server.")
         payload = {}

@@ -256,9 +256,6 @@ class RefusalTest(_ScriptedClient):
         self.assertIn("HTTP 500", exc.message)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class ProbeHardeningTest(_ScriptedClient):
     def test_deeply_nested_probe_body_still_reports(self):
@@ -271,3 +268,37 @@ class ProbeHardeningTest(_ScriptedClient):
         agent = self.make([refused()], [_Response(302, "")])
         self.failed(agent, lambda a: a.get("/api/safety"))
         self.assertIs(self.sessions[1].get_kwargs.get("allow_redirects"), False)
+
+
+class ProbeDeadlineTest(_ScriptedClient):
+    def test_a_deeply_nested_image_refusal_stays_an_api_error(self):
+        deep = "[" * 3000 + "]" * 3000
+        agent = self.make([_Response(502, deep, content=deep.encode())])
+        exc = self.failed(agent, lambda a: a.get_bytes("/api/stacked/preview"))
+        self.assertEqual(exc.status, 502)
+
+    def test_a_probe_that_hangs_does_not_hold_the_report(self):
+        import time as _time
+        agent = self.make([refused()], [], [])
+        agent.PROBE_TIMEOUT_S = 0.2
+        agent._probe_once = lambda: _time.sleep(3)
+        t0 = _time.monotonic()
+        exc = self.failed(agent, lambda a: a.get("/api/safety"))
+        self.assertLess(_time.monotonic() - t0, 2.0)
+        self.assertIn("no complete answer", exc.message)
+        self.assertIn("may still have arrived", exc.message)
+
+    def test_an_unexpected_probe_error_still_reports(self):
+        agent = self.make([refused()], [])
+
+        def boom():
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad Location")
+
+        agent._probe_once = boom
+        exc = self.failed(agent, lambda a: a.get("/api/safety"))
+        self.assertIn("UnicodeDecodeError", exc.message)
+        self.assertIn("may still have arrived", exc.message)
+
+
+if __name__ == "__main__":
+    unittest.main()
