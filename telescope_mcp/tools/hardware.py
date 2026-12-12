@@ -646,6 +646,25 @@ def register(server, agent: AgentClient) -> None:
         return agent.get("/api/schedule/status")
 
     @server.tool()
+    def node_rearm(reason: str = "") -> dict:
+        """Clear this node's stand-down latch for directed work.
+
+        Use when a slew is refused with "Stood down" and the refusal says what
+        armed it. This starts no schedule and does not accept tonight: cloud
+        plans still wait for tonight to be accepted, and the node's
+        ``cloud.auto_run_plans`` setting is left as it is. Needs no cloud
+        sign-in. Stand down again with stand_down if needed.
+        """
+        require_non_production("re-arm the node after a stand-down")
+        body: dict = {"reason": (reason or "re-armed from MCP for directed work")[:200]}
+        return agent.post("/api/standdown/rearm", body)
+
+    @server.tool()
+    def node_standdown_status() -> dict:
+        """Whether the node is stood down, by what, and whether tonight is observing."""
+        return agent.get("/api/standdown")
+
+    @server.tool()
     def node_schedule_abort() -> dict:
         """Abort the running schedule. Always allowed — this stops activity."""
         return agent.delete("/api/schedule/abort")
