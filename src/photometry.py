@@ -1994,20 +1994,205 @@ def _run_astap_on(fits_path: str, ra_deg: float, dec_deg: float,
         if len(tried) > 1:
             logger.warning("ASTAP found no solution — retrying with -r %g -fov %s",
                            tried[1][0], "auto" if tried[1][1] == 0.0 else "default")
-            result, _ = attempt(*tried[1])
+            result, no_solution = attempt(*tried[1])
     if result.ok:
         return result
 
     stars = _count_stars(fits_path)
+    elongation = _median_star_elongation(fits_path) if stars else None
+    # Issue #262: a mount several degrees off (wrong clock or site, #261)
+    # puts the true field outside a 10-30 degree hint, and the frame fails
+    # however many stars it has. When ASTAP ran, found nothing, and the frame
+    # has plenty of round stars, search the whole sky once before giving up.
+    blind_tried = False
+    if (no_solution and stars is not None and stars >= _BLIND_SOLVE_MIN_STARS
+            and (elongation is None or elongation < _TRAILED_ELONGATION)
+            and max(r for r, _f in tried) < _BLIND_SOLVE_RADIUS):
+        blind_tried = True
+        tried.append((_BLIND_SOLVE_RADIUS, fov_deg))
+        logger.warning("ASTAP found no solution near the pointing hint with %d "
+                       "stars — trying a blind solve (-r %g)",
+                       stars, _BLIND_SOLVE_RADIUS)
+        result, _ = attempt(*tried[-1])
+        if result.ok:
+            off = _solved_offset_from_hint(fits_path, ra_deg, dec_deg)
+            note = ("solved without the pointing hint"
+                    + (f": the field is {off:.1f}° from where the mount said "
+                       "it was pointing" if off is not None else ""))
+            logger.warning("ASTAP: %s", note)
+            return AstapResult(True, note)
     attempts = ", ".join(
         f"-r {r:g} -fov {'default' if f is None else 'auto' if f == 0 else f'{f:.3f}'}"
         for r, f in tried)
     context = (f"stars={'unknown' if stars is None else stars}, "
                f"db={'+'.join(f.upper() for f in families) or 'not detected'}, "
                f"tried {attempts}")
-    message = f"{result.message} [{context}]" + (f" {warning}" if warning else "")
+    if elongation is not None:
+        context += f", elongation={elongation:.2f}"
+    cause = _likely_solve_failure_cause(
+        result.message, stars, elongation, bool(warning), blind_tried)
+    message = (f"{result.message} [{context}]"
+               + (f" {warning}" if warning else "")
+               + (f" Likely cause: {cause}." if cause else ""))
     logger.error("Plate solve failed: %s", message)
     return AstapResult(False, message)
+
+
+# A whole-sky search, tried once when the hinted solve finds nothing (#262).
+_BLIND_SOLVE_RADIUS = 180.0
+# Fewer stars than this and a blind search is unlikely to find the field.
+_BLIND_SOLVE_MIN_STARS = 30
+# Median star elongation (major/minor axis) above which stars are trailed.
+_TRAILED_ELONGATION = 1.6
+
+
+def _isolate_peak_component(cut: np.ndarray, floor: float,
+                            r: int) -> Optional[np.ndarray]:
+    """The star at the centre of a square cutout, with neighbours masked out.
+
+    Pixels count when they are above floor and above a fifth of the peak,
+    so the wings of a bright star do not join it to a neighbour. Only the
+    component connected to the centre peak is kept. None when that
+    component reaches the cutout edge: it is blended with something and
+    its shape says nothing about tracking (#262).
+    """
+    keep = cut > max(floor, 0.2 * float(cut[r, r]))
+    if not keep[r, r]:
+        return None
+    comp = np.zeros_like(keep)
+    comp[r, r] = True
+    while True:
+        grown = comp.copy()
+        grown[1:, :] |= comp[:-1, :]
+        grown[:-1, :] |= comp[1:, :]
+        grown[:, 1:] |= comp[:, :-1]
+        grown[:, :-1] |= comp[:, 1:]
+        grown &= keep
+        if np.array_equal(grown, comp):
+            break
+        comp = grown
+    if comp[0, :].any() or comp[-1, :].any() or comp[:, 0].any() or comp[:, -1].any():
+        return None
+    return np.where(comp, cut, 0.0)
+
+
+def _median_star_elongation(fits_path: str) -> Optional[float]:
+    """Median major/minor axis ratio of the brightest stars, or None.
+
+    Round stars give about 1.0; a mount that is not tracking smears them
+    into lines that ASTAP's star matching cannot use (#262, #261).
+    """
+    try:
+        data = np.asarray(fits.getdata(fits_path, ignore_missing_simple=True),
+                          dtype=float)
+        while data.ndim > 2:
+            data = data[0]
+        if data.ndim != 2 or min(data.shape) < 40:
+            return None
+        median = float(np.median(data))
+        # Robust noise from the median absolute deviation: trails would
+        # inflate a plain standard deviation.
+        std = 1.4826 * float(np.median(np.abs(data - median)))
+        if not std > 0:
+            return None
+        sub = data - median
+        # Local maxima well above the noise. A peak detector, not a PSF
+        # fitter: a star finder tuned for round stars rejects the trailed
+        # ones this is meant to catch.
+        r = 10
+        core = sub[1:-1, 1:-1]
+        peak = core > 10.0 * std
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dy or dx:
+                    peak &= core >= sub[1 + dy:sub.shape[0] - 1 + dy,
+                                        1 + dx:sub.shape[1] - 1 + dx]
+        ys, xs = np.nonzero(peak)
+        ys, xs = ys + 1, xs + 1
+        order = np.argsort(sub[ys, xs])[::-1]
+        h, w = sub.shape
+        taken = []
+        ratios = []
+        yy, xx = np.mgrid[-r:r + 1, -r:r + 1]
+        for k in order:
+            if len(ratios) >= 25:
+                break
+            iy, ix = int(ys[k]), int(xs[k])
+            if not (r <= ix < w - r and r <= iy < h - r):
+                continue
+            if any(abs(iy - ty) <= 2 * r and abs(ix - tx) <= 2 * r
+                   for ty, tx in taken):
+                continue
+            taken.append((iy, ix))
+            cut = sub[iy - r:iy + r + 1, ix - r:ix + r + 1]
+            # Keep only this star: the pixels connected to its peak above a
+            # cut that rises with its brightness, so a neighbour inside the
+            # window (or its wings bridging the gap) is not averaged in.
+            cut = _isolate_peak_component(cut, 3.0 * std, r)
+            if cut is None:
+                continue
+            tot = float(cut.sum())
+            if tot <= 0:
+                continue
+            mx = float((cut * xx).sum() / tot)
+            my = float((cut * yy).sum() / tot)
+            sxx = float((cut * (xx - mx) ** 2).sum() / tot)
+            syy = float((cut * (yy - my) ** 2).sum() / tot)
+            sxy = float((cut * (xx - mx) * (yy - my)).sum() / tot)
+            half_tr = (sxx + syy) / 2.0
+            root = math.sqrt(max(((sxx - syy) / 2.0) ** 2 + sxy ** 2, 0.0))
+            lmax, lmin = half_tr + root, half_tr - root
+            if lmin <= 0:
+                continue
+            ratios.append(math.sqrt(lmax / lmin))
+        if len(ratios) < 3:
+            return None
+        return float(np.median(ratios))
+    except Exception as exc:
+        logger.debug("Star elongation for solve diagnostics failed: %s", exc)
+        return None
+
+
+def _solved_offset_from_hint(fits_path: str, ra_deg: float,
+                             dec_deg: float) -> Optional[float]:
+    """Degrees between the solved field centre and the pointing hint."""
+    try:
+        with fits.open(fits_path, memmap=False, ignore_missing_simple=True) as hdul:
+            hdr = hdul[0].header
+            ra0, dec0 = float(hdr["CRVAL1"]), float(hdr["CRVAL2"])
+        r1, d1, r2, d2 = map(math.radians, (ra0, dec0, ra_deg, dec_deg))
+        cos_sep = (math.sin(d1) * math.sin(d2)
+                   + math.cos(d1) * math.cos(d2) * math.cos(r1 - r2))
+        return math.degrees(math.acos(max(-1.0, min(1.0, cos_sep))))
+    except Exception:
+        return None
+
+
+def _likely_solve_failure_cause(message: Optional[str], stars: Optional[int],
+                                elongation: Optional[float],
+                                coverage_warned: bool,
+                                blind_tried: bool) -> Optional[str]:
+    """One plain reason a solve failed, from what the frame shows (#262)."""
+    text = str(message or "").lower()
+    if "timed out" in text or "access violation" in text or "not found at" in text:
+        return None  # the message already says what happened
+    if stars is not None and stars < 15:
+        return (f"only {stars} stars were detected, so the frame is too empty "
+                "to match: check for cloud, dew, a closed cover or focus")
+    if elongation is not None and elongation >= _TRAILED_ELONGATION:
+        return (f"the stars are trailed (median elongation {elongation:.1f}), "
+                "so the mount was not tracking: check tracking and the mount's "
+                "clock and site")
+    if coverage_warned:
+        return "the installed star database does not cover this field size"
+    if blind_tried:
+        return ("the frame has enough round stars but did not solve even "
+                "without the pointing hint, so the plate scale is likely "
+                "wrong: check photometry.pixel_scale for this camera")
+    if stars is not None and stars >= _BLIND_SOLVE_MIN_STARS:
+        return ("the frame has enough stars, so the pointing hint (the "
+                "mount's reported position) is likely wrong")
+    return None
 
 
 def _invoke_astap(fits_path: str, ra_deg: float, dec_deg: float,

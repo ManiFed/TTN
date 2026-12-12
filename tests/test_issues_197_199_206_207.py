@@ -24,9 +24,11 @@ def _astap(monkeypatch, codes, output="No solution found!"):
 
 
 def test_failure_retries_with_auto_fov_and_reports_context(monkeypatch):
-    calls = _astap(monkeypatch, [1, 1])
+    calls = _astap(monkeypatch, [1, 1, 1])
     result = photometry._run_astap("x.fits", 10, 20, "astap", 10, fov_deg=0.72)
-    assert [c[c.index("-fov") + 1] for c in calls] == ["0.7200", "0.0000"]
+    # Hinted solve, auto plate scale, then one blind whole-sky search (#262).
+    assert [c[c.index("-fov") + 1] for c in calls] == ["0.7200", "0.0000", "0.7200"]
+    assert [c[c.index("-r") + 1] for c in calls] == ["10", "10", "180"]
     for part in ("No solution found!", "stars=90", "db=D50", "-r 10", "-fov 0.720"):
         assert part in result.message
 
