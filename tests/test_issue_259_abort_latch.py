@@ -335,6 +335,19 @@ class InterruptGenerationTest(_Base):
             self.assertTrue(dash._dispatch_interrupt_batch([{"target": "A"}]))
         self.assertEqual(calls, [["A"], ["A"]])
 
+    def test_running_batch_is_not_counted_as_queued(self):
+        seen = {}
+
+        def _runner(items, source="manual", wait_for_dark=False):
+            seen["queued"] = dash.app.test_client().get(
+                "/api/schedule/status").get_json()["interrupts_queued"]
+            return None
+
+        with patch.object(dash, "_run_schedule_bg", side_effect=_runner):
+            self.assertTrue(dash._dispatch_interrupt_batch(
+                [{"target": "A"}, {"target": "B"}]))
+        self.assertEqual(seen.get("queued"), 0)
+
     def test_abort_and_rearm_after_dequeue_drops_the_old_item(self):
         dash._on_cloud_interrupt(dict(INTERRUPT, time_critical=False))
         item = dash._interrupt_queue.get_nowait()

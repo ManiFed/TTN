@@ -3477,6 +3477,10 @@ def _dispatch_interrupt_batch_locked(items: list, gen: int) -> bool:
         if not busy:
             logger.info("Interrupt dispatcher: running %d interrupt "
                         "observation(s)", len(items))
+            # The batch is no longer waiting once the runner has it; the
+            # schedule status shows it as the running schedule instead.
+            with _interrupt_dispatch_lock:
+                _interrupt_dispatch_waiting = 0
             outcome = _run_schedule_bg(items, source="interrupt",
                                        wait_for_dark=True)
             if outcome != "held":
@@ -3485,6 +3489,8 @@ def _dispatch_interrupt_batch_locked(items: list, gen: int) -> bool:
             # runner waited for darkness or a reconnect: keep the batch and
             # wait for it to finish rather than lose it (#259 review).
             busy = "directed work that started while the runner waited"
+            with _interrupt_dispatch_lock:
+                _interrupt_dispatch_waiting = len(items)
         if busy != waiting_on:
             logger.info("Interrupt dispatcher: %d item(s) waiting — %s",
                         len(items), busy)
