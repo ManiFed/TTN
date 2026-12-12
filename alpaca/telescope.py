@@ -25,6 +25,7 @@ _POSITION_RETRY_DELAYS_S = (0.25, 0.75)
 PARK_PARKED = "parked"
 PARK_TRACKING_STOPPED = "tracking_stopped"
 _TRACKING_STOP_VERIFY_TIMEOUT_S = 5.0
+_TRACKING_STOP_READ_TIMEOUT_S = 2.0
 
 
 def is_transient_position_error(exc: BaseException) -> bool:
@@ -320,6 +321,44 @@ class Telescope:
         self._c._put("moveaxis", Axis=axis, Rate=rate)
         logger.debug("MoveAxis axis=%d rate=%.4f deg/s", axis, rate)
 
+    def _confirm_tracking_stopped(
+        self, timeout: float = _TRACKING_STOP_VERIFY_TIMEOUT_S
+    ) -> None:
+        """Poll until the mount reports an explicit Boolean tracking=false.
+
+        The whole check is bounded by *timeout*: each GET is given only the
+        time left in the budget (capped at _TRACKING_STOP_READ_TIMEOUT_S),
+        and a reading that arrives after the deadline is not accepted. That
+        keeps a slow driver from holding the dashboard's device lock or
+        delaying a safety disconnect for the HTTP client's default ten
+        seconds per read.
+
+        A missing/null value can pass _require_value() and would be coerced
+        to False by is_tracking(), so only False itself confirms. Raises
+        TimeoutError if no confirmation arrives in time.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                value = self._c._get(
+                    "tracking",
+                    timeout=min(_TRACKING_STOP_READ_TIMEOUT_S, remaining),
+                )
+            except Exception as exc:  # noqa: BLE001 -- retried until deadline
+                logger.debug("Tracking stop check read failed: %s", exc)
+                value = None
+            if time.monotonic() > deadline:
+                break
+            if isinstance(value, bool) and value is False:
+                return
+            if not isinstance(value, bool):
+                logger.debug("Tracking stop check got non-Boolean value %r", value)
+            time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+        raise TimeoutError("Timed out waiting for: tracking stop")
+
     def park(self) -> str:
         """Park the mount, falling back to stopping tracking where unsupported.
 
@@ -348,22 +387,7 @@ class Telescope:
             # some report a successful PUT without changing tracking at all.
             # Do not report the fallback as successful until the device itself
             # confirms the state change.
-            def _tracking_stopped():
-                value = self._c._get("tracking")
-                # Require an explicit Boolean false. A missing/null value can
-                # pass AlpacaClient._require_value() and would be coerced to
-                # False by is_tracking(), which would falsely confirm success.
-                if not isinstance(value, bool):
-                    logger.debug("Tracking stop check got non-Boolean value %r", value)
-                    return False
-                return value is False
-
-            self._c.wait_for(
-                _tracking_stopped,
-                poll_interval=0.25,
-                timeout=_TRACKING_STOP_VERIFY_TIMEOUT_S,
-                label="tracking stop",
-            )
+            self._confirm_tracking_stopped()
             logger.info("Tracking stop confirmed by mount")
             return PARK_TRACKING_STOPPED
         self._c.wait_for(self.is_parked, timeout=180, label="park complete")
