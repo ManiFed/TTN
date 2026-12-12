@@ -1978,6 +1978,36 @@ _BLIND_SOLVE_MIN_STARS = 30
 _TRAILED_ELONGATION = 1.6
 
 
+def _isolate_peak_component(cut: np.ndarray, floor: float,
+                            r: int) -> Optional[np.ndarray]:
+    """The star at the centre of a square cutout, with neighbours masked out.
+
+    Pixels count when they are above floor and above a fifth of the peak,
+    so the wings of a bright star do not join it to a neighbour. Only the
+    component connected to the centre peak is kept. None when that
+    component reaches the cutout edge: it is blended with something and
+    its shape says nothing about tracking (#262).
+    """
+    keep = cut > max(floor, 0.2 * float(cut[r, r]))
+    if not keep[r, r]:
+        return None
+    comp = np.zeros_like(keep)
+    comp[r, r] = True
+    while True:
+        grown = comp.copy()
+        grown[1:, :] |= comp[:-1, :]
+        grown[:-1, :] |= comp[1:, :]
+        grown[:, 1:] |= comp[:, :-1]
+        grown[:, :-1] |= comp[:, 1:]
+        grown &= keep
+        if np.array_equal(grown, comp):
+            break
+        comp = grown
+    if comp[0, :].any() or comp[-1, :].any() or comp[:, 0].any() or comp[:, -1].any():
+        return None
+    return np.where(comp, cut, 0.0)
+
+
 def _median_star_elongation(fits_path: str) -> Optional[float]:
     """Median major/minor axis ratio of the brightest stars, or None.
 
@@ -2027,7 +2057,12 @@ def _median_star_elongation(fits_path: str) -> Optional[float]:
                 continue
             taken.append((iy, ix))
             cut = sub[iy - r:iy + r + 1, ix - r:ix + r + 1]
-            cut = np.where(cut > 3.0 * std, cut, 0.0)
+            # Keep only this star: the pixels connected to its peak above a
+            # cut that rises with its brightness, so a neighbour inside the
+            # window (or its wings bridging the gap) is not averaged in.
+            cut = _isolate_peak_component(cut, 3.0 * std, r)
+            if cut is None:
+                continue
             tot = float(cut.sum())
             if tot <= 0:
                 continue
