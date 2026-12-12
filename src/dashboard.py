@@ -3079,20 +3079,36 @@ _manual_plan_start = threading.local()
 _sched_abort_lock = threading.Lock()
 _sched_abort_until: Optional[float] = None
 _sched_abort_reason = ""
+# Bumped on every abort so a batch the dispatcher already pulled off the queue
+# is dropped even if the latch is cleared again before it would run.
+_sched_abort_gen = 0
+# Interrupts the dispatcher holds in memory while it waits for the scope; the
+# queue alone undercounts them (issue #259 review).
+_interrupt_dispatch_waiting = 0
+_interrupt_dispatch_lock = threading.Lock()
 
 
 def _next_local_noon(now: Optional[float] = None) -> float:
-    """Epoch seconds of the next 12:00 local time after *now*."""
-    base = datetime.fromtimestamp(time.time() if now is None else now).astimezone()
-    noon = base.replace(hour=12, minute=0, second=0, microsecond=0)
-    if noon <= base:
-        noon = noon + timedelta(days=1)
-    return noon.timestamp()
+    """Epoch seconds of the next 12:00 local time after *now*.
+
+    Built from the local calendar date with the DST flag left to the C
+    library, so a daylight-saving change before noon does not shift it by an
+    hour (issue #259 review).
+    """
+    now = time.time() if now is None else now
+    day = datetime.fromtimestamp(now).date()
+    for _ in range(3):
+        noon = time.mktime((day.year, day.month, day.day, 12, 0, 0, 0, 0, -1))
+        if noon > now:
+            return noon
+        day = day + timedelta(days=1)
+    return now + 24 * 3600
 
 
 def _set_sched_abort_latch(reason: str = "schedule aborted") -> None:
-    global _sched_abort_until, _sched_abort_reason
+    global _sched_abort_until, _sched_abort_reason, _sched_abort_gen
     with _sched_abort_lock:
+        _sched_abort_gen += 1
         _sched_abort_until = _next_local_noon()
         _sched_abort_reason = (reason or "schedule aborted")[:200]
     # Interrupts already waiting would otherwise run the moment the
@@ -3132,6 +3148,11 @@ def _sched_abort_latched() -> bool:
             _sched_abort_reason = ""
             return False
         return True
+
+
+def _sched_abort_generation() -> int:
+    with _sched_abort_lock:
+        return _sched_abort_gen
 
 
 def _unattended_start_block_reason(source: str) -> Optional[str]:
@@ -3407,9 +3428,23 @@ def _dispatch_interrupt_batch(items: list) -> bool:
     while a schedule, a directed capture, a stack, centering, autofocus or a
     control-lock holder has the scope.
     """
+    global _interrupt_dispatch_waiting
+    gen = _sched_abort_generation()
+    with _interrupt_dispatch_lock:
+        _interrupt_dispatch_waiting = len(items)
+    try:
+        return _dispatch_interrupt_batch_locked(items, gen)
+    finally:
+        with _interrupt_dispatch_lock:
+            _interrupt_dispatch_waiting = 0
+
+
+def _dispatch_interrupt_batch_locked(items: list, gen: int) -> bool:
     waiting_on = None
     while True:
         blocked = _unattended_start_block_reason("interrupt")
+        if not blocked and _sched_abort_generation() != gen:
+            blocked = "the schedule was aborted while the batch waited"
         if blocked:
             logger.info("Interrupt dispatcher: dropping %d item(s) — %s",
                         len(items), blocked)
@@ -4795,13 +4830,22 @@ def _on_cloud_tonight(intent: dict) -> None:
     finish the current target first.
     """
     with _tonight_lock:
+        previous = dict(_tonight)
         _tonight.clear()
         _tonight.update(intent or {})
 
     if intent.get("observing"):
         _clear_stand_down_latch(reason=f"tonight observing ({intent.get('status', '')})")
-        # A fresh accept is an explicit go for tonight (issue #259).
-        _clear_sched_abort_latch(f"tonight observing ({intent.get('status', '')})")
+        # Only a member's fresh accept is an explicit go that ends an abort
+        # hold (issue #259). The auto-accept at the respond-by deadline and
+        # the weather hold lifting are automatic and must not undo an abort.
+        fresh_member_accept = (
+            intent.get("decided_via") == "member"
+            and previous.get("status") != "weather_hold"
+            and not (previous.get("observing")
+                     and previous.get("decided_via") == "member"))
+        if fresh_member_accept:
+            _clear_sched_abort_latch(f"tonight accepted ({intent.get('status', '')})")
         logger.info("Tonight: observing (%s)", intent.get("status", ""))
         return
 
@@ -10122,29 +10166,48 @@ def _run_schedule_bg(items: list, source: str = "manual",
         return
 
     with _sched_lock:
-        _sched_state.update({
-            "running": True, "cancelled": False,
-            "current_idx": -1, "current_target": "",
-            "current_phase": "starting",
-            "current_frame": 0, "total_frames": 0,
-            "frames_completed": 0,
-            "completed": 0, "total": len(items), "error": None,
-            "source": source,
-            "started_at": time.time(),
-            "items": [
-                {
-                    "target":    it.get("target", "Unknown"),
-                    "ra":        it.get("ra"),
-                    "dec":       it.get("dec"),
-                    "expDur":    it.get("expDur"),
-                    "expCount":  it.get("expCount"),
-                    "startTime": it.get("startTime", ""),
-                    "filter":    it.get("filter", ""),
-                    "item_id":   it.get("item_id", ""),
-                }
-                for it in items
-            ],
-        })
+        # Issue #259: decide admission in the same critical section that
+        # marks the runner started, so an abort cannot slip in between.
+        refused = None
+        if source in ("cloud", "interrupt") and _sched_abort_latched():
+            refused = "the schedule was aborted; run it again to resume"
+        elif source == "interrupt" and _sched_state["running"]:
+            refused = "another schedule is running"
+        if refused:
+            if not _sched_state["running"]:
+                _sched_state.update({"current_phase": "held_aborted"
+                                     if "aborted" in refused else "held",
+                                     "error": refused, "source": source})
+        else:
+            _sched_state.update({
+                "running": True, "cancelled": False,
+                "current_idx": -1, "current_target": "",
+                "current_phase": "starting",
+                "current_frame": 0, "total_frames": 0,
+                "frames_completed": 0,
+                "completed": 0, "total": len(items), "error": None,
+                "source": source,
+                "started_at": time.time(),
+                "items": [
+                    {
+                        "target":    it.get("target", "Unknown"),
+                        "ra":        it.get("ra"),
+                        "dec":       it.get("dec"),
+                        "expDur":    it.get("expDur"),
+                        "expCount":  it.get("expCount"),
+                        "startTime": it.get("startTime", ""),
+                        "filter":    it.get("filter", ""),
+                        "item_id":   it.get("item_id", ""),
+                    }
+                    for it in items
+                ],
+            })
+    if refused:
+        logger.warning("Schedule refused (%s): %s", source, refused)
+        _telemetry.event("schedule_refused", severity="info",
+                         detail={"source": source, "reason": refused,
+                                 "items": len(items)})
+        return
     imaging_handoff = False
     logger.info("Schedule started: %d observations", len(items))
     _telemetry.event("schedule_started", severity="info",
@@ -10211,6 +10274,29 @@ def _run_schedule_bg(items: list, source: str = "manual",
                          detail={"source": source, "reason": str(reason)[:200],
                                  "after_reconnect_wait": True})
         return
+
+    # Issue #259: the darkness and reconnect waits can be long. An abort or
+    # directed work (a stack, centering, a control-lock holder) that began
+    # meanwhile wins; an unattended runner must not unpark and slew now.
+    if source in ("cloud", "interrupt"):
+        held = None
+        if _sched_abort_latched():
+            held = "the schedule was aborted; run it again to resume"
+        elif source == "interrupt":
+            holder = _directed_work_holder()
+            if holder:
+                held = f"{holder} is driving the scope"
+        if held:
+            logger.info("Schedule: not preparing mount after wait (%s)", held)
+            with _sched_lock:
+                _sched_state["running"] = False
+                _sched_state["current_phase"] = (
+                    "held_aborted" if "aborted" in held else "held")
+                _sched_state["error"] = held[:300]
+            _telemetry.event("schedule_refused", severity="info",
+                             detail={"source": source, "reason": held[:200],
+                                     "after_wait": True})
+            return
 
     _sched_prepare_mount()
 
@@ -10639,20 +10725,24 @@ def api_schedule_status():
             until = _sched_abort_until
         snapshot["abort_held_until"] = (
             datetime.fromtimestamp(until, timezone.utc).isoformat() if until else None)
-    snapshot["interrupts_queued"] = _interrupt_queue.qsize()
+    with _interrupt_dispatch_lock:
+        waiting = _interrupt_dispatch_waiting
+    snapshot["interrupts_queued"] = _interrupt_queue.qsize() + waiting
     return jsonify(snapshot)
 
 
 @app.route("/api/schedule/abort", methods=["DELETE"])
 def api_schedule_abort():
+    # Issue #259: keep it aborted. Without this a cloud interrupt batch
+    # restarted the runner 17 minutes later and took the mount mid-stack.
+    # The hold goes on before the cancel, so an unattended runner admitted in
+    # between either sees the hold or is cancelled here.
+    _set_sched_abort_latch("schedule aborted")
     with _sched_lock:
         was_running = bool(_sched_state["running"])
         if was_running:
             _sched_state["cancelled"] = True
     logger.info("Schedule abort requested")
-    # Issue #259: keep it aborted. Without this a cloud interrupt batch
-    # restarted the runner 17 minutes later and took the mount mid-stack.
-    _set_sched_abort_latch("schedule aborted")
     with _sched_abort_lock:
         until = _sched_abort_until
     return jsonify({
