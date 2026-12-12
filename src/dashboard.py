@@ -39,7 +39,7 @@ from pyongc.ongc import listObjects as _ongc_list
 from alpaca.client import AlpacaError, NOT_IMPLEMENTED
 from alpaca.discovery import discover_servers
 import src.science_preload  # noqa: F401  (must precede any thread; #238)
-from alpaca.safety_manager import SafetyManager
+from alpaca.safety_manager import SafetyManager, is_sun_stop_reason
 from alpaca.telescope import Telescope
 from alpaca.camera import Camera, ExposureCancelled
 from alpaca.focuser import Focuser
@@ -3254,8 +3254,9 @@ def _on_safety_unsafe() -> None:
         _safety_error_gen += 1
         _state["error"] = f"Safety stop: {reason}"
     logger.critical("Safety manager triggered: %s", reason)
-    # Dawn parks are routine; anything else is an emergency worth flagging.
-    routine = str(reason).startswith("dawn")
+    # Dawn and evening-twilight parks are routine; anything else is an
+    # emergency worth flagging.
+    routine = is_sun_stop_reason(reason)
     _telemetry.event("emergency_park", severity="info" if routine else "critical",
                      detail={"reason": reason})
 
@@ -8841,7 +8842,7 @@ def _wait_for_darkness(max_wait_s: float = 16 * 3600) -> bool:
         if sun is None:
             return True  # no location configured — can't gate on darkness
         dawn_latched = (not status.get("safe", True)
-                        and str(status.get("reason", "")).startswith("dawn"))
+                        and is_sun_stop_reason(status.get("reason", "")))
         if sun <= threshold and not dawn_latched:
             return True
         if not announced:
