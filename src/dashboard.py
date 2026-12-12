@@ -3155,10 +3155,9 @@ def _run_autofocus_bg(
         logger.error("Autofocus failed: %s", exc)
     finally:
         with _focus_lock:
-            owner = _owns()
-        if owner:
-            with _state_lock:
-                _state["focuser"]["autofocus_running"] = False
+            if _owns():
+                with _state_lock:
+                    _state["focuser"]["autofocus_running"] = False
 
 
 # ── Auto-centering (plate-solve goto refinement) state ────────────────────────
@@ -7350,8 +7349,9 @@ def api_autofocus_start():
             "samples": [], "current": 0, "total": 0, "result": None,
             "error": None, "focuser_restored": None,
         })
-    with _state_lock:
-        _state["focuser"]["autofocus_running"] = True
+        # Lock order everywhere here: _focus_lock, then _state_lock.
+        with _state_lock:
+            _state["focuser"]["autofocus_running"] = True
     t = threading.Thread(
         target=_run_autofocus_bg,
         args=(exposure_s, step_size, steps_per_side, settle_s, samples, min_pos, max_pos),
@@ -7362,13 +7362,13 @@ def api_autofocus_start():
     try:
         t.start()
     except Exception:
+        # Ownership check and both flag clears happen under _focus_lock, so a
+        # newer run admitted meanwhile keeps its polling flag.
         with _focus_lock:
-            owner = _focus_state.get("run_id") == run_id
-            if owner:
+            if _focus_state.get("run_id") == run_id:
                 _focus_state["running"] = False
-        if owner:
-            with _state_lock:
-                _state["focuser"]["autofocus_running"] = False
+                with _state_lock:
+                    _state["focuser"]["autofocus_running"] = False
         raise
     logger.info(
         "Autofocus started (exp=%.1fs step=%d ±%d settle=%.1fs samples=%d)",
