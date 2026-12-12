@@ -3838,6 +3838,72 @@ def _acquire_device_for_stack(cancelled, budget_s: Optional[float]) -> bool:
                 _stack_state["waiting_on"] = None
 
 
+def _commanded_slew_snapshot() -> Optional[tuple]:
+    """(ra_h, dec_deg, ts) of the last commanded goto, mount frame, or None.
+
+    Unlike _commanded_sky_radec this is what the mount itself was told, and it
+    carries the goto's timestamp so a stack can tell a new goto from the one
+    it started under.
+    """
+    with _state_lock:
+        last = _state.get("last_commanded_slew") or {}
+        ra, dec = last.get("ra"), last.get("dec")
+        ts = last.get("ts") or 0.0
+    if ra is None or dec is None:
+        return None
+    try:
+        ra, dec, ts = float(ra), float(dec), float(ts)
+    except (TypeError, ValueError):
+        return None
+    if time.time() - ts > _COMMANDED_SLEW_MAX_AGE_S:
+        return None
+    return ra, dec, ts
+
+
+def _stack_left_target(start_goto: Optional[tuple],
+                       ref_ra_h: Optional[float],
+                       ref_dec: Optional[float]) -> Optional[str]:
+    """Why the stack's field is no longer the one it started on, or None.
+
+    Issue #260: a cloud interrupt slewed to TOI-4137 b in the middle of an
+    SS Cyg stack, and the coadd was exported as SS Cyg with TOI-4137 b's
+    coordinates. A stack belongs to one field, so it ends when a new goto is
+    sent somewhere else, when the mount starts slewing, or when the mount's
+    reading moves more than the pointing tolerance from where it was at the
+    stack's first frame (``ref_ra_h``/``ref_dec``). ``start_goto`` is the
+    commanded goto that was current when the stack started, if any.
+    """
+    now = _commanded_slew_snapshot()
+    if now is not None and (start_goto is None or now[2] != start_goto[2]):
+        # A goto was sent after the stack started. A small re-centring nudge
+        # on the same field is fine; a goto elsewhere is not.
+        if start_goto is not None:
+            base_ra, base_dec = start_goto[0], start_goto[1]
+        else:
+            base_ra, base_dec = ref_ra_h, ref_dec
+        if (base_ra is None or base_dec is None
+                or _pointing_off_target(now[0], now[1], base_ra, base_dec)):
+            return (f"a goto to RA {now[0]:.4f} h Dec {now[1]:+.4f}\u00b0 was "
+                    f"sent during the stack")
+    if _tel is None:
+        return None
+    try:
+        if _tel.is_slewing() is True:
+            return "the mount started slewing"
+    except Exception:
+        pass
+    if ref_ra_h is None or ref_dec is None:
+        return None
+    ra_h, dec = _read_mount_radec()
+    if ra_h is None or dec is None:
+        return None
+    if _pointing_off_target(ra_h, dec, ref_ra_h, ref_dec):
+        return (f"the mount reads RA {ra_h:.4f} h Dec {dec:+.4f}\u00b0, more "
+                f"than {_POINTING_TOLERANCE_DEG:.0f}\u00b0 from where the "
+                f"stack started")
+    return None
+
+
 def _run_stacking_bg(
     n_frames: int,
     exposure_s: float,
@@ -3869,6 +3935,17 @@ def _run_stacking_bg(
 
     stacker = LiveStacker()
     stacker.filter_name = None  # read under _device_lock at the first frame
+    # The field this stack is of (issue #260): the commanded sky position now,
+    # or else the mount's own reading at the first frame. The export's RA/DEC
+    # come from here, not from whatever goto was sent last.
+    stack_ra_h, stack_dec = _commanded_sky_radec()
+    stacker.sky_ra_h, stacker.sky_dec = stack_ra_h, stack_dec
+    stacker.target_name = target_name
+    # The goto current when the stack started, and (read at the first frame)
+    # the mount's own position: the references for "did the mount leave?".
+    start_goto = _commanded_slew_snapshot()
+    ref_ra_h, ref_dec = None, None
+    ref_read = False
     with _stack_lock:
         _stacker = stacker
         _stack_preview_b64 = None
@@ -3880,6 +3957,9 @@ def _run_stacking_bg(
             "export_path": None, "export_science": bool(export_science),
             "status": "running", "waiting_on": None, "frames_failed": 0,
             "last_reason": None, "last_error": None,
+            "target_name": target_name,
+            "field_ra_h": stack_ra_h, "field_dec": stack_dec,
+            "left_target": None,
         })
 
     def _cancelled() -> bool:
@@ -3920,13 +4000,30 @@ def _run_stacking_bg(
                     _stack_state["error"] = msg
                     _stack_state["last_reason"] = msg
                 break
+            left = None
             try:
                 try:
                     # Under the lock, any filter move has finished.
                     if stacker.filter_name is None:
                         stacker.filter_name = _selected_filter_name()
-                    _cam.expose(exposure_s, readout_timeout=60.0, cancel_check=_cancelled)
-                    img = _cam.image_array()
+                    if not ref_read:
+                        ref_read = True
+                        ref_ra_h, ref_dec = _read_mount_radec()
+                        if stacker.sky_ra_h is None and ref_ra_h is not None:
+                            # No commanded goto to name the field: the
+                            # mount's own reading is the best record of it.
+                            stacker.sky_ra_h, stacker.sky_dec = ref_ra_h, ref_dec
+                            with _stack_lock:
+                                _stack_state["field_ra_h"] = ref_ra_h
+                                _stack_state["field_dec"] = ref_dec
+                    left = _stack_left_target(start_goto, ref_ra_h, ref_dec)
+                    if left is None:
+                        _cam.expose(exposure_s, readout_timeout=60.0,
+                                    cancel_check=_cancelled)
+                        img = _cam.image_array()
+                        # A frame exposed while the mount moved away is not
+                        # of this field: drop it rather than stack it.
+                        left = _stack_left_target(start_goto, ref_ra_h, ref_dec)
                 finally:
                     _device_lock.release()
             except ExposureCancelled:
@@ -3954,6 +4051,16 @@ def _run_stacking_bg(
                     break
                 continue
             consecutive_failures = 0
+            if left is not None:
+                msg = (f"stopped: mount left "
+                       f"{target_name or 'the stack field'} — {left}; "
+                       f"frame {i + 1} not stacked (issue #260)")[:300]
+                logger.error("Live stacking: %s", msg)
+                with _stack_lock:
+                    _stack_state["error"] = msg
+                    _stack_state["last_reason"] = msg
+                    _stack_state["left_target"] = left
+                break
 
             import numpy as np
             from src.telescope_specs import (
@@ -8829,8 +8936,13 @@ def _export_live_stack_science(
         cards.setdefault("SATURATE", full_scale)
     if target_name:
         cards.setdefault("OBJECT", str(target_name)[:68])
+    # The field the subs were taken of (issue #260), which the stack recorded
+    # when it started; a goto sent since then (an interrupt's, say) is not it.
     # The sky target, not the mount's offset-corrected coordinates.
-    cmd_ra, cmd_dec = _commanded_sky_radec()
+    cmd_ra = getattr(stacker, "sky_ra_h", None)
+    cmd_dec = getattr(stacker, "sky_dec", None)
+    if cmd_ra is None or cmd_dec is None:
+        cmd_ra, cmd_dec = _commanded_sky_radec()
     if cmd_ra is not None and cmd_dec is not None:
         cards.setdefault("RA", round(float(cmd_ra) * 15.0, 6))
         cards.setdefault("DEC", round(float(cmd_dec), 6))
