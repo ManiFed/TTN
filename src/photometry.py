@@ -1723,9 +1723,93 @@ def _count_stars(fits_path: str) -> Optional[int]:
         return None
 
 
+def _bayer_luminance_copy(fits_path: str) -> Optional[str]:
+    """Write a luminance copy of a Bayer-mosaic frame for ASTAP, or None.
+
+    NodeAgent saves Seestar frames as the raw colour mosaic (BAYERPAT). ASTAP
+    detects stars on that checkerboard as if it were a mono image, so frames
+    with hundreds of real stars came back "No solution found!" (Starfront
+    2026-12-10/11, issues #262/#269). Photometry already measures
+    bayer_luminance() of the mosaic, so solving that same image also keeps the
+    WCS in the pixel frame the apertures are placed in.
+    """
+    try:
+        with fits.open(fits_path, memmap=False, ignore_missing_simple=True) as hdul:
+            hdr = hdul[0].header
+            if not hdr.get("BAYERPAT"):
+                return None
+            data = hdul[0].data
+            if data is None or np.ndim(data) != 2:
+                return None
+            from src.telescope_specs import bayer_luminance
+            lum = bayer_luminance(data, hdr.get("SATURATE"))
+            out_hdr = hdr.copy()
+        for key in ("BAYERPAT", "XBAYROFF", "YBAYROFF", "BSCALE", "BZERO"):
+            out_hdr.remove(key, ignore_missing=True, remove_all=True)
+        _strip_wcs(out_hdr)
+        fd, tmp_path = tempfile.mkstemp(
+            suffix=".fits", prefix="bs_lum_",
+            dir=os.path.dirname(os.path.abspath(fits_path)) or None)
+        os.close(fd)
+        fits.PrimaryHDU(data=np.asarray(lum, dtype=np.float32),
+                        header=out_hdr).writeto(tmp_path, overwrite=True)
+        return tmp_path
+    except Exception as exc:
+        logger.warning("Could not build a luminance copy for the plate solve "
+                       "(%s); solving the raw mosaic", exc)
+        return None
+
+
+def _remove_solve_files(path: Optional[str]) -> None:
+    """Delete a temporary solve input and the .ini/.wcs files ASTAP leaves."""
+    if not path:
+        return
+    stem = os.path.splitext(path)[0]
+    for p in (path, stem + ".ini", stem + ".wcs"):
+        try:
+            if os.path.exists(p):
+                os.remove(p)
+        except OSError:
+            pass
+
+
 def _run_astap_unlocked(fits_path: str, ra_deg: float, dec_deg: float,
                         astap_path: str, search_radius: float,
                         fov_deg: Optional[float] = None) -> AstapResult:
+    """ASTAP solve; a Bayer mosaic is solved from its luminance (#262)."""
+    lum_path = _bayer_luminance_copy(fits_path)
+    if lum_path is None:
+        return _run_astap_on(fits_path, ra_deg, dec_deg, astap_path,
+                             search_radius, fov_deg)
+    try:
+        logger.info("ASTAP: solving the luminance of Bayer mosaic %s",
+                    os.path.basename(fits_path))
+        result = _run_astap_on(lum_path, ra_deg, dec_deg, astap_path,
+                               search_radius, fov_deg)
+        if not result:
+            return AstapResult(False, f"{result.message} (solved the luminance "
+                                      "of the Bayer mosaic)")
+        if not _fits_celestial_wcs_ok(lum_path):
+            return AstapResult(False, "ASTAP reported success but wrote no "
+                                      "celestial WCS to the luminance copy")
+        if not _inject_wcs(fits_path, lum_path):
+            return AstapResult(False, "ASTAP solved the luminance copy but its "
+                                      "WCS could not be written to the frame")
+        try:
+            with fits.open(fits_path, mode="update", memmap=False,
+                           ignore_missing_simple=True) as hdul:
+                hdul[0].header["PLTSOLVD"] = (True, "ASTAP (Bayer luminance)")
+                hdul.flush()
+        except Exception as exc:
+            logger.debug("Could not mark PLTSOLVD: %s", exc)
+        return result
+    finally:
+        _remove_solve_files(lum_path)
+
+
+def _run_astap_on(fits_path: str, ra_deg: float, dec_deg: float,
+                  astap_path: str, search_radius: float,
+                  fov_deg: Optional[float] = None) -> AstapResult:
     """ASTAP solve with one retry and a diagnosable failure message."""
     if fov_deg is not None and not 0.05 <= float(fov_deg) <= 30.0:
         fov_deg = None

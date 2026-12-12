@@ -442,6 +442,7 @@ def solve_image_array(
     pixel_scale: Optional[float] = None,
     *,
     astap_path: Optional[str] = None,
+    bayer: bool = False,
 ) -> Optional[tuple]:
     """
     Plate-solve an ALPACA image array and return its frame-centre (ra_deg, dec_deg).
@@ -453,6 +454,8 @@ def solve_image_array(
                     (issue #51 / unexpected keyword argument astap_path)
     search_radius – search radius in degrees
     pixel_scale   – arcsec/px hint (speeds up astrometry.net solve)
+    bayer         – the image is a raw colour mosaic; tag it BAYERPAT so the
+                    ASTAP path solves its luminance, not the checkerboard (#262)
     """
     global _LAST_SOLVE_ERROR
     _LAST_SOLVE_ERROR = None
@@ -482,7 +485,10 @@ def solve_image_array(
     try:
         fd, tmp_path = tempfile.mkstemp(suffix=".fits", prefix="bs_solve_")
         os.close(fd)
-        fits.PrimaryHDU(data=data).writeto(tmp_path, overwrite=True)
+        hdu = fits.PrimaryHDU(data=data)
+        if bayer:
+            hdu.header["BAYERPAT"] = "CFA"
+        hdu.writeto(tmp_path, overwrite=True)
 
         if solver == "astrometry":
             ok = _run_astrometry_net(tmp_path, ra_deg, dec_deg,
@@ -588,10 +594,21 @@ def center_on_target_device(
             raise BlankFrameError(blank)
         return image
 
+    try:
+        from src.telescope_specs import is_bayer_camera
+        bayer = bool(is_bayer_camera(camera))
+    except Exception as exc:
+        logger.debug("Could not read camera sensor type: %s", exc)
+        bayer = False
+    # Only pass the flag when set, so a solve_image_array from an older build
+    # (or a test double) without the keyword keeps working.
+    bayer_kw = {"bayer": True} if bayer else {}
+
     def solve_fn(image, ra_deg, dec_deg):
         solved = solve_image_array(image, ra_deg, dec_deg,
                                    solver=solver, solver_path=solver_path,
-                                   search_radius=search_radius, pixel_scale=pixel_scale)
+                                   search_radius=search_radius, pixel_scale=pixel_scale,
+                                   **bayer_kw)
         # The hint is useless when the mount is far off: search wider (issue
         # #148). A timeout is not retried -- a wider search is only slower.
         if (solved is None and fallback_search_radius > search_radius
@@ -602,7 +619,7 @@ def center_on_target_device(
             solved = solve_image_array(image, ra_deg, dec_deg,
                                        solver=solver, solver_path=solver_path,
                                        search_radius=fallback_search_radius,
-                                       pixel_scale=pixel_scale)
+                                       pixel_scale=pixel_scale, **bayer_kw)
         return solved
 
     return center_on_target(
