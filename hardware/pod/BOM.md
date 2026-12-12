@@ -58,7 +58,7 @@ the panels into more pieces.
 | Part | Qty | Est. |
 |---|---|---|
 | 608ZZ bearings | 2 (pack of 10) | $6 |
-| M8 × 50 bolt + M8 nyloc nut + 8×12 mm shim washer + 8 mm long M8 spacer | 2 sets | $8 |
+| M8 × 50 bolt + M8 nyloc nut + 8×12 mm shim washer + 15 mm long M8 spacer (outside diameter 11 mm or less, to pass through the bracket's 12 mm hole) | 2 sets | $8 |
 | M4 button-head stainless assortment (10–30 mm) + nuts + washers. Needs at least 16 × M4×20 (bracket feet) and 24 × M4×16 (ears, segment joints) | 1 kit + extra 20 mm bolts | $20 |
 | M3 assortment (8–16 mm) | 1 kit | $10 |
 | M3 brass heat-set inserts (M3 × 5.7) | 1 pack | $10 |

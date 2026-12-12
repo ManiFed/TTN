@@ -249,7 +249,10 @@ def cycle_test(pod, n, pause_s=5.0):
                 w.writerow([i, target, f"{dt:.2f}", pod.state, r["sky_c"], r["ambient_c"]])
                 f.flush()
                 if pod.state != target:
-                    print(f"cycle {i}: ended {pod.state}, expected {target}: stopping"); return
+                    print(f"cycle {i}: ended {pod.state}, expected {target}: closing and stopping")
+                    # Nothing else closes the dome here: rain_watch only runs in server mode.
+                    pod.move("closed")
+                    return
                 time.sleep(pause_s)
             print(f"cycle {i}/{n} ok")
     print(f"done, log in {log}. Now touch both servos: they should be barely warm.")

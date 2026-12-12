@@ -137,7 +137,8 @@ or too loose, change `servo_L`, `servo_W` or `b608_d` and reprint.
    screw), and the M8 bolt through the bearing into the nyloc in the
    ear. Snug the bolt, but leave the shell free to swing.
    - Bolt side, from the head: M8 bolt → 8×12 mm shim washer (touches
-     only the bearing's inner ring) → bearing → an 8 mm long M8 spacer
+     only the bearing's inner ring) → bearing → a 15 mm long M8 spacer
+     (11 mm outside diameter or less, so it passes through the bracket)
      to fill the gap between bracket and ear → ear → nyloc. Without the
      spacer the shell slides sideways; with a normal washer the head rubs
      the bearing's shield.

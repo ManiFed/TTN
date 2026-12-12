@@ -78,7 +78,7 @@ so it can be lined up on assembly.
 5. **Ear corners hit the base rim** in the first ~10° of opening (found
    by the collision test, ~1 mm). Notch widened. Re-test: no contact
    from 2° to 135°, and only resting contact when closed.
-6. **Bearing side had 8 mm of sideways play**, and a normal washer would
+6. **Bearing side had 15 mm of sideways play** (bearing face to ear), and a normal washer would
    rub the bearing's shield. Added a spacer and a shim washer (BOM,
    ASSEMBLY step 4).
 7. **74AHCT125 enable pin not wired** (LEDs would stay dark). Added to the
