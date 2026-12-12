@@ -3707,7 +3707,77 @@ _stack_state: dict = {
     "snr_gain":        0.0,
     "error":           None,
     "finished":        False,
+    # Issue #294: say why a stack is not growing instead of sitting at 0/N.
+    "status":          "idle",
+    "waiting_on":      None,
+    "frames_failed":   0,
+    "last_reason":     None,
+    "last_error":      None,
 }
+
+# Issue #294: give up on a live stack whose frames keep failing to capture,
+# or that cannot get the camera, instead of sitting at 0/N for the night.
+_STACK_MAX_CONSECUTIVE_CAPTURE_FAILURES = 3
+_STACK_DEVICE_WAIT_MIN_S = 120.0
+
+
+def _stack_device_holder() -> Optional[str]:
+    """Best-effort name of the run that is holding the camera/mount."""
+    try:
+        with _focus_lock:
+            if _focus_state.get("running"):
+                return "autofocus"
+        with _center_lock:
+            if _center_state.get("running"):
+                return "auto-centering"
+        with _scan_lock:
+            if _scan_state.get("running"):
+                return "horizon scan"
+        with _sched_lock:
+            if _sched_state.get("running"):
+                return "schedule"
+        if _manual_expose_owns_camera():
+            return "manual exposure"
+    except Exception:
+        pass
+    return None
+
+
+def _acquire_device_for_stack(cancelled, budget_s: Optional[float]) -> bool:
+    """Take _device_lock for one stack frame without hanging forever.
+
+    Polls so a stop request still lands while another run (autofocus, a
+    centering run) holds the camera, and publishes what the stack is waiting
+    on (issue #294: a stack sat at 0/12 behind a stuck autofocus with no
+    reason shown). Returns False when cancelled or the budget ran out.
+    """
+    if _device_lock.acquire(blocking=False):
+        return True
+    start = time.monotonic()
+    holder = _stack_device_holder()
+    logger.warning("Live stacking: waiting for the camera (held by %s)",
+                   holder or "another operation")
+    with _stack_lock:
+        _stack_state["status"] = "waiting_for_camera"
+        _stack_state["waiting_on"] = holder or "another operation"
+    try:
+        while True:
+            if cancelled():
+                return False
+            if _device_lock.acquire(timeout=0.5):
+                return True
+            if budget_s is not None and time.monotonic() - start >= budget_s:
+                return False
+            now_holder = _stack_device_holder()
+            if now_holder and now_holder != holder:
+                holder = now_holder
+                with _stack_lock:
+                    _stack_state["waiting_on"] = holder
+    finally:
+        with _stack_lock:
+            if _stack_state.get("status") == "waiting_for_camera":
+                _stack_state["status"] = "running"
+                _stack_state["waiting_on"] = None
 
 
 def _run_stacking_bg(
@@ -3750,11 +3820,19 @@ def _run_stacking_bg(
             "last_offset": [0.0, 0.0], "snr_gain": 0.0,
             "error": None, "finished": False,
             "export_path": None, "export_science": bool(export_science),
+            "status": "running", "waiting_on": None, "frames_failed": 0,
+            "last_reason": None, "last_error": None,
         })
 
     def _cancelled() -> bool:
         with _stack_lock:
             return _stack_state["cancelled"]
+
+    # An unattended imaging handoff waits as long as it has to; a stack
+    # someone asked for gives up rather than sitting at 0/N (issue #294).
+    device_wait_s = (None if is_science_capture else
+                     max(_STACK_DEVICE_WAIT_MIN_S, 2.0 * (exposure_s + 60.0)))
+    consecutive_failures = 0
 
     try:
         for i in range(n_frames):
@@ -3771,19 +3849,53 @@ def _run_stacking_bg(
                         "stopped: science capture active (issue #116)"
                     )
                 break
+            if not _acquire_device_for_stack(_cancelled, device_wait_s):
+                if _cancelled():
+                    logger.info("Live stacking cancelled while waiting for the camera")
+                    break
+                holder = _stack_device_holder() or "another operation"
+                msg = (f"stopped: camera stayed busy ({holder}) for "
+                       f"{device_wait_s:.0f} s; no frame {i + 1} captured "
+                       f"(issue #294)")
+                logger.error("Live stacking: %s", msg)
+                with _stack_lock:
+                    _stack_state["error"] = msg
+                    _stack_state["last_reason"] = msg
+                break
             try:
-                with _device_lock:
+                try:
                     # Under the lock, any filter move has finished.
                     if stacker.filter_name is None:
                         stacker.filter_name = _selected_filter_name()
                     _cam.expose(exposure_s, readout_timeout=60.0, cancel_check=_cancelled)
                     img = _cam.image_array()
+                finally:
+                    _device_lock.release()
             except ExposureCancelled:
                 logger.info("Live stacking: exposure cancelled")
                 break
             except Exception as exc:
                 logger.error("Live stacking: frame %d capture failed: %s", i + 1, exc)
+                consecutive_failures += 1
+                reason = f"frame {i + 1} capture failed: {exc}"[:300]
+                with _stack_lock:
+                    _stack_state["frames_failed"] = int(
+                        _stack_state.get("frames_failed") or 0) + 1
+                    _stack_state["last_error"] = reason
+                    _stack_state["last_reason"] = reason
+                # The unattended imaging handoff owns this worker and does not
+                # watch for it ending, so keep retrying there: a camera that
+                # recovers should still get the rest of the night's frames.
+                if (not is_science_capture and consecutive_failures
+                        >= _STACK_MAX_CONSECUTIVE_CAPTURE_FAILURES):
+                    msg = (f"stopped: {consecutive_failures} frames in a row "
+                           f"failed to capture; last: {exc}")[:300]
+                    logger.error("Live stacking: %s", msg)
+                    with _stack_lock:
+                        _stack_state["error"] = msg
+                    break
                 continue
+            consecutive_failures = 0
 
             import numpy as np
             from src.telescope_specs import (
@@ -3816,6 +3928,7 @@ def _run_stacking_bg(
                     "frames_rejected": stacker.frames_rejected,
                     "last_offset":     list(info["offset"]),
                     "snr_gain":        round(stacker.snr_gain(), 2),
+                    "last_reason":     info.get("reason"),
                 })
 
         # Final preview render so the UI always ends on the best image.
@@ -3843,6 +3956,8 @@ def _run_stacking_bg(
         with _stack_lock:
             _stack_state["running"]  = False
             _stack_state["finished"] = True
+            _stack_state["status"]   = "finished"
+            _stack_state["waiting_on"] = None
             if export_path:
                 _stack_state["export_path"] = export_path
         logger.info("Live stacking complete — %d frames stacked (SNR gain ~%.1f×)%s",
@@ -3852,6 +3967,8 @@ def _run_stacking_bg(
         with _stack_lock:
             _stack_state["error"]   = str(exc)
             _stack_state["running"] = False
+            _stack_state["status"]  = "failed"
+            _stack_state["waiting_on"] = None
         logger.error("Live stacking crashed: %s", exc)
 
 
@@ -7834,6 +7951,10 @@ def api_horizon_scan_start():
     with _scan_lock:
         if _scan_state["running"]:
             return jsonify({"error": "Scan already running"}), 409
+    with _stack_lock:
+        if _stack_state.get("running"):
+            return jsonify({"error": "Live stacking in progress — stop it "
+                                     "before a horizon scan"}), 409
 
     data        = request.get_json(force=True) or {}
     floor_alt   = max(5.0,  min(45.0, float(data.get("floor_alt",   25.0))))
@@ -7891,6 +8012,12 @@ def api_autofocus_start():
     with _focus_lock:
         if _focus_state["running"]:
             return jsonify({"error": "Autofocus already running"}), 409
+    with _stack_lock:
+        if _stack_state.get("running"):
+            # Autofocus holds the camera for its whole sweep; a stack started
+            # first would sit at 0/N behind it (issue #294).
+            return jsonify({"error": "Live stacking in progress — stop it "
+                                     "before autofocus"}), 409
     with _scan_lock:
         if _scan_state["running"]:
             return jsonify({"error": "Horizon scan in progress — wait for it to finish"}), 409
