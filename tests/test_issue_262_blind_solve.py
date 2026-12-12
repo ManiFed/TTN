@@ -1,0 +1,99 @@
+"""Issue #262: when ASTAP finds nothing near the pointing hint, say why.
+
+Starfront 2026-12-11: frames with hundreds of stars failed "No solution
+found!" because the mount reported a position about 2 degrees off. A frame
+with plenty of round stars now gets one whole-sky search before the solve
+gives up, and a failed solve names its likely cause.
+"""
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from astropy.io import fits
+
+import src.photometry as phot
+
+
+def _fake_astap(monkeypatch, codes, stars, solved_at=None):
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        code = codes[len(calls) - 1]
+        if code == 0 and solved_at is not None:
+            path = cmd[cmd.index("-f") + 1]
+            with fits.open(path, mode="update") as hdul:
+                hdul[0].header["CRVAL1"], hdul[0].header["CRVAL2"] = solved_at
+        return SimpleNamespace(returncode=code,
+                               stdout="" if code == 0 else "No solution found!",
+                               stderr="")
+
+    monkeypatch.setattr(phot.subprocess, "run", run)
+    monkeypatch.setattr(phot, "find_databases", lambda: (None, ["d50"]))
+    monkeypatch.setattr(phot, "_count_stars", lambda path: stars)
+    return calls
+
+
+def _frame(tmp_path, trailed=False):
+    rng = np.random.default_rng(3)
+    data = rng.normal(500, 5, (400, 400)).astype(np.float32)
+    yy, xx = np.mgrid[0:400, 0:400]
+    for cx, cy in rng.uniform(20, 380, (30, 2)):
+        if trailed:
+            for step in np.linspace(-6, 6, 13):
+                data += 300 * np.exp(-(((xx - cx - step) ** 2) + (yy - cy) ** 2) / 4.0)
+        else:
+            data += 3000 * np.exp(-(((xx - cx) ** 2) + (yy - cy) ** 2) / 4.0)
+    path = tmp_path / "frame.fits"
+    fits.PrimaryHDU(data).writeto(path, overwrite=True)
+    return str(path)
+
+
+def test_blind_solve_rescues_a_frame_whose_pointing_hint_is_wrong(tmp_path, monkeypatch):
+    frame = _frame(tmp_path)
+    calls = _fake_astap(monkeypatch, [1, 1, 0], stars=265, solved_at=(34.367, 44.305))
+    result = phot._run_astap_on(frame, 31.62, 44.211, "astap", 10, fov_deg=0.72)
+    assert result.ok
+    assert [c[c.index("-r") + 1] for c in calls] == ["10", "10", "180"]
+    assert "without the pointing hint" in result.message
+    assert "2.0°" in result.message  # W And was 2 degrees from the mount's position
+
+
+def test_sparse_frame_is_not_blind_solved_and_says_too_few_stars(monkeypatch):
+    calls = _fake_astap(monkeypatch, [1, 1], stars=8)
+    result = phot._run_astap_on("missing.fits", 10, 20, "astap", 10, fov_deg=0.72)
+    assert not result.ok and len(calls) == 2
+    assert "Likely cause: only 8 stars were detected" in result.message
+
+
+def test_failed_blind_solve_points_at_plate_scale(monkeypatch):
+    _fake_astap(monkeypatch, [1, 1, 1], stars=90)
+    result = phot._run_astap_on("missing.fits", 10, 20, "astap", 10, fov_deg=0.72)
+    assert not result.ok
+    assert "-r 180" in result.message
+    assert "plate scale is likely wrong" in result.message
+
+
+def test_trailed_stars_skip_the_blind_solve_and_blame_tracking(tmp_path, monkeypatch):
+    frame = _frame(tmp_path, trailed=True)
+    assert phot._median_star_elongation(frame) >= phot._TRAILED_ELONGATION
+    calls = _fake_astap(monkeypatch, [1, 1], stars=60)
+    result = phot._run_astap_on(frame, 10, 20, "astap", 10, fov_deg=0.72)
+    assert not result.ok and len(calls) == 2
+    assert "stars are trailed" in result.message
+
+
+def test_round_stars_measure_near_one(tmp_path):
+    assert phot._median_star_elongation(_frame(tmp_path)) < 1.3
+
+
+def test_timeout_is_not_given_a_guessed_cause(monkeypatch):
+    monkeypatch.setattr(phot, "find_databases", lambda: (None, ["d50"]))
+    monkeypatch.setattr(phot, "_count_stars", lambda path: 90)
+
+    def timeout(cmd, **kwargs):
+        raise phot.subprocess.TimeoutExpired(cmd, 90)
+
+    monkeypatch.setattr(phot.subprocess, "run", timeout)
+    result = phot._run_astap_on("missing.fits", 10, 20, "astap", 10, fov_deg=0.72)
+    assert "timed out" in result.message and "Likely cause" not in result.message
