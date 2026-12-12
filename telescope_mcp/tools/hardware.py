@@ -511,8 +511,32 @@ def register(server, agent: AgentClient) -> None:
 
     @server.tool()
     def node_autofocus_cancel() -> dict:
-        """Cancel the autofocus run."""
+        """Cancel the autofocus run.
+
+        The sweep moves the focuser back to where it started; check
+        node_autofocus_status (focuser_restored, start_position) or
+        node_focuser_status, and use node_focuser_move(restore=True) if it
+        did not get back.
+        """
         return agent.delete("/api/focus/auto")
+
+    @server.tool()
+    def node_focuser_status() -> dict:
+        """Current focuser position, and where the last autofocus started."""
+        return agent.get("/api/focus/position")
+
+    @server.tool()
+    def node_focuser_move(position: int | None = None,
+                          restore: bool = False) -> dict:
+        """Move the focuser to an absolute step position.
+
+        restore=True returns it to where the last autofocus run started -- the
+        known-good focus to go back to after a cancelled or failed sweep.
+        Refused while autofocus, a schedule or a science exposure is running.
+        """
+        require_non_production("move the focuser")
+        body: dict = {"restore": True} if restore else {"position": position}
+        return agent.post("/api/focus/move", body, timeout=90.0)
 
     @server.tool()
     def node_center_start(ra_hours: float, dec_deg: float) -> dict:

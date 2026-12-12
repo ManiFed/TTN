@@ -43,7 +43,30 @@ class AutofocusError(Exception):
 
 
 class AutofocusCancelled(Exception):
-    """Raised when autofocus is aborted via its cancel_check callback."""
+    """Raised when autofocus is aborted via its cancel_check callback.
+
+    Carries the same restore report as AutofocusError: restored is True when
+    the focuser was confirmed back at start_position, False when the return
+    move failed or read back elsewhere (issue #292).
+    """
+
+    def __init__(self, message: str = "Autofocus cancelled", *,
+                 restored: Optional[bool] = None,
+                 start_position: Optional[int] = None,
+                 restore_error: Optional[str] = None):
+        super().__init__(message)
+        self.restored = restored
+        self.start_position = start_position
+        self.restore_error = restore_error
+
+
+def _is_cancellation(exc: BaseException) -> bool:
+    """True for a camera exposure aborted by the same cancel request."""
+    try:
+        from .camera import ExposureCancelled
+    except Exception:  # pragma: no cover - camera import is optional here
+        return False
+    return isinstance(exc, ExposureCancelled)
 
 
 @dataclass
@@ -157,14 +180,41 @@ def run_autofocus(
 
     samples: list[FocusSample] = []
 
+    def _restore() -> tuple:
+        """Return the focuser to start_position; (restored, error)."""
+        try:
+            move_fn(start_position)
+            if position_fn is not None:
+                # A completed move is not proof of where it ended: confirm
+                # the read-back matches before reporting the restore.
+                readback = int(position_fn())
+                if readback != int(start_position):
+                    raise RuntimeError(
+                        f"focuser reads back position {readback}, "
+                        f"not {start_position}")
+        except Exception as exc:
+            logger.error("Failed to restore focuser to %d: %s", start_position, exc)
+            return False, str(exc)
+        return True, None
+
+    def _restore_note(restored: bool, restore_error: Optional[str]) -> str:
+        if restored:
+            return f" Focuser returned to start position {start_position}."
+        return (f" WARNING: could not confirm the focuser returned to start "
+                f"position {start_position} ({restore_error}); it may still be "
+                f"at a sweep position.")
+
+    def _cancel() -> "AutofocusCancelled":
+        logger.warning("Autofocus cancelled — returning focuser to %d", start_position)
+        restored, restore_error = _restore()
+        return AutofocusCancelled(
+            "Autofocus cancelled." + _restore_note(restored, restore_error),
+            restored=restored, start_position=start_position,
+            restore_error=restore_error)
+
     def _check_cancel():
         if cancel_check is not None and cancel_check():
-            logger.warning("Autofocus cancelled — returning focuser to %d", start_position)
-            try:
-                move_fn(start_position)
-            except Exception as exc:  # best-effort restore
-                logger.error("Failed to restore focuser position: %s", exc)
-            raise AutofocusCancelled("Autofocus cancelled")
+            raise _cancel()
 
     logger.info(
         "Autofocus: sweeping %d positions [%d … %d] step %d around start %d",
@@ -173,11 +223,30 @@ def run_autofocus(
 
     for idx, pos in enumerate(positions):
         _check_cancel()
-        move_fn(pos)
-        if settle_s > 0:
-            time.sleep(settle_s)
-
-        metric = _measure_median(measure_fn, samples_per_point)
+        try:
+            move_fn(pos)
+            if settle_s > 0:
+                time.sleep(settle_s)
+            metric = _measure_median(measure_fn, samples_per_point)
+        except AutofocusCancelled:
+            raise
+        except Exception as exc:
+            # A cancel usually lands while the camera is exposing, so it
+            # arrives here as the camera's own ExposureCancelled. It, and any
+            # other mid-sweep failure (a move or readout timeout), used to
+            # escape without moving the focuser back, leaving it at an
+            # unknown sweep position (issue #292).
+            if _is_cancellation(exc) or (cancel_check is not None and cancel_check()):
+                raise _cancel() from exc
+            logger.error("Autofocus aborted at position %d: %s", pos, exc)
+            restored, restore_error = _restore()
+            raise AutofocusError(
+                f"Autofocus aborted at focuser position {pos} "
+                f"(sample {idx + 1}/{total}): {exc}."
+                + _restore_note(restored, restore_error),
+                restored=restored, start_position=start_position,
+                restore_error=restore_error,
+            ) from exc
         sample = FocusSample(position=pos, fwhm=metric)
         samples.append(sample)
         logger.info(
@@ -194,28 +263,8 @@ def run_autofocus(
     if not measured:
         # Nothing usable — put the focuser back where it started, and say
         # whether that return move was actually acknowledged.
-        restored = True
-        restore_error = None
-        try:
-            move_fn(start_position)
-            if position_fn is not None:
-                # A completed move is not proof of where it ended: confirm
-                # the read-back matches before reporting the restore.
-                readback = int(position_fn())
-                if readback != int(start_position):
-                    raise RuntimeError(
-                        f"focuser reads back position {readback}, "
-                        f"not {start_position}")
-        except Exception as exc:
-            restored = False
-            restore_error = str(exc)
-            logger.error("Failed to restore focuser to %d: %s", start_position, exc)
-        restore_note = (
-            f" Focuser returned to start position {start_position}."
-            if restored else
-            f" WARNING: could not confirm the focuser returned to start position "
-            f"{start_position} ({restore_error}); it may still be at a sweep position."
-        )
+        restored, restore_error = _restore()
+        restore_note = _restore_note(restored, restore_error)
         raise AutofocusError(
             "Autofocus failed: no stars detected at any focuser position. "
             "Check that the target field contains stars and the exposure is long enough."
@@ -274,6 +323,25 @@ def _measure_median(measure_fn: Callable[[], Optional[float]], n: int) -> Option
     return vals[len(vals) // 2]
 
 
+def focus_frame(data, *, bayer: bool, full_scale: Optional[float] = None):
+    """The image autofocus measures: hot pixels removed, mosaics as luminance.
+
+    The same preparation ASTAP solving got in #293: isolated hot pixels are
+    replaced first (bayer_luminance would otherwise spread each one into a
+    2x2 fake star), then a Bayer mosaic is averaged to luminance so stars are
+    smooth blobs rather than a checkerboard. Mono frames only lose hot pixels.
+    """
+    from src.photometry import _replace_hot_pixels
+
+    if getattr(data, "ndim", 0) != 2:
+        return data
+    cleaned = _replace_hot_pixels(data)
+    if bayer:
+        from src.telescope_specs import bayer_luminance
+        return bayer_luminance(cleaned, full_scale)
+    return cleaned
+
+
 def autofocus_device(
     focuser,
     camera,
@@ -297,8 +365,14 @@ def autofocus_device(
     """
     import numpy as np
     from src.photometry import _estimate_fwhm
+    from src.telescope_specs import camera_number, is_bayer_camera
 
     start_position = focuser.position()
+    # Seestar frames are a raw colour mosaic. Measured as-is, the Bayer
+    # checkerboard breaks up every star and isolated hot pixels pass for
+    # sharp ones, so no sweep position gave a real FWHM (issue #292).
+    bayer = is_bayer_camera(camera)
+    full_scale = camera_number(camera, "maxadu") if bayer else None
 
     def move_fn(position: int) -> None:
         focuser.move(position)  # blocking in the Focuser wrapper
@@ -306,11 +380,14 @@ def autofocus_device(
     def measure_fn() -> Optional[float]:
         camera.expose(exposure_s, readout_timeout=readout_timeout,
                       cancel_check=cancel_check)
-        data = np.asarray(camera.image_array(), dtype=float)
+        # Bound the download as well: the 300 s default let one stalled
+        # Seestar imagearray transfer hang the sweep mid-run.
+        data = np.asarray(camera.image_array(timeout=readout_timeout), dtype=float)
         # ALPACA delivers ImageArray column-major (x, y); transpose to (row, col)
         # so the FWHM stamps line up with the image the same way photometry sees it.
         if data.ndim == 2:
             data = data.T
+        data = focus_frame(data, bayer=bayer, full_scale=full_scale)
         # Ask for NaN instead of the 4.0 px photometry fallback, so a frame
         # with too few stars reads as "no stars" (None) rather than as a sharp
         # 4 px sample. Badly defocused frames lose their stars first, and the

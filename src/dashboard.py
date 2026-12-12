@@ -3298,7 +3298,19 @@ _focus_state: dict = {
     "result":     None,  # AutofocusResult.as_dict() on success
     "error":      None,
     "focuser_restored": None,  # False: failed run could not confirm restore
+    # Focuser position before the last sweep started; POST /api/focus/move
+    # with restore=true goes back there (issue #292).
+    "start_position": None,
+    "restore_error": None,  # why the last restore failed, when it did
 }
+
+
+def _forget_focus_restore_target() -> None:
+    """A recorded start position belongs to the focuser it was read from."""
+    with _focus_lock:
+        _focus_state["start_position"] = None
+        _focus_state["focuser_restored"] = None
+        _focus_state["restore_error"] = None
 
 
 def _run_autofocus_bg(
@@ -3327,7 +3339,7 @@ def _run_autofocus_bg(
             run_id = run_id  # admission already initialised this run's state
         if _focus_state.get("run_id") == run_id and not _focus_state.get("running"):
             _focus_state.update({
-                "focuser_restored": None,
+                "focuser_restored": None, "restore_error": None,
                 "running": True, "cancelled": False, "samples": [],
                 "current": 0, "total": 0, "result": None, "error": None,
             })
@@ -3352,6 +3364,13 @@ def _run_autofocus_bg(
 
     try:
         with _device_lock:
+            try:
+                start_pos = int(_foc.position())
+            except Exception:
+                start_pos = None
+            with _focus_lock:
+                if _owns():
+                    _focus_state["start_position"] = start_pos
             result = autofocus_device(
                 _foc, _cam,
                 exposure_s=exposure_s,
@@ -3369,16 +3388,23 @@ def _run_autofocus_bg(
                 _focus_state["result"]  = result.as_dict()
                 _focus_state["error"]   = None
                 _focus_state["focuser_restored"] = None
+                _focus_state["start_position"] = result.start_position
                 _focus_state["running"] = False
         with _state_lock:
             _state["focuser"]["position"] = result.best_position
         logger.info("Autofocus finished — best position %d", result.best_position)
-    except AutofocusCancelled:
+    except AutofocusCancelled as exc:
         with _focus_lock:
             if _owns():
                 _focus_state["error"]   = "cancelled"
                 _focus_state["running"] = False
-        logger.warning("Autofocus cancelled by user")
+                # Say whether the focuser is back where it started, so a
+                # cancelled run never leaves its position unknown (#292).
+                _focus_state["focuser_restored"] = getattr(exc, "restored", None)
+                _focus_state["restore_error"] = getattr(exc, "restore_error", None)
+                if getattr(exc, "start_position", None) is not None:
+                    _focus_state["start_position"] = exc.start_position
+        logger.warning("Autofocus cancelled by user: %s", exc)
     except (AutofocusError, Exception) as exc:
         with _focus_lock:
             if not _owns():
@@ -3388,6 +3414,9 @@ def _run_autofocus_bg(
             # Distinguish "no measurement, focuser restored" from "no
             # measurement and the focuser position is unconfirmed".
             _focus_state["focuser_restored"] = getattr(exc, "restored", None)
+            _focus_state["restore_error"] = getattr(exc, "restore_error", None)
+            if getattr(exc, "start_position", None) is not None:
+                _focus_state["start_position"] = exc.start_position
         logger.error("Autofocus failed: %s", exc)
     finally:
         with _focus_lock:
@@ -3678,7 +3707,77 @@ _stack_state: dict = {
     "snr_gain":        0.0,
     "error":           None,
     "finished":        False,
+    # Issue #294: say why a stack is not growing instead of sitting at 0/N.
+    "status":          "idle",
+    "waiting_on":      None,
+    "frames_failed":   0,
+    "last_reason":     None,
+    "last_error":      None,
 }
+
+# Issue #294: give up on a live stack whose frames keep failing to capture,
+# or that cannot get the camera, instead of sitting at 0/N for the night.
+_STACK_MAX_CONSECUTIVE_CAPTURE_FAILURES = 3
+_STACK_DEVICE_WAIT_MIN_S = 120.0
+
+
+def _stack_device_holder() -> Optional[str]:
+    """Best-effort name of the run that is holding the camera/mount."""
+    try:
+        with _focus_lock:
+            if _focus_state.get("running"):
+                return "autofocus"
+        with _center_lock:
+            if _center_state.get("running"):
+                return "auto-centering"
+        with _scan_lock:
+            if _scan_state.get("running"):
+                return "horizon scan"
+        with _sched_lock:
+            if _sched_state.get("running"):
+                return "schedule"
+        if _manual_expose_owns_camera():
+            return "manual exposure"
+    except Exception:
+        pass
+    return None
+
+
+def _acquire_device_for_stack(cancelled, budget_s: Optional[float]) -> bool:
+    """Take _device_lock for one stack frame without hanging forever.
+
+    Polls so a stop request still lands while another run (autofocus, a
+    centering run) holds the camera, and publishes what the stack is waiting
+    on (issue #294: a stack sat at 0/12 behind a stuck autofocus with no
+    reason shown). Returns False when cancelled or the budget ran out.
+    """
+    if _device_lock.acquire(blocking=False):
+        return True
+    start = time.monotonic()
+    holder = _stack_device_holder()
+    logger.warning("Live stacking: waiting for the camera (held by %s)",
+                   holder or "another operation")
+    with _stack_lock:
+        _stack_state["status"] = "waiting_for_camera"
+        _stack_state["waiting_on"] = holder or "another operation"
+    try:
+        while True:
+            if cancelled():
+                return False
+            if _device_lock.acquire(timeout=0.5):
+                return True
+            if budget_s is not None and time.monotonic() - start >= budget_s:
+                return False
+            now_holder = _stack_device_holder()
+            if now_holder and now_holder != holder:
+                holder = now_holder
+                with _stack_lock:
+                    _stack_state["waiting_on"] = holder
+    finally:
+        with _stack_lock:
+            if _stack_state.get("status") == "waiting_for_camera":
+                _stack_state["status"] = "running"
+                _stack_state["waiting_on"] = None
 
 
 def _run_stacking_bg(
@@ -3721,11 +3820,19 @@ def _run_stacking_bg(
             "last_offset": [0.0, 0.0], "snr_gain": 0.0,
             "error": None, "finished": False,
             "export_path": None, "export_science": bool(export_science),
+            "status": "running", "waiting_on": None, "frames_failed": 0,
+            "last_reason": None, "last_error": None,
         })
 
     def _cancelled() -> bool:
         with _stack_lock:
             return _stack_state["cancelled"]
+
+    # An unattended imaging handoff waits as long as it has to; a stack
+    # someone asked for gives up rather than sitting at 0/N (issue #294).
+    device_wait_s = (None if is_science_capture else
+                     max(_STACK_DEVICE_WAIT_MIN_S, 2.0 * (exposure_s + 60.0)))
+    consecutive_failures = 0
 
     try:
         for i in range(n_frames):
@@ -3742,19 +3849,53 @@ def _run_stacking_bg(
                         "stopped: science capture active (issue #116)"
                     )
                 break
+            if not _acquire_device_for_stack(_cancelled, device_wait_s):
+                if _cancelled():
+                    logger.info("Live stacking cancelled while waiting for the camera")
+                    break
+                holder = _stack_device_holder() or "another operation"
+                msg = (f"stopped: camera stayed busy ({holder}) for "
+                       f"{device_wait_s:.0f} s; no frame {i + 1} captured "
+                       f"(issue #294)")
+                logger.error("Live stacking: %s", msg)
+                with _stack_lock:
+                    _stack_state["error"] = msg
+                    _stack_state["last_reason"] = msg
+                break
             try:
-                with _device_lock:
+                try:
                     # Under the lock, any filter move has finished.
                     if stacker.filter_name is None:
                         stacker.filter_name = _selected_filter_name()
                     _cam.expose(exposure_s, readout_timeout=60.0, cancel_check=_cancelled)
                     img = _cam.image_array()
+                finally:
+                    _device_lock.release()
             except ExposureCancelled:
                 logger.info("Live stacking: exposure cancelled")
                 break
             except Exception as exc:
                 logger.error("Live stacking: frame %d capture failed: %s", i + 1, exc)
+                consecutive_failures += 1
+                reason = f"frame {i + 1} capture failed: {exc}"[:300]
+                with _stack_lock:
+                    _stack_state["frames_failed"] = int(
+                        _stack_state.get("frames_failed") or 0) + 1
+                    _stack_state["last_error"] = reason
+                    _stack_state["last_reason"] = reason
+                # The unattended imaging handoff owns this worker and does not
+                # watch for it ending, so keep retrying there: a camera that
+                # recovers should still get the rest of the night's frames.
+                if (not is_science_capture and consecutive_failures
+                        >= _STACK_MAX_CONSECUTIVE_CAPTURE_FAILURES):
+                    msg = (f"stopped: {consecutive_failures} frames in a row "
+                           f"failed to capture; last: {exc}")[:300]
+                    logger.error("Live stacking: %s", msg)
+                    with _stack_lock:
+                        _stack_state["error"] = msg
+                    break
                 continue
+            consecutive_failures = 0
 
             import numpy as np
             from src.telescope_specs import (
@@ -3787,6 +3928,7 @@ def _run_stacking_bg(
                     "frames_rejected": stacker.frames_rejected,
                     "last_offset":     list(info["offset"]),
                     "snr_gain":        round(stacker.snr_gain(), 2),
+                    "last_reason":     info.get("reason"),
                 })
 
         # Final preview render so the UI always ends on the best image.
@@ -3814,6 +3956,8 @@ def _run_stacking_bg(
         with _stack_lock:
             _stack_state["running"]  = False
             _stack_state["finished"] = True
+            _stack_state["status"]   = "finished"
+            _stack_state["waiting_on"] = None
             if export_path:
                 _stack_state["export_path"] = export_path
         logger.info("Live stacking complete — %d frames stacked (SNR gain ~%.1f×)%s",
@@ -3823,6 +3967,8 @@ def _run_stacking_bg(
         with _stack_lock:
             _stack_state["error"]   = str(exc)
             _stack_state["running"] = False
+            _stack_state["status"]  = "failed"
+            _stack_state["waiting_on"] = None
         logger.error("Live stacking crashed: %s", exc)
 
 
@@ -5733,6 +5879,7 @@ def _do_connect(host: str, port: int, set_as_default: bool = False) -> tuple[dic
     # Focuser and filter wheel are probed whatever config.yaml says: shipped
     # configs had them disabled, which left autofocus unusable (issue #201).
     _foc = _connect_optional("focuser", Focuser, host, port, devices, api_ver)
+    _forget_focus_restore_target()
     _wheel = _connect_optional("filterwheel", FilterWheel, host, port, devices, api_ver)
     if _foc is not None:
         try:
@@ -6020,6 +6167,7 @@ def api_disconnect():
                 _foc.disconnect()
         except Exception:
             pass
+        _forget_focus_restore_target()
         try:
             if _wheel is not None:
                 _wheel.disconnect()
@@ -6839,6 +6987,28 @@ def api_move_axis():
         return jsonify({"error": "Move-axis command failed"}), 500
 
 
+_DEFAULT_MAX_EXPOSURE_S = 30.0
+
+
+def _configured_max_exposure_s() -> float:
+    """Per-sub exposure cap from ``photometry.max_exposure_s`` (issue #296).
+
+    ``_load_config()`` already fills an unset value from the telescope
+    catalog, so the 30 s default only applies when the model is unknown.
+    A non-numeric, non-finite or non-positive value falls back to the
+    default rather than disabling the cap.
+    """
+    try:
+        raw = (_load_config().get("photometry") or {}).get(
+            "max_exposure_s", _DEFAULT_MAX_EXPOSURE_S)
+        limit = float(raw)
+    except Exception:
+        return _DEFAULT_MAX_EXPOSURE_S
+    if not math.isfinite(limit) or limit <= 0:
+        return _DEFAULT_MAX_EXPOSURE_S
+    return limit
+
+
 @app.route("/api/camera/expose", methods=["POST"])
 def api_expose():
     if _cam is None:
@@ -6865,6 +7035,21 @@ def api_expose():
         return jsonify({"error": "count must be >= 1"}), 400
     if count > 50:
         return jsonify({"error": "count must be <= 50"}), 400
+
+    # Enforce the configured sub-frame cap: node_expose took a 60 s frame on
+    # a node configured with max_exposure_s: 30 (issue #296).  Reject before
+    # reserving the capture latch so nothing is started.
+    max_exposure_s = _configured_max_exposure_s()
+    if not math.isfinite(duration) or duration > max_exposure_s:
+        return jsonify({
+            "ok": False,
+            "error": (f"Requested exposure {duration:g} s exceeds "
+                       f"max_exposure_s {max_exposure_s:g} s; request "
+                       f"{max_exposure_s:g} s or less"),
+            "code": "exposure_exceeds_max",
+            "requested_exposure_s": duration if math.isfinite(duration) else None,
+            "max_exposure_s": max_exposure_s,
+        }), 400
 
     # Fail-fast budget: exposure + modest readout, not the camera's 120 s
     # default which left MCP callers watching exposing:true for minutes with
@@ -7927,6 +8112,10 @@ def api_horizon_scan_start():
     with _scan_lock:
         if _scan_state["running"]:
             return jsonify({"error": "Scan already running"}), 409
+    with _stack_lock:
+        if _stack_state.get("running"):
+            return jsonify({"error": "Live stacking in progress — stop it "
+                                     "before a horizon scan"}), 409
 
     data        = request.get_json(force=True) or {}
     floor_alt   = max(5.0,  min(45.0, float(data.get("floor_alt",   25.0))))
@@ -7984,6 +8173,12 @@ def api_autofocus_start():
     with _focus_lock:
         if _focus_state["running"]:
             return jsonify({"error": "Autofocus already running"}), 409
+    with _stack_lock:
+        if _stack_state.get("running"):
+            # Autofocus holds the camera for its whole sweep; a stack started
+            # first would sit at 0/N behind it (issue #294).
+            return jsonify({"error": "Live stacking in progress — stop it "
+                                     "before autofocus"}), 409
     with _scan_lock:
         if _scan_state["running"]:
             return jsonify({"error": "Horizon scan in progress — wait for it to finish"}), 409
@@ -8025,7 +8220,7 @@ def api_autofocus_start():
         _focus_state.update({
             "run_id": run_id, "running": True, "cancelled": False,
             "samples": [], "current": 0, "total": 0, "result": None,
-            "error": None, "focuser_restored": None,
+            "error": None, "focuser_restored": None, "restore_error": None,
         })
         # Lock order everywhere here: _focus_lock, then _state_lock.
         with _state_lock:
@@ -8069,6 +8264,111 @@ def api_autofocus_cancel():
 def api_autofocus_status():
     with _focus_lock:
         return jsonify(dict(_focus_state))
+
+
+@app.route("/api/focus/position", methods=["GET"])
+def api_focus_position():
+    """Where the focuser is now, and where the last autofocus started."""
+    with _focus_lock:
+        start_pos = _focus_state.get("start_position")
+        af_running = bool(_focus_state.get("running"))
+        restored = _focus_state.get("focuser_restored")
+        restore_error = _focus_state.get("restore_error")
+    if _foc is None:
+        return jsonify({"connected": False, "position": None,
+                        "autofocus_start_position": start_pos,
+                        "autofocus_running": af_running})
+    try:
+        position = int(_foc.position())
+        moving = bool(_foc.is_moving())
+    except Exception as exc:
+        logger.warning("Could not read the focuser: %s", exc)
+        return jsonify({"connected": True, "position": None,
+                        "error": "Could not read the focuser — see the node log",
+                        "autofocus_start_position": start_pos,
+                        "autofocus_running": af_running}), 502
+    return jsonify({"connected": True, "position": position, "moving": moving,
+                    "autofocus_start_position": start_pos,
+                    "autofocus_running": af_running,
+                    "last_autofocus_restored": restored,
+                    "last_autofocus_restore_error": restore_error})
+
+
+def _focus_move_refusal() -> Optional[str]:
+    """Why a manual focuser move must not run now, or None."""
+    with _focus_lock:
+        if _focus_state["running"]:
+            return "Autofocus running — cancel it first"
+    with _sched_lock:
+        if _sched_state.get("running"):
+            return "Schedule running — abort it first"
+    if not _preview_commands_allowed():
+        return "Science capture active — refusing to move the focuser mid-exposure"
+    return None
+
+
+@app.route("/api/focus/move", methods=["POST"])
+def api_focus_move():
+    """Move the focuser to an absolute position, or back to where the last
+    autofocus started (restore=true) — the recovery path after a cancelled or
+    failed sweep (issue #292)."""
+    if _foc is None:
+        with _state_lock:
+            reason = _state["focuser"]["error"]
+        return jsonify({"error": reason or "Focuser not connected"}), 400
+    refusal = _focus_move_refusal()
+    if refusal:
+        return jsonify({"error": refusal}), 409
+    with _focus_lock:
+        start_pos = _focus_state.get("start_position")
+
+    data = request.get_json(force=True, silent=True) or {}
+    if data.get("restore"):
+        if start_pos is None:
+            return jsonify({"error": "No autofocus start position recorded — "
+                                     "pass an explicit position"}), 400
+        target = int(start_pos)
+    else:
+        try:
+            target = int(data["position"])
+        except (KeyError, TypeError, ValueError):
+            return jsonify({"error": "Provide an integer 'position', or "
+                                     "restore=true"}), 400
+    cfg = _load_config().get("autofocus", {}) or {}
+    lo, hi = cfg.get("min_position"), cfg.get("max_position")
+    if target < 0 or (lo is not None and target < int(lo)) or \
+            (hi is not None and target > int(hi)):
+        return jsonify({"error": f"Position {target} is outside the focuser's "
+                                 f"allowed travel"}), 400
+
+    if not _device_lock.acquire(timeout=5.0):
+        return jsonify({"error": "Devices busy — try again shortly"}), 409
+    try:
+        # Re-check under the device lock: a schedule, autofocus or science
+        # capture may have started while this request waited for it, and the
+        # capture workers release the lock between frames. Holding the lock
+        # through the move keeps them from taking a frame mid-move.
+        refusal = _focus_move_refusal()
+        if refusal:
+            return jsonify({"error": refusal}), 409
+        _foc.move(target)
+        readback = int(_foc.position())
+    except Exception as exc:
+        logger.error("Focuser move to %d failed: %s", target, exc)
+        return jsonify({"error": "Focuser move failed — see the node log",
+                        "requested": target}), 502
+    finally:
+        _device_lock.release()
+    with _state_lock:
+        _state["focuser"]["position"] = readback
+    if data.get("restore") and readback == target:
+        with _focus_lock:
+            if not _focus_state["running"]:
+                _focus_state["focuser_restored"] = True
+                _focus_state["restore_error"] = None
+    logger.info("Focuser moved to %d (requested %d)", readback, target)
+    return jsonify({"ok": readback == target, "position": readback,
+                    "requested": target})
 
 
 # ── Auto-centering (plate-solve goto refinement) ──────────────────────────────

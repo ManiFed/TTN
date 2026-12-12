@@ -97,8 +97,15 @@ class FocuserFilterWheelTest(unittest.TestCase):
 
     def test_stack_records_the_filter_once_it_holds_the_device(self):
         class MoveFinishesWhileWaiting:
-            def __enter__(self):
+            def acquire(self, blocking=True, timeout=-1):
                 dash._state["filterwheel"]["name"] = "IR"
+                return True
+
+            def release(self):
+                pass
+
+            def __enter__(self):
+                self.acquire()
 
             def __exit__(self, *exc):
                 return False
