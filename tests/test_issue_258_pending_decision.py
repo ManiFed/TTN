@@ -105,6 +105,39 @@ def _call(server, name, args=None):
     return "".join(getattr(c, "text", "") for c in getattr(result, "content", []))
 
 
+class WaitingItemTest(_NodeState):
+    """An item waiting for its start time does not slew once a decision is
+    pending (review on #309)."""
+
+    def test_pending_decision_during_the_start_wait_stops_the_slew(self):
+        import threading
+        import time
+        dash = self.dash
+        with dash._tonight_lock:
+            dash._tonight.clear()
+        tel = MagicMock()
+
+        def _decision_arrives():
+            time.sleep(0.3)
+            dash._on_cloud_tonight(dict(PENDING))
+
+        threading.Thread(target=_decision_arrives, daemon=True).start()
+        item = {"target": "SS Cyg", "ra": 21.71, "dec": 43.59,
+                "expDur": 30, "expCount": 1, "startTime": "",
+                "starts_at_utc": ""}
+        with patch.object(dash, "_tel", tel), \
+                patch.object(dash, "_start_wait_seconds", return_value=3.0):
+            item["startTime"] = "23:59"
+            t0 = time.monotonic()
+            dash._run_schedule_observation(0, item)
+        self.assertLess(time.monotonic() - t0, 2.5)
+        tel.begin_slew.assert_not_called()
+        with dash._sched_lock:
+            self.assertEqual(dash._sched_state["current_item_outcome"], "skipped")
+            self.assertIn("tonight intent",
+                          dash._sched_state["current_failure_reason"])
+
+
 class TonightAcceptWithoutScheduleTest(unittest.TestCase):
     def setUp(self):
         from telescope_mcp.client import AgentClient, CloudClient

@@ -9495,8 +9495,24 @@ def _run_schedule_observation(idx: int, item: dict) -> None:
     if wait_s > 0:
         logger.info("Schedule: waiting %.0f s for %s", wait_s, target)
         deadline = time.monotonic() + wait_s
-        while time.monotonic() < deadline and not _sched_cancelled():
+        while (time.monotonic() < deadline and not _sched_cancelled()
+               and _tonight_allows_observing()):
             time.sleep(1)
+
+    # Issue #258: a pending decision no longer cancels a running schedule, so
+    # an item that was waiting for its start time must look at tonight's
+    # intent again before it slews (review on #309).
+    if not _sched_cancelled() and not _tonight_allows_observing():
+        reason = (_tonight_intent().get("reason")
+                  or _tonight_intent().get("status")
+                  or "tonight intent says stop")
+        logger.info("Schedule: not slewing to %s — tonight's intent says stop (%s)",
+                    target, reason)
+        with _sched_lock:
+            _sched_state["current_item_outcome"] = "skipped"
+            _sched_state["current_failure_reason"] = (
+                f"tonight intent: {reason}")[:300]
+        return
 
     if latest_start_utc:
         try:
