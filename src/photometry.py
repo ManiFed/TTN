@@ -1732,7 +1732,10 @@ def _replace_hot_pixels(data: np.ndarray) -> np.ndarray:
     it looks like a star. Those fake stars filled the solver's brightest-star
     list and every luminance solve failed (CI: simulated centering tests).
     A pixel is replaced by the median of its four same-colour neighbours (2 px
-    away) only when it stands more than 8 sigma above all four of them.
+    away) only when it stands more than 8 sigma above all four of them and its
+    brightest direct neighbour (one pixel away) is below a fifth of the spike's
+    height above the local level. Even a one-pixel-wide star raises the pixels
+    beside its peak well above that, so compact stars keep their peaks.
     """
     a = np.asarray(data, dtype=np.float32)
     if a.ndim != 2 or min(a.shape) < 5:
@@ -1742,9 +1745,14 @@ def _replace_hot_pixels(data: np.ndarray) -> np.ndarray:
     nb = np.stack([pad[0:h, 2:2 + w], pad[4:4 + h, 2:2 + w],
                    pad[2:2 + h, 0:w], pad[2:2 + h, 4:4 + w]])
     med_nb = np.median(nb, axis=0)
+    adjacent = np.stack([pad[1:1 + h, 2:2 + w], pad[3:3 + h, 2:2 + w],
+                         pad[2:2 + h, 1:1 + w], pad[2:2 + h, 3:3 + w]])
     sigma = float(np.median(np.abs(a - np.median(a)))) * 1.4826
     margin = 8.0 * max(sigma, 1.0)
-    bad = (a - nb.max(axis=0)) > margin
+    level = med_nb  # same-colour neighbours 2 px away: local level, not the star
+    spike = a - level
+    bad = (((a - nb.max(axis=0)) > margin)
+           & ((adjacent.max(axis=0) - level) < 0.2 * spike))
     out = a.copy()
     out[bad] = med_nb[bad]
     return out

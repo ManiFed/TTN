@@ -204,3 +204,15 @@ def test_hot_pixels_are_removed_before_luminance_but_stars_stay(tmp_path, astap)
     assert seen[50, 90] > 5000  # the real star survives
     with fits.open(frame) as hdul:
         assert np.array_equal(hdul[0].data, before)  # frame itself untouched
+
+
+def test_compact_star_peaks_survive_hot_pixel_replacement():
+    yy, xx = np.mgrid[0:80, 0:80]
+    rng = np.random.default_rng(3)
+    for sigma in (0.8, 1.0, 1.5):
+        img = rng.normal(500, 5, (80, 80)).astype(np.float32)
+        img += (6000 * np.exp(-((yy - 40) ** 2 + (xx - 40) ** 2) / (2 * sigma ** 2))).astype(np.float32)
+        img[15, 60] += 12000  # hot pixel
+        out = phot._replace_hot_pixels(img)
+        assert out[40, 40] == img[40, 40], sigma  # star peak untouched
+        assert out[15, 60] < 1000  # hot pixel removed
