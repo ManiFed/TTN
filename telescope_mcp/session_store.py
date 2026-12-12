@@ -59,6 +59,34 @@ def load(path: Path | None = None, expected_base: str | None = None) -> str | No
     return str(token)
 
 
+def missing_reason(path: Path | None = None,
+                   expected_base: str | None = None) -> str:
+    """Why there is no usable saved sign-in, in plain words (issue #257).
+
+    The member's MCP sign-in lives in this file, not in the macOS keychain,
+    so a denied keychain prompt is never the reason this chat is signed out.
+    """
+    p = path or session_path()
+    try:
+        text = p.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return (f"This computer has no saved sign-in ({p} does not exist): "
+                "it was never signed in here, or was signed out.")
+    except OSError as exc:
+        return f"The saved sign-in at {p} could not be read ({exc})."
+    try:
+        data = json.loads(text) if text else None
+    except json.JSONDecodeError:
+        return f"The saved sign-in at {p} is from an older version and cannot be used."
+    if not isinstance(data, dict) or not data.get("token"):
+        return f"The saved sign-in at {p} is empty."
+    stored = _normalise_base(data.get("cloud_base"))
+    if expected_base is not None and stored != _normalise_base(expected_base):
+        return (f"The saved sign-in at {p} is for {stored or 'an unknown cloud'}, "
+                f"not {_normalise_base(expected_base)}.")
+    return "The saved sign-in could not be used."
+
+
 def save(token: str, path: Path | None = None, cloud_base: str | None = None) -> None:
     if not token or not _normalise_base(cloud_base):
         clear(path)

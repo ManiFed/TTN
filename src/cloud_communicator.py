@@ -537,6 +537,10 @@ class CloudCommunicator:
         self.status["credential_store_backend"] = snap.get(
             "credential_store_backend", self.status.get("credential_store_backend")
         )
+        # Issue #257: say why credentials are missing, not just that they are.
+        self.status["credential_store_read_denied"] = bool(
+            snap.get("credential_store_read_denied"))
+        self.status["credential_store_problem"] = snap.get("credential_store_problem")
         err = snap.get("credential_store_error")
         if err:
             self.status["credential_store_error"] = err
