@@ -8,10 +8,12 @@ is a real instrument on the other end and it can be pointed at the sun.
 
 from __future__ import annotations
 
+import math
 import time
 
 from ..client import AgentClient
-from ..guard import require_confirmation, require_non_production, untrusted
+from ..guard import (GuardError, require_confirmation, require_non_production,
+                     untrusted)
 from ..redact import redact
 
 
@@ -368,6 +370,41 @@ def register(server, agent: AgentClient) -> None:
         """
         require_non_production("slew the telescope")
         return agent.post("/api/slew", {"ra": ra_hours, "dec": dec_deg}, timeout=120.0)
+
+    @server.tool()
+    def node_mount_sync(ra_hours: float, dec_deg: float,
+                        confirm: bool = False) -> dict:
+        """Sync the mount to a solved sky position (Alpaca SyncToCoordinates).
+
+        Use when a plate solve shows the mount's reported RA/Dec is off from
+        where the telescope really points (issue #297): pass the SOLVED
+        position of the frame centre. It does not move the mount; it tells it
+        "you are pointed here", so later slews land correctly.
+
+        Units: ra_hours is RIGHT ASCENSION IN HOURS, 0 <= ra < 24 (same as
+        node_slew). A solve reported in degrees must be divided by 15 first
+        (RA 37.151 deg = 2.4767 h). dec_deg is degrees, -90..90.
+
+        Requires confirm=true. Refused while a science capture runs, after a
+        stand-down, while the mount slews, when the system is unsafe or the
+        position is below the horizon, and when the requested position is more
+        than 15 degrees from the mount's current readback (a wrong solve or the
+        wrong RA unit). Returns the mount position before and after.
+        """
+        require_non_production("sync the telescope mount")
+        require_confirmation(confirm, "sync the telescope mount to new coordinates")
+        for name, value in (("ra_hours", ra_hours), ("dec_deg", dec_deg)):
+            if isinstance(value, bool) or not math.isfinite(float(value)):
+                raise GuardError(f"{name} must be a finite number")
+        if not (0.0 <= ra_hours < 24.0):
+            raise GuardError(
+                "ra_hours must be in hours, 0 <= ra < 24. If this came from a "
+                "plate solve in degrees, divide by 15.")
+        if not (-90.0 <= dec_deg <= 90.0):
+            raise GuardError("dec_deg must be in degrees, -90 to 90")
+        return agent.post("/api/telescope/sync",
+                          {"ra": float(ra_hours), "dec": float(dec_deg),
+                           "confirm": True}, timeout=60.0)
 
     @server.tool()
     def node_nudge(direction: str, arcsec: float = 60.0) -> dict:

@@ -5,7 +5,7 @@ because the product has two backends:
 
 | Server | Wraps | Tools | Who runs it |
 |---|---|---|---|
-| `local_server` | both backends | 130 | the computer attached to a telescope |
+| `local_server` | both backends | 131 | the computer attached to a telescope |
 | `cloud_server` | `api.thetelescope.net` (cloud/server.py) | 79 | anyone, from anywhere |
 
 The node server is a **superset**, not a sibling. Linking a telescope spans both
