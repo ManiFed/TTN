@@ -48,7 +48,7 @@ class FakeCamera:
     def expose(self, *_a, **_k):
         pass
 
-    def image_array(self):
+    def image_array(self, timeout=None):
         d = abs(self.focuser.pos - BEST)
         if d >= 250:
             img = _frame(3.0, 0)          # nothing detectable
@@ -79,7 +79,7 @@ def test_too_few_stars_reads_as_no_measurement():
 
 def test_all_blank_sweep_fails_and_restores_start():
     class Blank(FakeCamera):
-        def image_array(self):
+        def image_array(self, timeout=None):
             return _frame(3.0, 0).T
 
     foc = FakeFocuser(1500)
