@@ -181,8 +181,16 @@ def center_on_target(
     target_ra / target_dec     – desired frame centre, in **degrees**.
     tolerance_arcmin           – stop once the centre is within this of target.
     max_iterations             – give up after this many solve attempts.
-    max_correction_deg         – clamp per-step correction (guards against a wild
-                                 mis-solve flinging the mount away).
+    max_correction_deg         – per-step correction clamp for solved misses up
+                                 to this size (guards a near-target refinement
+                                 against a small mis-solve). A solved miss
+                                 LARGER than this is corrected in full in one
+                                 step, without sync (issue #263: a constant
+                                 ~9-19 deg pointing-model error must be
+                                 recoverable on the default no-sync device
+                                 path). Exposure: a wild mis-solve above this
+                                 size can command a large slew; each such slew
+                                 is plate-solved again before success.
     cancel_check()             – polled each iteration; True raises CenteringCancelled.
     progress_cb(iteration)     – called after each iteration with a CenterIteration.
     sync_fn(ra_hours, dec_deg) – optional mount sync. Used once, when the solved
@@ -205,9 +213,7 @@ def center_on_target(
     last_error: Optional[float] = None
     last_solve_error: Optional[str] = None
     synced = False
-    # Set when the mount refused the sync: the big solved miss is then real
-    # and is corrected in full rather than in clamped steps (issue #148).
-    sync_refused = False
+    sync_refused = False  # a refused sync keeps later steps unclamped
     # Secant (Broyden) model of where the mount really points near the
     # target, solved ~= prev_solved + jac @ (commanded - prev_commanded).
     # It starts as "a constant offset" (identity) and learns how the error
@@ -312,7 +318,15 @@ def center_on_target(
         if sync_fn is not None and not synced and error > max_correction_deg * 60.0:
             synced = True
             try:
+                logger.warning(
+                    "Mount sync requested after a %.2f° plate-solve pointing error — "
+                    "syncing mount coordinates to RA=%.5f° Dec=%.5f°",
+                    error / 60.0, solved_ra, solved_dec)
                 sync_fn(solved_ra / 15.0, solved_dec)
+                logger.warning(
+                    "Mount sync command completed for RA=%.5f° Dec=%.5f°; "
+                    "the next plate solve will verify the resulting pointing",
+                    solved_ra, solved_dec)
                 commanded_ra, commanded_dec = target_ra, target_dec
                 # The mount's model just changed, so what it did before the
                 # sync says nothing about what it does now.
@@ -340,8 +354,14 @@ def center_on_target(
             jac = [[1.0, 0.0], [0.0, 1.0]]    # a bad solve taught it nonsense
         else:
             d_ra, d_dec = step
-        if not sync_refused:
-            d_ra = _clamp(d_ra, -max_correction_deg, max_correction_deg)
+        if not sync_refused and error <= max_correction_deg * 60.0:
+            # The clamp bounds the step's size ON THE SKY. An RA step in raw
+            # degrees spans only cos(dec) of that on the sky, so near the pole
+            # a legitimate small correction can exceed max_correction_deg in
+            # RA; scale the RA limit so it does not stall convergence.
+            cos_dec = max(math.cos(math.radians(solved_dec)), 1e-3)
+            ra_limit = min(180.0, max_correction_deg / cos_dec)
+            d_ra = _clamp(d_ra, -ra_limit, ra_limit)
             d_dec = _clamp(d_dec, -max_correction_deg, max_correction_deg)
         commanded_ra = (commanded_ra + d_ra) % 360.0
         commanded_dec = _clamp(commanded_dec + d_dec, -90.0, 90.0)
@@ -553,6 +573,7 @@ def center_on_target_device(
     cancel_check: Optional[Callable[[], bool]] = None,
     progress_cb: Optional[Callable[[CenterIteration], None]] = None,
     astap_path: Optional[str] = None,
+    sync_on_large_error: bool = False,
 ) -> CenterResult:
     """
     Run the auto-centering loop against live ALPACA Telescope + Camera wrappers.
@@ -612,5 +633,8 @@ def center_on_target_device(
         settle_s=settle_s,
         cancel_check=cancel_check,
         progress_cb=progress_cb,
-        sync_fn=getattr(telescope, "sync_to_coordinates", None),
+        # Sync changes the mount's coordinate frame. Require explicit opt-in
+        # in centering config; offset correction is the safe default.
+        sync_fn=(getattr(telescope, "sync_to_coordinates", None)
+                 if sync_on_large_error else None),
     )

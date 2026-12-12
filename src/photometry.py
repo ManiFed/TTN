@@ -356,19 +356,44 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
 
     margin = 20  # pixels — target must be this far from edges for reliable photometry
     target_on_frame = (margin <= tx < w - margin and margin <= ty < h - margin)
+    pointing_offset_deg = None
     if not target_on_frame:
-        logger.warning("Target %s is outside image bounds or too close to edge "
-                       "(x=%.1f y=%.1f in %dx%d image)", target_name, tx, ty, w, h)
+        try:
+            image_center = wcs.pixel_to_world(w / 2.0, h / 2.0)
+            pointing_offset_deg = float(target_sky.separation(image_center).deg)
+        except Exception as exc:
+            logger.debug("Could not compare target with solved image center: %s", exc)
+    # A pointing-derived WCS only reflects the FITS header, not a
+    # measured sky position. Do not diagnose it as a mount-model error.
+    pointing_model_off = (wcs_source in {"solved_astrometry", "solved_astap"}
+                          and pointing_offset_deg is not None
+                          and pointing_offset_deg >= 1.0)
+    if not target_on_frame:
+        if pointing_model_off:
+            logger.error(
+                "Pointing model off: plate-solved frame center is %.2f° from "
+                "target %s; verify the target coordinates and mount pointing model",
+                pointing_offset_deg, target_name)
+        else:
+            logger.warning("Target %s is outside image bounds or too close to edge "
+                           "(x=%.1f y=%.1f in %dx%d image)", target_name, tx, ty, w, h)
         # With an explicit name/AUID override + fallback/pointing WCS (ASTAP
         # often fails on Starfront), still query VSP so comps are attempted
         # before we give up — issue #79. Without an override, abort as before.
         if not has_target_override:
-            return None, _rejection("field", "target_off_frame",
-                                    "target outside frame or within edge margin",
+            reason_code = "pointing_model_off" if pointing_model_off else "target_off_frame"
+            message = (
+                f"Pointing model off: solved frame center is {pointing_offset_deg:.2f}° "
+                "from the requested target; verify target coordinates and mount pointing model"
+                if pointing_model_off else "target outside frame or within edge margin"
+            )
+            return None, _rejection("field", reason_code, message,
                                     fits_path, target_name,
                                     x_px=round(tx, 1), y_px=round(ty, 1),
                                     width=w, height=h, margin=margin,
-                                    wcs_source=wcs_source)
+                                    wcs_source=wcs_source,
+                                    pointing_offset_deg=(round(pointing_offset_deg, 3)
+                                                         if pointing_offset_deg is not None else None))
 
     logger.debug("Target pixel: x=%.1f  y=%.1f", tx, ty)
 
@@ -427,13 +452,21 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
 
     if not target_on_frame:
         # Override path: VSP/comps were attempted; now abort honestly.
-        return None, _rejection(
-            "field", "target_off_frame",
+        reason_code = "pointing_model_off" if pointing_model_off else "target_off_frame"
+        message = (
+            f"Pointing model off: solved frame center is {pointing_offset_deg:.2f}° "
+            "from the requested target; verify target coordinates and mount pointing model"
+            if pointing_model_off else
             "target outside frame or within edge margin "
-            "(VSP/comps queried via target override before abort)",
+            "(VSP/comps queried via target override before abort)"
+        )
+        return None, _rejection(
+            "field", reason_code, message,
             fits_path, target_name,
             x_px=round(tx, 1), y_px=round(ty, 1),
             width=w, height=h, margin=margin,
+            pointing_offset_deg=(round(pointing_offset_deg, 3)
+                                 if pointing_offset_deg is not None else None),
             wcs_source=wcs_source,
             n_comp_candidates=len(comp_stars),
             vsp_id=vsp_id,
@@ -1086,6 +1119,7 @@ EMPTY_FIELD_REASON_CODES = frozenset({
     "too_few_comparison_stars",
     "no_comparison_stars",
     "target_off_frame",
+    "pointing_model_off",
     "comparison_stars_undetected",
 })
 
@@ -1224,6 +1258,18 @@ def _pixel_to_skycoord(wcs: WCS, px: float, py: float) -> Optional[SkyCoord]:
 
 # ── Step 1 helpers: WCS / plate solving ───────────────────────────────────────
 
+def _mark_solved_wcs_source(fits_path: str, source: str) -> None:
+    """Persist that this WCS came from an independent plate solve."""
+    try:
+        with fits.open(fits_path, mode="update", memmap=False,
+                       ignore_missing_simple=True) as hdul:
+            hdul[0].header["BS_WCS"] = (source, "Independent plate-solve provenance")
+            hdul.flush()
+    except Exception as exc:
+        logger.warning("Could not persist solved WCS provenance in %s: %s",
+                       os.path.basename(fits_path), exc)
+
+
 def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
                 *,
                 solver: str = "astap",
@@ -1263,6 +1309,9 @@ def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
                     # fall through so _inject_pointing_wcs corrects CRVAL
                 elif _header_has_celestial_wcs(hdr) and _wcs_from_header(hdr) is not None:
                     logger.info("Celestial WCS already in FITS header — skipping plate solve")
+                    provenance = str(hdr.get("BS_WCS") or "")
+                    if provenance in {"solved_astrometry", "solved_astap"}:
+                        return provenance
                     return "header"
                 elif "CRVAL1" in hdr and "CRVAL2" in hdr and (
                     "CD1_1" in hdr or "CDELT1" in hdr
@@ -1285,6 +1334,7 @@ def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
                                solve_field_path, search_radius, pixel_scale):
             if _fits_celestial_wcs_ok(fits_path):
                 _LAST_WCS_ENSURE["source"] = "solved_astrometry"
+                _mark_solved_wcs_source(fits_path, "solved_astrometry")
                 return "solved_astrometry"
             logger.warning(
                 "Astrometry.net reported success but WCS is non-celestial — "
@@ -1295,6 +1345,7 @@ def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
                                 fov_deg=astap_fov)
         if astap_res and _fits_celestial_wcs_ok(fits_path):
             _LAST_WCS_ENSURE["source"] = "solved_astap"
+            _mark_solved_wcs_source(fits_path, "solved_astap")
             return "solved_astap"
         if astap_res:
             logger.warning(
@@ -1308,6 +1359,7 @@ def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
                                 fov_deg=astap_fov)
         if astap_res and _fits_celestial_wcs_ok(fits_path):
             _LAST_WCS_ENSURE["source"] = "solved_astap"
+            _mark_solved_wcs_source(fits_path, "solved_astap")
             return "solved_astap"
         if astap_res:
             logger.warning(

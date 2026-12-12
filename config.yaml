@@ -32,6 +32,8 @@ centering:
   max_iterations: 4
   settle_s: 2
   tolerance_arcmin: 3
+  # Mount sync rewrites its coordinate frame; enable only when explicitly intended.
+  sync_on_large_error: false
 cloud:
   api_key: ''
   auto_run_plans: true
