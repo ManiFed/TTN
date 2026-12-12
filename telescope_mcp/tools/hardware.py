@@ -189,8 +189,46 @@ def register(server, agent: AgentClient) -> None:
 
     @server.tool()
     def node_aavso() -> dict:
-        """AAVSO export status on this node."""
+        """AAVSO export status on this node.
+
+        Read-only: dry_run, observer code and credential readiness, and the last
+        submission. Submitting is automatic after photometry; to retry or
+        preview one use node_aavso_submit.
+        """
         return agent.get("/api/aavso")
+
+    @server.tool()
+    def node_aavso_submit(target_name: str = "", bjd: float = 0.0,
+                          dry_run: bool = True, confirm: bool = False) -> dict:
+        """Submit a measured photometry point to AAVSO, or preview exactly what
+        would be sent.
+
+        NodeAgent normally submits by itself after each successful photometry
+        result; use this to retry after a failure, after fixing config.yaml, or
+        to check the file and observer code first. It only sends measurements
+        from this NodeAgent session (see node_photometry history); the newest
+        one matching target_name (substring) and bjd is used, or the newest
+        overall when both are empty.
+
+        dry_run defaults to true: the AAVSO Extended-format file is saved
+        locally and nothing is posted. The response carries observer_code --
+        check it is the right one before a real send. A real submission needs
+        dry_run=false AND confirm=true (only after the owner has agreed), and
+        still obeys config.yaml: it is refused while aavso.dry_run is true,
+        without an observer code or credentials, when the cloud owns
+        submission, for quality=poor unless aavso.submit_poor_quality is on,
+        and for a target already accepted inside aavso.min_submit_interval_hours.
+        Check node_aavso first.
+        """
+        body: dict = {"dry_run": bool(dry_run), "confirm": bool(confirm)}
+        if (target_name or "").strip():
+            body["target_name"] = target_name.strip()
+        if bjd:
+            body["bjd"] = float(bjd)
+        if not dry_run:
+            require_non_production("submit an observation to AAVSO")
+            require_confirmation(confirm, "submit an observation to AAVSO")
+        return agent.post("/api/aavso/submit", body, timeout=120.0)
 
     @server.tool()
     def node_config() -> dict:
