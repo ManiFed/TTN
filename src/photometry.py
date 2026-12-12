@@ -620,14 +620,15 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
         return float(data[y0:y1, x0:x1].max())
 
     peaks = [_local_peak(x, y) for (x, y) in refined]
-    blend_flags = [
-        _source_has_bright_neighbour(
+    blend_details = [
+        _bright_neighbour_details(
             data, x, y, fwhm_px, float(bkg_med), float(bkg_std),
             flux_fraction=float(phot_cfg.get("blend_flux_fraction", 0.20)),
             separation_fwhm=float(phot_cfg.get("blend_separation_fwhm", 1.25)),
         )
         for (x, y) in refined
     ]
+    blend_flags = [detail is not None for detail in blend_details]
     target_peak_adu  = peaks[0]
     target_saturated = target_peak_adu >= sat_adu
     target_blended = blend_flags[0]
@@ -658,6 +659,7 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
             "y_px":     round(float(refined[i + 1][1]), 2),
             "peak_adu": round(peaks[i + 1], 1),
             "blended":  blend_flags[i + 1],
+            "blend_neighbour": blend_details[i + 1],
             "flux":     round(float(comp_fluxes[i]), 2),
             "used":     False,
             "reject_reason": None,
@@ -876,13 +878,24 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
         "gain_e_per_adu":    round(gain, 3),
         "read_noise_e":      round(read_noise, 2),
         "saturation_adu":    sat_adu,
+        "target_wcs_xy_px":  [round(float(raw_positions[0][0]), 2),
+                               round(float(raw_positions[0][1]), 2)],
         "target_xy_px":      [round(tx, 2), round(ty, 2)],
+        "target_centroid_shift_px": round(float(math.hypot(
+            tx - raw_positions[0][0], ty - raw_positions[0][1])), 2),
         "target_peak_adu":   round(target_peak_adu, 1),
         "target_saturated":  target_saturated,
         "target_blended":    target_blended,
+        "target_blend_neighbour": blend_details[0],
         "sky_median_adu":    round(float(bkg_med), 2),
         "sky_std_adu":       round(float(bkg_std), 2),
         "catalogs_queried":  [str(c) for c in catalogs],
+        # Make catalog fallback visible from the stored measurement itself;
+        # individual comparison-star entries retain their own source labels.
+        "catalog_sources_used": sorted({
+            str(star.get("source")) for star in comp_audit
+            if star.get("used") and star.get("source")
+        }),
         "comparison_stars":  comp_audit,
         "n_comp_candidates": len(comp_stars),
         "n_comp_in_field":   len(comp_in_field),
@@ -2173,9 +2186,13 @@ def _get_comparison_stars_aavso(
             if resp.status_code == 200:
                 payload = resp.json()
                 break
-            logger.warning("AAVSO VSP returned HTTP %d for params=%s",
-                           resp.status_code,
-                           {k: params[k] for k in params if k != "format"})
+            logger.warning(
+                "AAVSO VSP request failed: HTTP %s url=%s params=%s body=%r",
+                resp.status_code,
+                getattr(resp, "url", None) or url,
+                {k: params[k] for k in params if k != "format"},
+                str(getattr(resp, "text", "") or "")[:1200],
+            )
         except Exception as exc:
             # requests.Timeout / ConnectionError / etc. — try next attempt.
             logger.warning(
@@ -2361,7 +2378,23 @@ def _get_comparison_stars_apass(
         result = viz.query_region(coord, radius=field_radius_deg * u.deg,
                                   catalog=["II/336/apass9"])
     except Exception as exc:
-        logger.warning("APASS Vizier query failed: %s", exc)
+        # Astroquery may wrap the HTTP response; preserve its details when
+        # available, and always identify the VizieR endpoint being queried.
+        response = getattr(exc, "response", None)
+        if response is None:
+            for cause in (getattr(exc, "__cause__", None),
+                          getattr(exc, "__context__", None)):
+                response = getattr(cause, "response", None) if cause else None
+                if response is not None:
+                    break
+        logger.warning(
+            "APASS Vizier query failed: url=%s status=%s body=%r error=%s",
+            getattr(response, "url", None) or
+            "https://vizier.cds.unistra.fr/viz-bin/votable",
+            getattr(response, "status_code", None),
+            str(getattr(response, "text", "") or "")[:1200],
+            exc,
+        )
         return []
 
     if not result or len(result) == 0:
@@ -2433,11 +2466,55 @@ def _get_comparison_stars_atlas(
         pass
     coord = SkyCoord(ra=ra_deg * u.deg, dec=dec_deg * u.deg)
 
-    try:
-        result = viz.query_region(coord, radius=field_radius_deg * u.deg,
-                                  catalog=["J/ApJ/867/105/refcat2"])
-    except Exception as exc:
-        logger.warning("ATLAS-REFCAT2 Vizier query failed: %s", exc)
+    # CDS can return 404 for its VOTable endpoint while the catalog itself
+    # remains available. Retry that endpoint failure against the Harvard mirror
+    # before treating this catalog as unavailable.
+    result = None
+    query_error = None
+    mirrors = [viz.VIZIER_SERVER, "vizier.cfa.harvard.edu"]
+    for mirror in dict.fromkeys(mirrors):
+        viz.VIZIER_SERVER = mirror
+        try:
+            query_kwargs = {
+                "radius": field_radius_deg * u.deg,
+                "catalog": ["J/ApJ/867/105/refcat2"],
+            }
+            query_async = getattr(viz, "query_region_async", None)
+            if query_async is not None:
+                # The async API exposes the raw HTTP response. Check status
+                # before parsing, since older astroquery can return None for
+                # HTTP failures without raising.
+                response = query_async(coord, **query_kwargs)
+                status = getattr(response, "status_code", None)
+                if status is not None and not 200 <= status < 300:
+                    response.raise_for_status()
+                result = viz._parse_result(response)
+                if result is None or isinstance(result, str):
+                    error = RuntimeError(
+                        f"Could not parse VizieR response from {mirror}")
+                    error.response = response
+                    raise error
+            else:
+                # Compatibility with simple clients that only expose the
+                # synchronous query method.
+                result = viz.query_region(coord, **query_kwargs)
+                if result is None:
+                    raise RuntimeError(
+                        f"VizieR returned no response from {mirror}")
+            query_error = None
+            break
+        except Exception as exc:
+            query_error = exc
+            response = getattr(exc, "response", None)
+            if getattr(response, "status_code", None) != 404:
+                break
+
+    if query_error is not None:
+        response = getattr(query_error, "response", None)
+        body = getattr(response, "text", "") or ""
+        logger.warning(
+            "ATLAS-REFCAT2 Vizier query failed: %s; response body: %s",
+            query_error, body[:2000])
         return []
 
     if not result or len(result) == 0:
@@ -2762,12 +2839,25 @@ def _source_has_bright_neighbour(
     flux_fraction: float = 0.20,
     separation_fwhm: float = 1.25,
 ) -> bool:
-    """Detect a second bright peak close enough to contaminate an aperture.
+    """Compatibility boolean wrapper for the diagnostic blend detector."""
+    return _bright_neighbour_details(
+        data, x, y, fwhm_px, sky_median, sky_std,
+        flux_fraction=flux_fraction, separation_fwhm=separation_fwhm,
+    ) is not None
 
-    The central PSF core is masked, then the brightest pixel in the surrounding
-    aperture is tested against both the central peak and the sky noise.  This
-    deliberately catches uncatalogued neighbours as well as catalogued stars.
-    """
+
+def _bright_neighbour_details(
+    data: np.ndarray,
+    x: float,
+    y: float,
+    fwhm_px: float,
+    sky_median: float,
+    sky_std: float,
+    *,
+    flux_fraction: float = 0.20,
+    separation_fwhm: float = 1.25,
+) -> dict | None:
+    """Return the brightest contaminating peak's pixel and distance."""
     h, w = data.shape
     radius = max(5, int(math.ceil(3.0 * fwhm_px)))
     ix, iy = int(round(x)), int(round(y))
@@ -2775,17 +2865,35 @@ def _source_has_bright_neighbour(
     y0, y1 = max(0, iy - radius), min(h, iy + radius + 1)
     stamp = np.asarray(data[y0:y1, x0:x1], dtype=float) - sky_median
     if stamp.size == 0:
-        return False
+        return None
 
     yy, xx = np.mgrid[y0:y1, x0:x1]
     distance = np.hypot(xx - x, yy - y)
     core_radius = max(2.0, separation_fwhm * fwhm_px)
-    central = float(np.max(stamp[distance <= max(1.0, 0.6 * fwhm_px)]))
-    outer = stamp[distance >= core_radius]
+    core_pixels = stamp[distance <= max(1.0, 0.6 * fwhm_px)]
+    finite_core = core_pixels[np.isfinite(core_pixels)]
+    if finite_core.size == 0:
+        return None
+    central = float(np.max(finite_core))
+    outer_mask = distance >= core_radius
+    outer = stamp[outer_mask]
     if central <= 0 or outer.size == 0:
-        return False
-    neighbour = float(np.max(outer))
-    return neighbour >= max(8.0 * max(sky_std, 1e-6), flux_fraction * central)
+        return None
+    valid_outer = outer_mask & np.isfinite(stamp)
+    if not np.any(valid_outer):
+        return None
+    flat_idx = int(np.argmax(np.where(valid_outer, stamp, -np.inf)))
+    ny, nx = np.unravel_index(flat_idx, stamp.shape)
+    neighbour = float(stamp[ny, nx])
+    if not (neighbour >= max(8.0 * max(sky_std, 1e-6), flux_fraction * central)):
+        return None
+    neighbour_x, neighbour_y = float(x0 + nx), float(y0 + ny)
+    return {
+        "x_px": round(neighbour_x, 2),
+        "y_px": round(neighbour_y, 2),
+        "offset_px": round(float(math.hypot(neighbour_x - x, neighbour_y - y)), 2),
+        "peak_adu": round(float(neighbour + sky_median), 1),
+    }
 
 
 # ── Helper: airmass ────────────────────────────────────────────────────────────
