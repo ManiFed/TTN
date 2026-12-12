@@ -321,6 +321,7 @@ class CancelEndpointTest(unittest.TestCase):
             while True:
                 with dash._center_lock:
                     if dash._center_state["cancelled"]:
+                        dash._center_state["mount_stopped"] = True
                         dash._center_state["running"] = False
                         return
                 time.sleep(0.05)
@@ -345,6 +346,30 @@ class CancelEndpointTest(unittest.TestCase):
         status = self.client.get("/api/center/status").get_json()
         self.assertEqual(status["state"], "cancelling")
         self.assertNotIn("stall_reason", status)
+
+    def test_cancel_does_not_say_stopped_while_the_mount_still_moves(self):
+        # The run's thread exited, but its AbortSlew failed: the mount may
+        # still be driving to the target, so the answer must not say stopped.
+        with dash._center_lock:
+            run_id = int(dash._center_state.get("run_id") or 0) + 1
+            dash._center_state.update({"running": True, "cancelled": False,
+                                       "run_id": run_id, "phase": "slewing"})
+
+        def _run_unwinds():
+            while True:
+                with dash._center_lock:
+                    if dash._center_state["cancelled"]:
+                        dash._center_state["mount_stopped"] = False
+                        dash._center_state["running"] = False
+                        return
+                time.sleep(0.05)
+
+        threading.Thread(target=_run_unwinds, daemon=True).start()
+        body = self.client.delete("/api/center/run").get_json()
+        self.assertTrue(body["ok"])
+        self.assertFalse(body["stopped"])
+        self.assertIs(body["mount_stopped"], False)
+        self.assertIn("did not confirm", body["message"])
 
     def test_cancel_with_no_run_still_stops_a_pending_retry_frame(self):
         body = self.client.delete("/api/center/run").get_json()
@@ -425,3 +450,100 @@ class RetryFrameAfterCancelTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ConfirmMountStoppedTest(unittest.TestCase):
+    """#275: a cancelled run reports stopped only once the mount says so."""
+
+    def test_still_mount_is_confirmed_without_an_abort(self):
+        tel = MagicMock()
+        tel.is_slewing.return_value = False
+        with patch.object(dash, "_tel", tel):
+            self.assertIs(dash._confirm_mount_stopped(timeout_s=0.5), True)
+        tel.abort_slew.assert_not_called()
+
+    def test_moving_mount_is_aborted_and_then_confirmed(self):
+        tel = MagicMock()
+        tel.is_slewing.side_effect = [True, False]
+        with patch.object(dash, "_tel", tel):
+            self.assertIs(dash._confirm_mount_stopped(timeout_s=2.0), True)
+        tel.abort_slew.assert_called_once()
+
+    def test_failed_abort_is_not_a_stop(self):
+        tel = MagicMock()
+        tel.is_slewing.return_value = True
+        tel.abort_slew.side_effect = AlpacaError("abortslew failed")
+        with patch.object(dash, "_tel", tel):
+            self.assertIs(dash._confirm_mount_stopped(timeout_s=0.5), False)
+
+    def test_mount_that_keeps_moving_is_not_a_stop(self):
+        tel = MagicMock()
+        tel.is_slewing.return_value = True
+        with patch.object(dash, "_tel", tel):
+            self.assertIs(dash._confirm_mount_stopped(timeout_s=0.5), False)
+
+    def test_unreadable_mount_is_unknown(self):
+        tel = MagicMock()
+        tel.is_slewing.side_effect = AlpacaError("no slewing property")
+        with patch.object(dash, "_tel", tel):
+            self.assertIsNone(dash._confirm_mount_stopped(timeout_s=0.5))
+
+
+class CancelledRunRecordsMountStateTest(unittest.TestCase):
+    def setUp(self):
+        _reset_center()
+        self.addCleanup(_reset_center)
+
+    def _run(self, body_effect, tel):
+        def _body(*a, **k):
+            with dash._center_lock:
+                dash._center_state["cancelled"] = True
+            body_effect()
+
+        run_id = dash._claim_center_run(10.0, 20.0)
+        self.assertIsNotNone(run_id)
+        with patch.object(dash, "_center_run_body", side_effect=_body), \
+                patch.object(dash, "_tel", tel), \
+                patch.object(dash, "_center_stall_watchdog", lambda *a: None):
+            dash._run_centering_bg(10.0, 20.0, 3.0, 2.0, 3, 1.0,
+                                   claimed_run_id=run_id)
+        with dash._center_lock:
+            return dict(dash._center_state)
+
+    def test_cancelled_run_aborts_a_still_moving_mount(self):
+        tel = MagicMock()
+        tel.is_slewing.side_effect = [True, False]
+        state = self._run(lambda: None, tel)
+        tel.abort_slew.assert_called_once()
+        self.assertIs(state["mount_stopped"], True)
+        self.assertFalse(state["running"])
+
+    def test_cancelled_run_with_failed_abort_records_it(self):
+        tel = MagicMock()
+        tel.is_slewing.return_value = True
+        tel.abort_slew.side_effect = AlpacaError("abortslew failed")
+        state = self._run(lambda: None, tel)
+        self.assertIs(state["mount_stopped"], False)
+
+
+class ExposureCancelDuringCenteringTest(unittest.TestCase):
+    def setUp(self):
+        _reset_center()
+        self.addCleanup(_reset_center)
+
+    def test_exposure_cancel_is_reported_as_the_stall_reason(self):
+        from alpaca.camera import ExposureCancelled
+        with dash._center_lock:
+            dash._center_state.update({"running": True, "cancelled": True,
+                                       "stall_reason": "Auto-centering stopped: stalled"})
+        with patch("alpaca.platesolve.center_on_target_device",
+                   side_effect=ExposureCancelled("Exposure cancelled")), \
+                patch.object(dash, "_tel", MagicMock()), \
+                patch.object(dash, "_cam", MagicMock()):
+            try:
+                dash._center_run_body(10.0, 20.0, 3.0, 2.0, 3, 1.0)
+            except Exception as exc:  # pragma: no cover - surfaced as a failure
+                self.fail(f"_center_run_body raised {exc!r}")
+        with dash._center_lock:
+            self.assertEqual(dash._center_state["error"],
+                             "Auto-centering stopped: stalled")

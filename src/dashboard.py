@@ -2558,7 +2558,8 @@ def _recenter_and_retry_target(target: str, result: dict, cfg: dict,
             if _retry_cancelled():
                 logger.warning("Retry exposure for %s skipped — cancelled", target)
                 return
-            _cam.expose(duration=exp_dur, light=True, cancel_check=_retry_cancelled)
+            _cam.expose(duration=exp_dur, light=True, cancel_check=_retry_cancelled,
+                        stop_check=_retry_cancelled)
             if _retry_cancelled():
                 logger.warning("Retry exposure for %s cancelled — no frame written",
                                target)
@@ -3573,7 +3574,47 @@ _recenter_retry_cancel = threading.Event()
 
 def _center_phase_reset() -> dict:
     return {"phase": "starting", "phase_since": time.time(),
-            "state": "running", "stall_reason": None}
+            "state": "running", "stall_reason": None, "mount_stopped": None}
+
+
+def _confirm_mount_stopped(timeout_s: float = 5.0) -> Optional[bool]:
+    """After a cancelled centering run, check the mount really stopped (#275).
+
+    True: the mount reports Slewing=False (after an AbortSlew if it was still
+    moving). False: it is still moving or AbortSlew failed. None: the mount
+    cannot say. Only True lets a cancel answer ``stopped: true``.
+    """
+    tel = _tel
+    if tel is None:
+        return None
+
+    def _slewing() -> Optional[bool]:
+        try:
+            return tel.is_slewing() is True
+        except Exception as exc:  # noqa: BLE001 - unknown, not "stopped"
+            logger.debug("Could not read Slewing after centering cancel: %s", exc)
+            return None
+
+    moving = _slewing()
+    if moving is None:
+        return None
+    if not moving:
+        return True
+    try:
+        tel.abort_slew()
+    except Exception as exc:  # noqa: BLE001 - report, the mount may still move
+        logger.error("AbortSlew failed after centering cancel: %s", exc)
+        return False
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        time.sleep(0.25)
+        moving = _slewing()
+        if moving is None:
+            return None
+        if not moving:
+            return True
+    logger.error("Mount still reports Slewing=True after centering cancel")
+    return False
 
 
 def _set_center_phase(phase: str) -> None:
@@ -3608,6 +3649,8 @@ def _center_stall_watchdog(run_id: int, stall_s: float) -> None:
             _center_state["cancelled"] = True
             _center_state["stall_reason"] = reason
             _center_state["state"] = "cancelling"
+        # The recenter's retry frame is part of the same stalled run.
+        _recenter_retry_cancel.set()
         logger.error("%s — cancelling the run", reason)
         _telemetry.event("centering_stalled", severity="warning",
                          detail={"phase": phase, "stalled_s": round(stalled_for)})
@@ -3744,10 +3787,20 @@ def _run_centering_bg(
                 _center_state["error"] = f"Auto-centering crashed: {exc}"
         logger.error("Auto-centering crashed: %s", exc, exc_info=True)
     finally:
+        # A cancelled run (user, watchdog or failed AbortSlew) checks that the
+        # mount really stopped before it reports itself done, so a cancel never
+        # answers "stopped" while the mount still drives to the target (#275).
+        with _center_lock:
+            was_cancelled = (_center_state.get("run_id") == claimed_run_id
+                             and bool(_center_state.get("cancelled")))
+            succeeded = bool((_center_state.get("result") or {}).get("success"))
+        mount_stopped = _confirm_mount_stopped() if was_cancelled else (
+            True if succeeded else None)
         # The only place a run ends. Checking the run id keeps a finished run
         # from marking a newer one idle.
         with _center_lock:
             if _center_state.get("run_id") == claimed_run_id:
+                _center_state["mount_stopped"] = mount_stopped
                 _center_state["running"] = False
                 _center_state["phase"] = "done"
                 _center_state["phase_since"] = time.time()
@@ -3862,7 +3915,9 @@ def _center_run_body(
                         result.error_arcmin)
         else:
             logger.warning("Auto-centering finished without reaching tolerance")
-    except CenteringCancelled:
+    except (CenteringCancelled, ExposureCancelled):
+        # A cancel that lands during the centering exposure surfaces as
+        # ExposureCancelled; it is the same cancel, stall reason included.
         with _center_lock:
             stall = _center_state.get("stall_reason")
             _center_state["error"] = stall or "cancelled"
@@ -8935,9 +8990,26 @@ def api_center_cancel():
     deadline = time.monotonic() + _CENTER_CANCEL_WAIT_S
     while time.monotonic() < deadline:
         with _center_lock:
-            if _center_state.get("run_id") != run_id or not _center_state["running"]:
-                return jsonify({"ok": True, "stopped": True,
-                                "message": "Auto-centering stopped"})
+            ended = (_center_state.get("run_id") != run_id
+                     or not _center_state["running"])
+            mount_stopped = (_center_state.get("mount_stopped")
+                             if _center_state.get("run_id") == run_id else None)
+        if ended:
+            # "stopped" means the mount itself reported it stopped, not only
+            # that the run's thread exited (#275).
+            if mount_stopped is True:
+                return jsonify({"ok": True, "stopped": True, "mount_stopped": True,
+                                "message": "Auto-centering stopped and the mount is still"})
+            if mount_stopped is False:
+                msg = ("Auto-centering ended, but the mount did not confirm it "
+                       "stopped (AbortSlew failed or it still reports Slewing). "
+                       "Check the mount before sending another command.")
+            else:
+                msg = ("Auto-centering ended, but the mount could not report "
+                       "whether it is still moving. Check it before sending "
+                       "another command.")
+            return jsonify({"ok": True, "stopped": False,
+                            "mount_stopped": mount_stopped, "message": msg})
         time.sleep(0.2)
     with _center_lock:
         phase = _center_state.get("phase") or "running"

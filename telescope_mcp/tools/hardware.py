@@ -600,9 +600,11 @@ def register(server, agent: AgentClient) -> None:
     def node_center_cancel() -> dict:
         """Cancel the centring run, abort its slew and its retry frame.
 
-        ``stopped: true`` means the run has ended and the mount was told to
-        stop. ``stopped: false`` means it is still unwinding: check
-        node_center_status before moving the mount.
+        ``stopped: true`` means the run has ended and the mount itself
+        reported it is no longer slewing. ``stopped: false`` means the run is
+        still unwinding, or it ended but the mount did not confirm it stopped
+        (``mount_stopped`` false: AbortSlew failed or it still slews; null:
+        the mount cannot say). Check the mount before moving it.
         """
         return agent.delete("/api/center/run")
 
