@@ -103,13 +103,39 @@ class StackWaitsForLinkTest(unittest.TestCase):
         with patch.object(dash, "_STACK_LINK_WAIT_S", 0.2):
             self.assertFalse(dash._stack_wait_for_link(lambda: False))
 
+    def test_science_capture_keeps_waiting_past_one_expiry(self):
+        """The imaging controller never notices a dead worker, so the worker
+        must not give up on the link while the block is still running."""
+        waits = iter([False, False, True])
+        with patch.object(dash, "_stack_wait_for_link",
+                          side_effect=lambda c: next(waits)) as w:
+            self.assertTrue(dash._stack_hold_for_link(lambda: False, True))
+        self.assertEqual(w.call_count, 3)
+
+    def test_science_capture_wait_ends_on_cancel(self):
+        cancelled = {"v": False}
+
+        def expire(_c):
+            cancelled["v"] = True  # controller stops the block
+            return False
+
+        with patch.object(dash, "_stack_wait_for_link", side_effect=expire):
+            self.assertFalse(dash._stack_hold_for_link(
+                lambda: cancelled["v"], True))
+
+    def test_preview_stack_still_gives_up_after_one_wait(self):
+        with patch.object(dash, "_stack_wait_for_link",
+                          return_value=False) as w:
+            self.assertFalse(dash._stack_hold_for_link(lambda: False, False))
+        self.assertEqual(w.call_count, 1)
+
     def test_cancel_ends_the_wait(self):
         dash._link_lost.add("telescope")
         self.assertFalse(dash._stack_wait_for_link(lambda: True))
 
     def test_capture_failure_during_outage_does_not_count(self):
         src = __import__("inspect").getsource(dash._run_stacking_bg)
-        self.assertIn("_stack_wait_for_link", src)
+        self.assertIn("_stack_hold_for_link", src)
         self.assertIn("if not _link_lost:", src)
 
 

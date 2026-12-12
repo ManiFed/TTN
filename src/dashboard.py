@@ -4459,6 +4459,22 @@ def _stack_left_target(start_goto: Optional[tuple],
     return None
 
 
+def _stack_hold_for_link(cancelled, is_science_capture: bool) -> bool:
+    """_stack_wait_for_link, but an unattended science capture keeps waiting.
+
+    _run_imaging_block holds "imaging running" until dawn, a stand-down or
+    unsafe conditions and never checks whether its stacking worker has ended,
+    so a worker that gave up after one wait would leave a night that reports
+    capturing and takes no frames, even once the link is back (#266 review).
+    The controller ends the wait by setting the cancel flag; a preview stack
+    still gives up after one wait.
+    """
+    ok = _stack_wait_for_link(cancelled)
+    while not ok and is_science_capture and not cancelled():
+        ok = _stack_wait_for_link(cancelled)
+    return ok
+
+
 def _run_stacking_bg(
     n_frames: int,
     exposure_s: float,
@@ -4549,7 +4565,7 @@ def _run_stacking_bg(
                         "stopped: science capture active (issue #116)"
                     )
                 break
-            if not _stack_wait_for_link(_cancelled):
+            if not _stack_hold_for_link(_cancelled, is_science_capture):
                 if _cancelled():
                     logger.info("Live stacking cancelled while waiting for the link")
                     break
