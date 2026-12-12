@@ -6460,7 +6460,10 @@ def api_telescope_sync():
         value = data.get(key)
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return None
-        value = float(value)
+        try:
+            value = float(value)
+        except OverflowError:   # e.g. a 400-digit JSON integer
+            return None
         return value if math.isfinite(value) else None
 
     ra, dec = _num("ra"), _num("dec")
@@ -6562,6 +6565,13 @@ def api_telescope_sync():
                         "blocked": True,
                         "stood_down": True,
                     }), 409
+                # Safety may have tripped while this waited for the device
+                # lock without latching a stand-down: gate again now.
+                rejection = _slew_rejection(ra, dec)
+                if rejection is not None:
+                    msg = f"Mount sync rejected — {rejection}"
+                    logger.warning(msg)
+                    return jsonify({"error": msg, "blocked": True}), 403
                 _forget_commanded_slew()
                 _tel.sync_to_coordinates(ra, dec)
                 try:

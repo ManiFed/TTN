@@ -102,6 +102,7 @@ class MountSyncRouteTest(unittest.TestCase):
             {"ra": 2.4},
             {"dec": 44.0},
         ]
+        bad.append({"ra": 10 ** 400, "dec": 0.0})   # OverflowError in float()
         for body in bad:
             with self.subTest(body=body):
                 r = self._post(**body)
@@ -119,6 +120,14 @@ class MountSyncRouteTest(unittest.TestCase):
             r = self._post(ra=SOLVED_RA_H, dec=SOLVED_DEC)
         self.assertEqual(r.status_code, 403)
         self.assertIn("unsafe", r.get_json()["error"])
+        self.tel.sync_to_coordinates.assert_not_called()
+
+    def test_safety_trip_while_waiting_for_device_lock_rejects(self):
+        calls = iter([None, "system is in an unsafe state (rain)"])
+        with patch.object(dash, "_slew_rejection",
+                          side_effect=lambda *a: next(calls)):
+            r = self._post(ra=SOLVED_RA_H, dec=SOLVED_DEC)
+        self.assertEqual(r.status_code, 403)
         self.tel.sync_to_coordinates.assert_not_called()
 
     def test_science_capture_blocks(self):
