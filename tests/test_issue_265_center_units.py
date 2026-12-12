@@ -167,17 +167,24 @@ class TelescopeSlewReturnTest(unittest.TestCase):
         self.assertTrue(tel.slew_to_coordinates(2.296667, 44.305278))
 
 
-class QuietSlewNearTargetTest(unittest.TestCase):
-    def test_records_target_error_for_quiet_slew(self):
-        tel = Telescope("127.0.0.1", 1)
-        # Mount sits 2.4' from the command and makes no visible adjustment.
-        tel._c = _FakeClient(False, [2.296667, 2.296667], [44.265278, 44.265278])
-        self.assertFalse(tel.slew_to_coordinates(2.296667, 44.305278))
-        self.assertAlmostEqual(tel.last_slew_target_error_arcmin, 2.4, places=2)
+class _QuietTelescope(_FakeTelescope):
+    """No visible slew; reports a fixed position."""
 
+    def __init__(self, ra_h, dec):
+        super().__init__(False)
+        self._pos = (ra_h, dec)
+
+    def ra(self):
+        return self._pos[0]
+
+    def dec(self):
+        return self._pos[1]
+
+
+class QuietSlewNearTargetTest(unittest.TestCase):
     def test_quiet_slew_inside_tolerance_goes_on_to_plate_solve(self):
-        tel = _FakeTelescope(False)
-        tel.last_slew_target_error_arcmin = 2.4
+        # 2.4' from the command, tolerance 3'.
+        tel = _QuietTelescope(34.450005 / 15.0, 44.265278)
         with self.assertRaises(_ExposeBoom):
             center_on_target_device(
                 tel, _NoCaptureCamera(), 34.450005, 44.305278, settle_s=0,
@@ -185,8 +192,7 @@ class QuietSlewNearTargetTest(unittest.TestCase):
             )
 
     def test_quiet_slew_outside_tolerance_still_fails(self):
-        tel = _FakeTelescope(False)
-        tel.last_slew_target_error_arcmin = 30.0
+        tel = _QuietTelescope(34.450005 / 15.0, 43.805278)  # 30' away
         with self.assertRaises(SlewNotStarted):
             center_on_target_device(
                 tel, _NoCaptureCamera(), 34.450005, 44.305278, settle_s=0,

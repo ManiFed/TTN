@@ -603,7 +603,16 @@ def center_on_target_device(
         # reported Slewing=True and did not move. End the run with the exact
         # command instead of exposing a frame the mount never went to.
         started = telescope.slew_to_coordinates(ra_hours, dec_deg)
-        quiet_error = getattr(telescope, "last_slew_target_error_arcmin", None)
+        quiet_error = None
+        if started is False:
+            # Read this slew's own endpoint now rather than a value shared
+            # across slews, so another move cannot decide this one.
+            try:
+                quiet_error = angular_separation_arcmin(
+                    float(telescope.ra()) * 15.0, float(telescope.dec()),
+                    ra_hours * 15.0, dec_deg)
+            except Exception:
+                quiet_error = None
         if (started is False and isinstance(quiet_error, (int, float))
                 and quiet_error <= tolerance_arcmin):
             # Already inside the centering tolerance by the mount's own

@@ -4283,13 +4283,23 @@ def _run_imaging_block(target: Optional[dict] = None) -> None:
     # handler: folded together, a mount that failed to move would fall through
     # to "stacking anyway" and spend the night imaging whatever it happened to
     # be pointing at, reporting success.
+    provisional_slew = False
     try:
         with _device_lock:
             # slew_to_coordinates takes RA in HOURS, which is how the catalogue
             # stores it. _run_centering_bg takes DEGREES. Getting that wrong
             # points the telescope fifteen times too far round the sky.
             slew_started = _tel.slew_to_coordinates(ra, dec)
-            quiet_error = getattr(_tel, "last_slew_target_error_arcmin", None)
+            quiet_error = None
+            if slew_started is False:
+                # This slew's own endpoint, read under the same device lock.
+                try:
+                    from alpaca.platesolve import angular_separation_arcmin
+                    quiet_error = angular_separation_arcmin(
+                        float(_tel.ra()) * 15.0, float(_tel.dec()),
+                        ra * 15.0, dec)
+                except Exception:
+                    quiet_error = None
             center_tol = _num(centering, "tolerance_arcmin", 3.0, float)
             if (slew_started is False and isinstance(quiet_error, (int, float))
                     and quiet_error <= center_tol):
@@ -4301,6 +4311,7 @@ def _run_imaging_block(target: Optional[dict] = None) -> None:
                     "from %s (tolerance %.2f') -- verifying by plate solve",
                     quiet_error, name, center_tol)
                 slew_started = True
+                provisional_slew = True
             if slew_started is False:
                 try:
                     # A failed initial slew must not leave a tracking mount
@@ -4331,6 +4342,27 @@ def _run_imaging_block(target: Optional[dict] = None) -> None:
         # still a frame, and giving up here would waste the rest of the night.
         logger.info("Imaging: centring on %s failed (%s) — stacking anyway",
                     name, exc)
+    if provisional_slew:
+        # The initial slew was only provisionally accepted (no visible move,
+        # readback inside tolerance). Science stacking needs the field
+        # established first: require centering to have solved it.
+        with _center_lock:
+            center_result = _center_state.get("result") or {}
+        if not center_result.get("success"):
+            msg = ("mount did not visibly slew and centering could not "
+                   "confirm the field")
+            logger.warning("Imaging: %s for %s — not stacking", msg, name)
+            try:
+                with _device_lock:
+                    _tel.park()
+            except Exception as park_exc:
+                logger.error("Imaging: could not park after unconfirmed field: %s",
+                             park_exc)
+            with _imaging_lock:
+                _imaging_state.update({"running": False, "error": msg})
+            _telemetry.event("imaging_failed", severity="warning",
+                             detail={"target": name, "error": msg})
+            return
 
     try:
         exposure_s = _num(stacking, "exposure_s", 10.0, float)

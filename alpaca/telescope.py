@@ -257,7 +257,6 @@ class Telescope:
         False when the mount never reported Slewing=True and its position did
         not change — the command was not acted on (issue #265).
         """
-        self.last_slew_target_error_arcmin = None
         start_time = time.monotonic()
         start_ra, start_dec = self.ra(), self.dec()
         try:
@@ -289,10 +288,6 @@ class Telescope:
             # An already-reached destination (or a completed fast slew) is
             # success even when the driver never raises Slewing=True.
             target_error_deg = separation_deg(end_ra, end_dec, ra, dec)
-            # Callers that can verify the field by plate solving use this to
-            # tell a quiet request on an already-usable field apart from an
-            # off-field no-start.
-            self.last_slew_target_error_arcmin = target_error_deg * 60.0
             at_target = target_error_deg <= 0.03  # 1.8 arcmin
 
             motion_deg = separation_deg(start_ra, start_dec, end_ra, end_dec)
