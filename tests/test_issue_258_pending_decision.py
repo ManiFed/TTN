@@ -138,6 +138,44 @@ class WaitingItemTest(_NodeState):
                           dash._sched_state["current_failure_reason"])
 
 
+class DeviceLockWaitTest(_NodeState):
+    """A decision that arrives while the item waits for the device lock also
+    stops the slew (second review on #309)."""
+
+    def test_pending_decision_during_the_device_lock_wait_stops_the_slew(self):
+        import threading
+        import time
+        dash = self.dash
+        with dash._tonight_lock:
+            dash._tonight.clear()
+        tel = MagicMock()
+        item = {"target": "SS Cyg", "ra": 21.71, "dec": 43.59,
+                "expDur": 30, "expCount": 1, "startTime": "",
+                "starts_at_utc": ""}
+        with patch.object(dash, "_tel", tel), \
+                patch.object(dash, "_start_wait_seconds", return_value=0.0), \
+                patch.object(dash, "_slew_rejection", return_value=None), \
+                patch.object(dash, "_manual_expose_owns_camera",
+                             return_value=False):
+            dash._device_lock.acquire()
+            try:
+                runner = threading.Thread(
+                    target=dash._run_schedule_observation, args=(0, item),
+                    daemon=True)
+                runner.start()
+                time.sleep(0.3)      # the runner is now waiting for the lock
+                dash._on_cloud_tonight(dict(PENDING))
+            finally:
+                dash._device_lock.release()
+            runner.join(5)
+        self.assertFalse(runner.is_alive())
+        tel.begin_slew.assert_not_called()
+        with dash._sched_lock:
+            self.assertEqual(dash._sched_state["current_item_outcome"], "skipped")
+            self.assertIn("tonight intent",
+                          dash._sched_state["current_failure_reason"])
+
+
 class TonightAcceptWithoutScheduleTest(unittest.TestCase):
     def setUp(self):
         from telescope_mcp.client import AgentClient, CloudClient

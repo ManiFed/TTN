@@ -9564,6 +9564,23 @@ def _run_schedule_observation(idx: int, item: dict) -> None:
         logger.info("Schedule: slewing to %s RA=%.4f h Dec=%.4f°", target, ra, dec)
         try:
             with _device_lock:
+                # Issue #258 review: the wait for the device lock can be long.
+                # Look at the cancel flag and tonight's intent again once the
+                # lock is held, right before the command goes out.
+                if _sched_cancelled():
+                    return
+                if not _tonight_allows_observing():
+                    reason = (_tonight_intent().get("reason")
+                              or _tonight_intent().get("status")
+                              or "tonight intent says stop")
+                    logger.info("Schedule: not slewing to %s — tonight's "
+                                "intent changed while waiting for the mount "
+                                "(%s)", target, reason)
+                    with _sched_lock:
+                        _sched_state["current_item_outcome"] = "skipped"
+                        _sched_state["current_failure_reason"] = (
+                            f"tonight intent: {reason}")[:300]
+                    return
                 _tel.begin_slew(ra, dec)
                 _remember_commanded_slew(ra, dec, label=f"schedule:{target}")
             slew_ok = _wait_slew_complete(timeout=180.0)
