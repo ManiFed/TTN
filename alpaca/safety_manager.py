@@ -812,13 +812,16 @@ class SafetyManager:
                 if not self._reason:
                     self._reason = reason
                 elif (self._is_auto_clearing_reason(self._reason)
-                      and not self._is_auto_clearing_reason(reason)):
+                      and not self._is_auto_clearing_reason(reason)
+                      ):
                     # A stop that clears by itself (twilight, or a mount that
                     # comes back) must not swallow an independent stop such
                     # as a cloud timeout: the dashboard does not retry that
                     # during the same outage.
                     self._reason = reason
                     upgraded = True
+                    upgraded_generation = self._park_generation
+                    upgraded_reason = reason
                 in_flight = self._park_in_flight_count > 0
                 owns_park = threading.get_ident() in self._park_owner_threads
                 tel = self._tel
@@ -840,7 +843,16 @@ class SafetyManager:
             # Let the dashboard publish the stronger reason; no second park.
             # Run it off this thread: a signal handler must never block on a
             # lock the interrupted main thread may hold.
-            def _notify(cb=self._on_unsafe) -> None:
+            def _notify(cb=self._on_unsafe, episode=upgraded_generation,
+                        expected=upgraded_reason) -> None:
+                with self._lock:
+                    # The episode was reset or replaced before this ran: a
+                    # late notice must not cancel a successor schedule.
+                    if (self._safe or not self._park_latched
+                            or self._park_generation != episode
+                            or self._reason != expected):
+                        logger.info("SafetyManager: skipping stale stop-reason update")
+                        return
                 try:
                     cb()
                 except Exception as exc:

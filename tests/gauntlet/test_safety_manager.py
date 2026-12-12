@@ -508,6 +508,32 @@ class ParkStateRaceTest(unittest.TestCase):
             time.sleep(0.01)
         self.assertTrue(mgr.status()["parked"])
 
+    def test_late_reason_update_does_not_fire_after_reset(self):
+        import threading
+        calls = []
+        gate = threading.Event()
+        real_start = threading.Thread.start
+
+        def delayed_start(t):
+            if t.name == "safety-reason-update":
+                def run():
+                    gate.wait(5)
+                    t._target(*t._args, **t._kwargs)
+                return real_start(threading.Thread(target=run, daemon=True))
+            return real_start(t)
+
+        mgr = _mgr(FakeTelescope())
+        mgr._on_unsafe = lambda: calls.append(mgr.status()["reason"])
+        mgr.emergency_park("twilight (evening) — sun -4.2° > threshold -6.0° (civil)")
+        n_before = len(calls)
+        with patch.object(threading.Thread, "start", delayed_start):
+            mgr.emergency_park("cloud disconnected for 600 s")
+        mgr.reset()
+        gate.set()
+        time.sleep(0.2)
+        self.assertTrue(mgr.is_safe())
+        self.assertEqual(len(calls), n_before)
+
     def test_shutdown_wait_covers_park_and_atpark_budgets(self):
         self.assertGreaterEqual(safety_manager._PARK_WAIT_S, 360.0)
 
