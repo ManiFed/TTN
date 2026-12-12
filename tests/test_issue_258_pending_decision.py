@@ -144,7 +144,6 @@ class DeviceLockWaitTest(_NodeState):
 
     def test_pending_decision_during_the_device_lock_wait_stops_the_slew(self):
         import threading
-        import time
         dash = self.dash
         with dash._tonight_lock:
             dash._tonight.clear()
@@ -152,21 +151,39 @@ class DeviceLockWaitTest(_NodeState):
         item = {"target": "SS Cyg", "ra": 21.71, "dec": 43.59,
                 "expDur": 30, "expCount": 1, "startTime": "",
                 "starts_at_utc": ""}
+        inner = threading.Lock()
+        waiting = threading.Event()
+
+        class _SignallingLock:
+            """Tells the test when the runner starts waiting for the lock."""
+
+            def __enter__(self):
+                waiting.set()
+                inner.acquire()
+                return self
+
+            def __exit__(self, *exc):
+                inner.release()
+                return False
+
         with patch.object(dash, "_tel", tel), \
+                patch.object(dash, "_device_lock", _SignallingLock()), \
                 patch.object(dash, "_start_wait_seconds", return_value=0.0), \
                 patch.object(dash, "_slew_rejection", return_value=None), \
                 patch.object(dash, "_manual_expose_owns_camera",
                              return_value=False):
-            dash._device_lock.acquire()
+            inner.acquire()
             try:
                 runner = threading.Thread(
                     target=dash._run_schedule_observation, args=(0, item),
                     daemon=True)
                 runner.start()
-                time.sleep(0.3)      # the runner is now waiting for the lock
+                # The runner passed the earlier intent check and is waiting
+                # for the device lock; only the new guard can stop it now.
+                self.assertTrue(waiting.wait(5))
                 dash._on_cloud_tonight(dict(PENDING))
             finally:
-                dash._device_lock.release()
+                inner.release()
             runner.join(5)
         self.assertFalse(runner.is_alive())
         tel.begin_slew.assert_not_called()
