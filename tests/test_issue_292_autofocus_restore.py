@@ -263,3 +263,23 @@ def test_mcp_focuser_tools():
         ok, _ = call(server, "node_focuser_move", {"restore": True})
         assert ok
         assert agent.post.call_args[0][:2] == ("/api/focus/move", {"restore": True})
+
+
+def test_focus_move_rechecks_guards_under_device_lock(client):
+    calls = {"n": 0}
+
+    def allowed():
+        calls["n"] += 1
+        return calls["n"] == 1  # capture starts while the move waits
+
+    with patch.object(dash, "_preview_commands_allowed", allowed):
+        r = client.post("/api/focus/move", json={"position": 1400})
+    assert r.status_code == 409
+    assert client.foc.pos == 1234
+
+
+def test_reconnect_forgets_restore_target(client):
+    dash._forget_focus_restore_target()
+    assert client.state["start_position"] is None
+    r = client.post("/api/focus/move", json={"restore": True})
+    assert r.status_code == 400
