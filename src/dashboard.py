@@ -28,7 +28,7 @@ import threading
 import time
 import uuid
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
 import yaml
@@ -3069,6 +3069,145 @@ def _cloud_disconnect_tick() -> None:
 _manual_plan_start = threading.local()
 
 
+# ── Schedule abort latch (issue #259) ─────────────────────────────────────────
+# ``node_schedule_abort`` used to cancel only the run in progress: 17 minutes
+# later a cloud interrupt batch (13 items, TOI-4137 b first) started a new
+# runner and slewed the mount off a directed SS Cyg stack. An abort now holds
+# every unattended start (cloud plans and interrupts) until an operator starts
+# a schedule again (node_schedule_run / resync), re-arms after a stand-down,
+# tonight is accepted afresh, or the next local noon, whichever comes first.
+_sched_abort_lock = threading.Lock()
+_sched_abort_until: Optional[float] = None
+_sched_abort_reason = ""
+# Bumped on every abort so a batch the dispatcher already pulled off the queue
+# is dropped even if the latch is cleared again before it would run.
+_sched_abort_gen = 0
+# Interrupts the dispatcher holds in memory while it waits for the scope; the
+# queue alone undercounts them (issue #259 review).
+_interrupt_dispatch_waiting = 0
+_interrupt_dispatch_lock = threading.Lock()
+
+
+def _next_local_noon(now: Optional[float] = None) -> float:
+    """Epoch seconds of the next 12:00 local time after *now*.
+
+    Built from the local calendar date with the DST flag left to the C
+    library, so a daylight-saving change before noon does not shift it by an
+    hour (issue #259 review).
+    """
+    now = time.time() if now is None else now
+    day = datetime.fromtimestamp(now).date()
+    for _ in range(3):
+        noon = time.mktime((day.year, day.month, day.day, 12, 0, 0, 0, 0, -1))
+        if noon > now:
+            return noon
+        day = day + timedelta(days=1)
+    return now + 24 * 3600
+
+
+def _set_sched_abort_latch(reason: str = "schedule aborted") -> None:
+    global _sched_abort_until, _sched_abort_reason, _sched_abort_gen
+    with _sched_abort_lock:
+        _sched_abort_gen += 1
+        _sched_abort_until = _next_local_noon()
+        _sched_abort_reason = (reason or "schedule aborted")[:200]
+    # Interrupts already waiting would otherwise run the moment the
+    # dispatcher wakes.
+    dropped = 0
+    while True:
+        try:
+            _interrupt_queue.get_nowait()
+            dropped += 1
+        except queue.Empty:
+            break
+    logger.warning("Schedule abort latch ARMED (%s) — cloud plans and "
+                   "interrupts will not start until a schedule is run again "
+                   "(dropped %d queued interrupt(s))", _sched_abort_reason, dropped)
+    _telemetry.event("schedule_abort_latched", severity="info",
+                     detail={"reason": _sched_abort_reason,
+                             "interrupts_dropped": dropped})
+
+
+def _clear_sched_abort_latch(reason: str = "re-armed") -> None:
+    global _sched_abort_until, _sched_abort_reason
+    with _sched_abort_lock:
+        was = _sched_abort_until is not None
+        _sched_abort_until = None
+        _sched_abort_reason = ""
+    if was:
+        logger.info("Schedule abort latch CLEARED (%s)", reason)
+
+
+def _sched_abort_latched() -> bool:
+    global _sched_abort_until, _sched_abort_reason
+    with _sched_abort_lock:
+        if _sched_abort_until is None:
+            return False
+        if time.time() >= _sched_abort_until:
+            _sched_abort_until = None
+            _sched_abort_reason = ""
+            return False
+        return True
+
+
+def _sched_abort_generation() -> int:
+    with _sched_abort_lock:
+        return _sched_abort_gen
+
+
+def _unattended_start_block_reason(source: str) -> Optional[str]:
+    """Why an unattended cloud plan or interrupt must not take the mount now.
+
+    None means it may start. Checked on arrival and again just before a
+    queued interrupt runs (issue #259).
+    """
+    if _sched_abort_latched():
+        return "the schedule was aborted; run it again to resume"
+    if not _tonight_allows_observing():
+        return (_tonight_intent().get("reason")
+                or _tonight_intent().get("status")
+                or "tonight intent says stop")
+    if source == "interrupt":
+        try:
+            auto_run = bool(_load_config().get("cloud", {}).get("auto_run_plans", True))
+        except Exception:
+            auto_run = True
+        if not auto_run:
+            return "cloud.auto_run_plans is off"
+    return None
+
+
+def _directed_work_holder() -> Optional[str]:
+    """What is driving the scope that an unattended interrupt must not take.
+
+    A named client holding the control lock, or a capture, stack, centering
+    run or autofocus in progress (issue #259: the interrupt runner slewed
+    away from a running SS Cyg stack).
+    """
+    try:
+        holder = _control_lock.holder()
+    except Exception:
+        holder = None
+    if holder:
+        return f"control lock held by {holder}"
+    with _sched_lock:
+        sched_running = bool(_sched_state.get("running"))
+    # While a schedule runs, the camera's exposure is the schedule's own; the
+    # dispatcher already waits for it to finish.
+    if not sched_running and _science_capture_active():
+        return "a science capture"
+    with _stack_lock:
+        if _stack_state.get("running"):
+            return "a live stack"
+    with _center_lock:
+        if _center_state.get("running"):
+            return "auto-centering"
+    with _focus_lock:
+        if _focus_state.get("running"):
+            return "autofocus"
+    return None
+
+
 def _on_cloud_plan(items: list, contingencies: Optional[dict] = None) -> None:
     """A new observation plan arrived from the cloud.  Validate it with the
     same gate as /api/schedule/run; execute it only when auto_run_plans is on
@@ -3134,6 +3273,21 @@ def _on_cloud_plan(items: list, contingencies: Optional[dict] = None) -> None:
         return
     cfg = _load_config()
     manual_start = bool(getattr(_manual_plan_start, "active", False))
+    if manual_start:
+        _clear_sched_abort_latch("schedule started by an operator")
+    elif _sched_abort_latched():
+        logger.warning("Cloud plan received (%d items) — the schedule was aborted "
+                       "(%s); not starting it until a schedule is run again",
+                       len(valid), _sched_abort_reason)
+        if _cloud is not None:
+            _cloud.status["plan_pending_review"] = True
+            try:
+                _cloud.rearm_plan_delivery()
+            except Exception:
+                _cloud._last_plan_id = None
+        _telemetry.event("plan_deferred_aborted", severity="info",
+                         detail={"items": len(valid)})
+        return
     if (not manual_start
             and not cfg.get("cloud", {}).get("auto_run_plans", True)):
         logger.warning("Cloud plan received (%d items) — auto_run_plans is off, "
@@ -3237,16 +3391,111 @@ def _on_cloud_interrupt(item: dict) -> None:
         return
     sched_item = valid[0]
 
+    blocked = _unattended_start_block_reason("interrupt")
+    if blocked:
+        logger.warning("Interrupt %s not queued — %s", name, blocked)
+        _telemetry.event("interrupt_dropped", severity="info", target=name,
+                         detail={"reason": str(blocked)[:200]})
+        return
+
     logger.warning("Interrupt queued: %s (%.1fs × %d, time_critical=%s)",
                    name, exp_dur, exp_count, time_critical)
     _work_starved.clear()   # new work arrived — no longer starved
+    # Stamp the abort generation it was accepted under (#259 review): an
+    # abort after this point makes it stale even if the hold is cleared again
+    # before the dispatcher reaches it.
+    sched_item["_abort_gen"] = _sched_abort_generation()
     _interrupt_queue.put_nowait(sched_item)
 
     if time_critical:
+        holder = _directed_work_holder()
+        if holder:
+            # Never pre-empt directed work (issue #259); the dispatcher waits.
+            logger.warning("Interrupt %s waits — %s is driving the scope",
+                           name, holder)
+            return
         with _sched_lock:
             if _sched_state["running"]:
                 logger.warning("Pre-empting running schedule for %s", name)
                 _sched_state["cancelled"] = True
+
+
+_INTERRUPT_WAIT_POLL_S = 1.0
+
+
+def _dispatch_interrupt_batch(items: list) -> bool:
+    """Run one batch of queued interrupts once nothing else drives the scope.
+
+    Returns True when the batch ran. Issue #259: the batch is dropped if the
+    schedule was aborted, tonight stood down or ``cloud.auto_run_plans`` is
+    off, checked on arrival and again after every wait, and it never starts
+    while a schedule, a directed capture, a stack, centering, autofocus or a
+    control-lock holder has the scope.
+    """
+    global _interrupt_dispatch_waiting
+    gen = _sched_abort_generation()
+    # Items without a stamp (direct callers) take the generation now.
+    items = [dict(it, _abort_gen=it.get("_abort_gen", gen)) for it in items]
+    with _interrupt_dispatch_lock:
+        _interrupt_dispatch_waiting = len(items)
+    try:
+        return _dispatch_interrupt_batch_locked(items, gen)
+    finally:
+        with _interrupt_dispatch_lock:
+            _interrupt_dispatch_waiting = 0
+
+
+def _dispatch_interrupt_batch_locked(items: list, gen: int) -> bool:
+    global _interrupt_dispatch_waiting
+    waiting_on = None
+    while True:
+        blocked = _unattended_start_block_reason("interrupt")
+        if not blocked:
+            current = _sched_abort_generation()
+            stale = [it for it in items if it.get("_abort_gen") != current]
+            if stale:
+                logger.info("Interrupt dispatcher: dropping %d item(s) queued "
+                            "before an abort", len(stale))
+                _telemetry.event("interrupt_dropped", severity="info",
+                                 detail={"items": len(stale),
+                                         "reason": "queued before an abort"})
+                items = [it for it in items if it.get("_abort_gen") == current]
+                with _interrupt_dispatch_lock:
+                    _interrupt_dispatch_waiting = len(items)
+                if not items:
+                    return False
+        if blocked:
+            logger.info("Interrupt dispatcher: dropping %d item(s) — %s",
+                        len(items), blocked)
+            _telemetry.event("interrupt_dropped", severity="info",
+                             detail={"items": len(items),
+                                     "reason": str(blocked)[:200]})
+            return False
+        with _sched_lock:
+            busy = "a running schedule" if _sched_state["running"] else None
+        busy = busy or _directed_work_holder()
+        if not busy:
+            logger.info("Interrupt dispatcher: running %d interrupt "
+                        "observation(s)", len(items))
+            # The batch is no longer waiting once the runner has it; the
+            # schedule status shows it as the running schedule instead.
+            with _interrupt_dispatch_lock:
+                _interrupt_dispatch_waiting = 0
+            outcome = _run_schedule_bg(items, source="interrupt",
+                                       wait_for_dark=True)
+            if outcome != "held":
+                return outcome != "aborted"
+            # Directed work (or another schedule) took the scope while the
+            # runner waited for darkness or a reconnect: keep the batch and
+            # wait for it to finish rather than lose it (#259 review).
+            busy = "directed work that started while the runner waited"
+            with _interrupt_dispatch_lock:
+                _interrupt_dispatch_waiting = len(items)
+        if busy != waiting_on:
+            logger.info("Interrupt dispatcher: %d item(s) waiting — %s",
+                        len(items), busy)
+            waiting_on = busy
+        time.sleep(_INTERRUPT_WAIT_POLL_S)
 
 
 def _interrupt_dispatcher_loop() -> None:
@@ -3259,27 +3508,10 @@ def _interrupt_dispatcher_loop() -> None:
                 items.append(_interrupt_queue.get_nowait())
             except queue.Empty:
                 break
-
-        if not _tonight_allows_observing():
-            reason = (_tonight_intent().get("reason")
-                      or _tonight_intent().get("status")
-                      or "tonight intent says stop")
-            logger.info("Interrupt dispatcher: dropping %d item(s) — stood down (%s)",
-                        len(items), reason)
-            _telemetry.event("interrupt_dropped_stood_down", severity="info",
-                             detail={"items": len(items),
-                                     "reason": str(reason)[:200]})
-            continue
-
-        # Wait for any running schedule to finish before starting ours.
-        while True:
-            with _sched_lock:
-                if not _sched_state["running"]:
-                    break
-            time.sleep(1)
-
-        logger.info("Interrupt dispatcher: running %d interrupt observation(s)", len(items))
-        _run_schedule_bg(items, source="interrupt", wait_for_dark=True)
+        try:
+            _dispatch_interrupt_batch(items)
+        except Exception:
+            logger.exception("Interrupt dispatcher: batch failed")
 
 
 # ── Safety manager ─────────────────────────────────────────────────────────────
@@ -3872,6 +4104,143 @@ def _stack_wait_for_link(cancelled) -> bool:
     return restored and not cancelled()
 
 
+def _commanded_slew_start_record() -> tuple:
+    """One read of the command record for a stack start (#260).
+
+    Returns ``(sky_ra_h, sky_dec, unverified, goto)``: the sky coordinates
+    _commanded_sky_radec would give, whether the record is an unverified
+    centering goto (whose coordinates must not be exported), and the
+    ``(ra_h, dec_deg, ts)`` goto snapshot. Reading both from one record keeps
+    a goto sent between two reads from mixing two targets.
+    """
+    with _state_lock:
+        last = dict(_state.get("last_commanded_slew") or {})
+    unverified = bool(last.get("unverified"))
+    sky_ra = last.get("sky_ra", last.get("ra"))
+    sky_dec = last.get("sky_dec", last.get("dec"))
+    goto = None
+    try:
+        ts = float(last.get("ts") or 0.0)
+    except (TypeError, ValueError):
+        ts = 0.0
+    fresh = time.time() - ts <= _COMMANDED_SLEW_MAX_AGE_S
+    if fresh and last.get("ra") is not None and last.get("dec") is not None:
+        try:
+            goto = (float(last["ra"]), float(last["dec"]), ts)
+        except (TypeError, ValueError):
+            goto = None
+    if unverified:
+        # An unverified centering goto never gives the stack sky coordinates,
+        # however old the record is: centering was never confirmed (#260).
+        return None, None, True, goto
+    if not fresh or sky_ra is None or sky_dec is None:
+        return None, None, False, goto
+    try:
+        return float(sky_ra), float(sky_dec), False, goto
+    except (TypeError, ValueError):
+        return None, None, False, goto
+
+
+# How long a stack waits for a same-field re-centring goto to settle (#260).
+_STACK_NUDGE_SETTLE_S = 30.0
+# Reads of the mount's position before a stack's first frame (#260).
+_STACK_ANCHOR_READS = 3
+
+
+def _commanded_slew_snapshot() -> Optional[tuple]:
+    """(ra_h, dec_deg, ts) of the last commanded goto, mount frame, or None.
+
+    Unlike _commanded_sky_radec this is what the mount itself was told, and it
+    carries the goto's timestamp so a stack can tell a new goto from the one
+    it started under.
+    """
+    with _state_lock:
+        last = _state.get("last_commanded_slew") or {}
+        ra, dec = last.get("ra"), last.get("dec")
+        ts = last.get("ts") or 0.0
+    if ra is None or dec is None:
+        return None
+    try:
+        ra, dec, ts = float(ra), float(dec), float(ts)
+    except (TypeError, ValueError):
+        return None
+    if time.time() - ts > _COMMANDED_SLEW_MAX_AGE_S:
+        return None
+    return ra, dec, ts
+
+
+def _stack_left_target(start_goto: Optional[tuple],
+                       ref_ra_h: Optional[float],
+                       ref_dec: Optional[float],
+                       settled: Optional[dict] = None) -> Optional[str]:
+    """Why the stack's field is no longer the one it started on, or None.
+
+    Issue #260: a cloud interrupt slewed to TOI-4137 b in the middle of an
+    SS Cyg stack, and the coadd was exported as SS Cyg with TOI-4137 b's
+    coordinates. A stack belongs to one field, so it ends when a new goto is
+    sent somewhere else, when the mount starts slewing, or when the mount's
+    reading moves more than the pointing tolerance from where it was at the
+    stack's first frame (``ref_ra_h``/``ref_dec``). ``start_goto`` is the
+    commanded goto that was current when the stack started, if any.
+    ``settled`` (kept by the caller across checks) records a same-field nudge
+    that has already finished, so a later slew is not mistaken for it.
+    """
+    now = _commanded_slew_snapshot()
+    nudged = False
+    if now is not None and (start_goto is None or now[2] != start_goto[2]):
+        # A goto was sent after the stack started. A small re-centring nudge
+        # on the same field is fine; a goto elsewhere is not.
+        if start_goto is not None:
+            base_ra, base_dec = start_goto[0], start_goto[1]
+        else:
+            base_ra, base_dec = ref_ra_h, ref_dec
+        if (base_ra is None or base_dec is None
+                or _pointing_off_target(now[0], now[1], base_ra, base_dec)):
+            return (f"a goto to RA {now[0]:.4f} h Dec {now[1]:+.4f}\u00b0 was "
+                    f"sent during the stack")
+        nudged = True
+        if settled is not None and settled.get("ts") == now[2]:
+            # This nudge already settled; motion now is something else.
+            nudged = False
+    if _tel is None:
+        return None
+    try:
+        slewing = _tel.is_slewing() is True
+    except Exception:
+        slewing = False
+    if slewing and nudged:
+        # A same-field nudge is sent with begin_slew and returns before the
+        # mount stops: pause until it settles rather than end the stack.
+        deadline = time.monotonic() + _STACK_NUDGE_SETTLE_S
+        while slewing and time.monotonic() < deadline:
+            time.sleep(0.5)
+            try:
+                slewing = _tel.is_slewing() is True
+            except Exception:
+                slewing = False
+            latest = _commanded_slew_snapshot()
+            if latest is not None and latest[2] != now[2]:
+                # Another goto arrived while waiting: judge it afresh.
+                return _stack_left_target(start_goto, ref_ra_h, ref_dec,
+                                          settled)
+    if nudged and not slewing and settled is not None:
+        # The nudge has finished (ALPACA reports Slewing from the moment an
+        # async goto returns), so any later motion is not this nudge.
+        settled["ts"] = now[2]
+    if slewing:
+        return "the mount started slewing"
+    if ref_ra_h is None or ref_dec is None:
+        return None
+    ra_h, dec = _read_mount_radec()
+    if ra_h is None or dec is None:
+        return None
+    if _pointing_off_target(ra_h, dec, ref_ra_h, ref_dec):
+        return (f"the mount reads RA {ra_h:.4f} h Dec {dec:+.4f}\u00b0, more "
+                f"than {_POINTING_TOLERANCE_DEG:.0f}\u00b0 from where the "
+                f"stack started")
+    return None
+
+
 def _run_stacking_bg(
     n_frames: int,
     exposure_s: float,
@@ -3903,6 +4272,24 @@ def _run_stacking_bg(
 
     stacker = LiveStacker()
     stacker.filter_name = None  # read under _device_lock at the first frame
+    # The field this stack is of (issue #260): the commanded sky position now,
+    # or else the mount's own reading at the first frame. The export's RA/DEC
+    # come from here, not from whatever goto was sent last.
+    # One read of the command record, so the field's coordinates and the
+    # goto it is judged against come from the same command. A failed
+    # centering's unverified goto gives no coordinates, and the mount's
+    # reading does not stand in for it: that field was never confirmed.
+    stack_ra_h, stack_dec, field_unverified, start_goto = \
+        _commanded_slew_start_record()
+    stacker.sky_ra_h, stacker.sky_dec = stack_ra_h, stack_dec
+    stacker.field_unverified = field_unverified
+    # A same-field nudge that has finished, so a later slew is not taken for it.
+    nudge_settled: dict = {}
+    stacker.target_name = target_name
+    # The mount's own position at the first frame is the reference for "did
+    # the mount leave?", alongside the goto current when the stack started.
+    ref_ra_h, ref_dec = None, None
+    ref_read = False
     with _stack_lock:
         _stacker = stacker
         _stack_preview_b64 = None
@@ -3914,6 +4301,9 @@ def _run_stacking_bg(
             "export_path": None, "export_science": bool(export_science),
             "status": "running", "waiting_on": None, "frames_failed": 0,
             "last_reason": None, "last_error": None,
+            "target_name": target_name,
+            "field_ra_h": stack_ra_h, "field_dec": stack_dec,
+            "left_target": None,
         })
 
     def _cancelled() -> bool:
@@ -3967,13 +4357,48 @@ def _run_stacking_bg(
                     _stack_state["error"] = msg
                     _stack_state["last_reason"] = msg
                 break
+            left = None
             try:
                 try:
                     # Under the lock, any filter move has finished.
                     if stacker.filter_name is None:
                         stacker.filter_name = _selected_filter_name()
-                    _cam.expose(exposure_s, readout_timeout=60.0, cancel_check=_cancelled)
-                    img = _cam.image_array()
+                    if not ref_read:
+                        # Fix the reference before any frame is accepted; a
+                        # stack that cannot read where the mount is does not
+                        # start, as it could never notice the mount leaving.
+                        for attempt in range(_STACK_ANCHOR_READS):
+                            ref_ra_h, ref_dec = _read_mount_radec()
+                            if ref_ra_h is not None and ref_dec is not None:
+                                break
+                            if _tel is None:
+                                break
+                            if attempt + 1 < _STACK_ANCHOR_READS:
+                                time.sleep(0.5)
+                        if _tel is not None and (ref_ra_h is None or ref_dec is None):
+                            left = ("the mount's position could not be read "
+                                    "to fix the stack's field")
+                        else:
+                            ref_read = True
+                        if (ref_read and stacker.sky_ra_h is None
+                                and not field_unverified and ref_ra_h is not None):
+                            # No commanded goto to name the field: the
+                            # mount's own reading is the best record of it.
+                            stacker.sky_ra_h, stacker.sky_dec = ref_ra_h, ref_dec
+                            with _stack_lock:
+                                _stack_state["field_ra_h"] = ref_ra_h
+                                _stack_state["field_dec"] = ref_dec
+                    if left is None:
+                        left = _stack_left_target(start_goto, ref_ra_h, ref_dec,
+                                                  nudge_settled)
+                    if left is None:
+                        _cam.expose(exposure_s, readout_timeout=60.0,
+                                    cancel_check=_cancelled)
+                        img = _cam.image_array()
+                        # A frame exposed while the mount moved away is not
+                        # of this field: drop it rather than stack it.
+                        left = _stack_left_target(start_goto, ref_ra_h, ref_dec,
+                                                  nudge_settled)
                 finally:
                     _device_lock.release()
             except ExposureCancelled:
@@ -4004,6 +4429,20 @@ def _run_stacking_bg(
                     break
                 continue
             consecutive_failures = 0
+            if left is not None:
+                if ref_read:
+                    msg = (f"stopped: mount left "
+                           f"{target_name or 'the stack field'} — {left}; "
+                           f"frame {i + 1} not stacked (issue #260)")[:300]
+                else:
+                    msg = (f"stopped before the first frame — {left} "
+                           f"(issue #260)")[:300]
+                logger.error("Live stacking: %s", msg)
+                with _stack_lock:
+                    _stack_state["error"] = msg
+                    _stack_state["last_reason"] = msg
+                    _stack_state["left_target"] = left
+                break
 
             import numpy as np
             from src.telescope_specs import (
@@ -4640,28 +5079,56 @@ _tonight: dict = {}
 # companion paths able to slew. This latch stays set until explicit re-arm.
 _stand_down_latch = False
 _stand_down_latch_reason = ""
+# Who armed it (issue #258): "local" (POST /api/standdown) or "tonight"
+# (the cloud's tonight intent), so a refusal can say so.
+_stand_down_latch_source = ""
 _stand_down_latch_lock = threading.Lock()
 
+#: Tonight statuses that mean "nobody has decided yet", not "stop". The cloud
+#: reports them as observing=false ("Awaiting a decision; the recommendation
+#: will run automatically if nobody answers."), which used to arm the latch
+#: and refuse the owner's own MCP slews (issue #258). Unattended plans stay
+#: held by the intent itself; directed work is not blocked.
+_TONIGHT_PENDING_STATUSES = frozenset({"proposed"})
 
-def _set_stand_down_latch(reason: str = "") -> None:
+
+def _set_stand_down_latch(reason: str = "", source: str = "local") -> None:
     """Arm the local stand-down latch — blocks auto slews/exposes/schedules."""
-    global _stand_down_latch, _stand_down_latch_reason
+    global _stand_down_latch, _stand_down_latch_reason, _stand_down_latch_source
     with _stand_down_latch_lock:
         _stand_down_latch = True
         _stand_down_latch_reason = (reason or "stand-down")[:300]
-    logger.warning("Stand-down latch ARMED (%s) — auto imaging blocked until re-arm "
-                   "(issue #135)", _stand_down_latch_reason)
+        _stand_down_latch_source = source or "local"
+    logger.warning("Stand-down latch ARMED by %s (%s) — auto imaging blocked "
+                   "until re-arm (issue #135)", _stand_down_latch_source,
+                   _stand_down_latch_reason)
 
 
 def _clear_stand_down_latch(reason: str = "re-arm") -> None:
     """Clear the local stand-down latch (tonight accept / explicit re-arm)."""
-    global _stand_down_latch, _stand_down_latch_reason
+    global _stand_down_latch, _stand_down_latch_reason, _stand_down_latch_source
     with _stand_down_latch_lock:
         was = _stand_down_latch
         _stand_down_latch = False
         _stand_down_latch_reason = ""
+        _stand_down_latch_source = ""
     if was:
         logger.info("Stand-down latch CLEARED (%s)", reason)
+
+
+def _stand_down_latch_detail() -> str:
+    """Who armed the latch and why, for refusal messages (issue #258)."""
+    with _stand_down_latch_lock:
+        reason = _stand_down_latch_reason or "latch"
+        source = _stand_down_latch_source
+    if source == "tonight":
+        who = "armed by tonight's intent from the cloud"
+    elif source == "local":
+        who = "armed by a stand-down on this node"
+    else:
+        who = "armed"
+    return (f"{who}: {reason}. Clear it with node_rearm (directed work only) "
+            "or by accepting tonight")
 
 
 def _stand_down_latched() -> bool:
@@ -4678,16 +5145,37 @@ def _on_cloud_tonight(intent: dict) -> None:
     finish the current target first.
     """
     with _tonight_lock:
+        previous = dict(_tonight)
         _tonight.clear()
         _tonight.update(intent or {})
 
     if intent.get("observing"):
         _clear_stand_down_latch(reason=f"tonight observing ({intent.get('status', '')})")
+        # Only a member's fresh accept is an explicit go that ends an abort
+        # hold (issue #259). The auto-accept at the respond-by deadline and
+        # the weather hold lifting are automatic and must not undo an abort.
+        fresh_member_accept = (
+            intent.get("decided_via") == "member"
+            and previous.get("status") != "weather_hold"
+            and not (previous.get("observing")
+                     and previous.get("decided_via") == "member"))
+        if fresh_member_accept:
+            _clear_sched_abort_latch(f"tonight accepted ({intent.get('status', '')})")
         logger.info("Tonight: observing (%s)", intent.get("status", ""))
         return
 
     reason = intent.get("reason") or intent.get("status") or "no reason given"
-    _set_stand_down_latch(reason)
+    if str(intent.get("status") or "").strip().lower() in _TONIGHT_PENDING_STATUSES:
+        # A pending decision is not a stand-down (issue #258): unattended
+        # plans wait on the intent, but nothing is cancelled or parked and the
+        # owner can still drive the scope.
+        logger.info("Tonight: awaiting a decision — unattended plans wait (%s)",
+                    reason)
+        _telemetry.event("tonight_awaiting_decision", severity="info",
+                         detail={"status": intent.get("status", ""),
+                                 "reason": str(reason)[:200]})
+        return
+    _set_stand_down_latch(reason, source="tonight")
     logger.warning("Tonight: not observing — %s", reason)
 
     with _sched_lock:
@@ -6657,7 +7145,7 @@ def api_telescope_sync():
     if _stand_down_latched():
         return jsonify({
             "error": f"Stood down — refusing mount sync "
-                     f"({_stand_down_latch_reason or 'latch'})",
+                     f"({_stand_down_latch_detail()})",
             "blocked": True,
             "stood_down": True,
         }), 409
@@ -6734,7 +7222,7 @@ def api_telescope_sync():
                 if _stand_down_latched():
                     return jsonify({
                         "error": f"Stood down — refusing mount sync "
-                                 f"({_stand_down_latch_reason or 'latch'})",
+                                 f"({_stand_down_latch_detail()})",
                         "blocked": True,
                         "stood_down": True,
                     }), 409
@@ -6948,7 +7436,7 @@ def api_slew():
         }), 409
     if _stand_down_latched() and not bool(data.get("force", False)):
         return jsonify({
-            "error": f"Stood down — refusing slew ({_stand_down_latch_reason or 'latch'}) "
+            "error": f"Stood down — refusing slew ({_stand_down_latch_detail()}) "
                      f"(issue #135)",
             "blocked": True,
             "stood_down": True,
@@ -7205,6 +7693,29 @@ def _configured_max_exposure_s() -> float:
     return limit
 
 
+def _set_expose_phase(req_id: str, phase: str, **extra) -> None:
+    """Record where a manual exposure is (issue #272).
+
+    ``camera.last_exposure`` used to say only done or not done, so a caller
+    that gave up waiting could not tell an exposure from a wait for the
+    camera, a slow download or a reconnect. Each step now names itself, with
+    the time it started, so node_status and node_exposure_result can say what
+    a slow exposure is waiting on.
+    """
+    now = time.time()
+    with _state_lock:
+        last = _state["camera"].get("last_exposure") or {}
+        if last.get("request_id") != req_id or last.get("done"):
+            return
+        last["phase"] = phase
+        last["phase_since"] = now
+        started = last.get("started_ts")
+        if not isinstance(started, (int, float)):
+            started = now
+        last["elapsed_s"] = round(now - started, 1)
+        last.update(extra)
+
+
 @app.route("/api/camera/expose", methods=["POST"])
 def api_expose():
     if _cam is None:
@@ -7313,7 +7824,10 @@ def api_expose():
     req_id = uuid.uuid4().hex[:10]
     with _state_lock:
         _state["camera"]["last_exposure"] = {
-            "request_id": req_id, "done": False, "fits_written": [], "error": None}
+            "request_id": req_id, "done": False, "fits_written": [], "error": None,
+            "phase": "starting", "phase_since": time.time(),
+            "started_ts": time.time(), "elapsed_s": 0.0,
+            "frame": 0, "count": count, "duration": duration}
 
     def _do():
         _pier_cam_pause.set()
@@ -7332,6 +7846,7 @@ def api_expose():
             # (sky_ra/sky_dec) still reaches a later coadd. Wait out a goto
             # first (an Alt-Az slew leaves no record), or the guard would
             # hold a point on the way.
+            _set_expose_phase(req_id, "waiting_for_mount")
             cmd_ra, cmd_dec, guard_error = _capture_live_guard()
 
         def _cancel_if_parked_or_abort() -> bool:
@@ -7382,7 +7897,11 @@ def api_expose():
                         cmd_ra, cmd_dec,
                         label=f"at-ImageReady manual {expose_target or ''}")
 
+            # Something else (a schedule, a stack, centering) may hold the
+            # camera: say so rather than look like a slow exposure (#272).
+            _set_expose_phase(req_id, "waiting_for_camera")
             with _device_lock:
+                _set_expose_phase(req_id, "exposing")
                 _cam.set_binning(binning)
                 _cam.expose(
                     duration=duration, light=True,
@@ -7397,6 +7916,7 @@ def api_expose():
                     raise ExposureCancelled(
                         "pointing off-target at ImageReady (issues #120/#123)"
                     )
+                _set_expose_phase(req_id, "downloading")
                 return _capture_image(
                     fits_path=fits_save_path, exp_dur=duration, target=target)
 
@@ -7418,6 +7938,8 @@ def api_expose():
                             pass
                     if attempts >= 2:
                         raise
+                    _set_expose_phase(req_id, "retrying",
+                                      retry_reason="mount left the target")
                     if not _reslew_manual("mid-expose-abort"):
                         raise
                     logger.info(
@@ -7436,6 +7958,8 @@ def api_expose():
                             pass
                     if attempts >= 2:
                         raise
+                    _set_expose_phase(req_id, "reconnecting_camera",
+                                      retry_reason=str(exc)[:200])
                     if not _reconnect_camera_after_drop(
                             reason=str(exc)[:200],
                             cancel_check=_expose_cancel.is_set):
@@ -7485,6 +8009,9 @@ def api_expose():
                         raise ExposureCancelled("Exposure superseded by a newer request")
                     _state["camera"]["exposure_start_ts"] = time.time()
                     _state["camera"]["exposure_duration"] = duration
+                    _le = _state["camera"].get("last_exposure") or {}
+                    if _le.get("request_id") == req_id:
+                        _le["frame"] = frame
                 # Request id + ns timestamp: frame counters restart at 1 and
                 # 1s resolution alone is not unique under concurrent callers.
                 fits_save_path = str(
@@ -7558,11 +8085,18 @@ def api_expose():
                         logger.error(silent)
                     elif fits_written:
                         _state["camera"]["error"] = None
+                    _prev_le = _state["camera"].get("last_exposure") or {}
+                    _started = _prev_le.get("started_ts") or time.time()
                     _state["camera"]["last_exposure"] = {
                         "request_id": req_id, "done": True,
                         "fits_written": [os.path.relpath(p) for p in fits_written],
                         "error": (last_error or (None if fits_written
-                                  else "no FITS was written"))}
+                                  else "no FITS was written")),
+                        "phase": "done", "phase_since": time.time(),
+                        "started_ts": _started,
+                        "elapsed_s": round(time.time() - _started, 1),
+                        "frame": _prev_le.get("frame"), "count": count,
+                        "duration": duration}
             # Issue #133/#127: release Seestar firmware capture-active so the
             # next StartExposure within ~5s succeeds without manual abort.
             try:
@@ -9057,8 +9591,16 @@ def _export_live_stack_science(
         cards.setdefault("SATURATE", full_scale)
     if target_name:
         cards.setdefault("OBJECT", str(target_name)[:68])
+    # The field the subs were taken of (issue #260), which the stack recorded
+    # when it started; a goto sent since then (an interrupt's, say) is not it.
     # The sky target, not the mount's offset-corrected coordinates.
-    cmd_ra, cmd_dec = _commanded_sky_radec()
+    # A stack that recorded its field (even as "none": an unverified
+    # centering goto) is not given another goto's coordinates at export.
+    if hasattr(stacker, "sky_ra_h"):
+        cmd_ra = getattr(stacker, "sky_ra_h", None)
+        cmd_dec = getattr(stacker, "sky_dec", None)
+    else:
+        cmd_ra, cmd_dec = _commanded_sky_radec()
     if cmd_ra is not None and cmd_dec is not None:
         cards.setdefault("RA", round(float(cmd_ra) * 15.0, 6))
         cards.setdefault("DEC", round(float(cmd_dec), 6))
@@ -9685,8 +10227,24 @@ def _run_schedule_observation(idx: int, item: dict) -> None:
     if wait_s > 0:
         logger.info("Schedule: waiting %.0f s for %s", wait_s, target)
         deadline = time.monotonic() + wait_s
-        while time.monotonic() < deadline and not _sched_cancelled():
+        while (time.monotonic() < deadline and not _sched_cancelled()
+               and _tonight_allows_observing()):
             time.sleep(1)
+
+    # Issue #258: a pending decision no longer cancels a running schedule, so
+    # an item that was waiting for its start time must look at tonight's
+    # intent again before it slews (review on #309).
+    if not _sched_cancelled() and not _tonight_allows_observing():
+        reason = (_tonight_intent().get("reason")
+                  or _tonight_intent().get("status")
+                  or "tonight intent says stop")
+        logger.info("Schedule: not slewing to %s — tonight's intent says stop (%s)",
+                    target, reason)
+        with _sched_lock:
+            _sched_state["current_item_outcome"] = "skipped"
+            _sched_state["current_failure_reason"] = (
+                f"tonight intent: {reason}")[:300]
+        return
 
     if latest_start_utc:
         try:
@@ -9738,6 +10296,23 @@ def _run_schedule_observation(idx: int, item: dict) -> None:
         logger.info("Schedule: slewing to %s RA=%.4f h Dec=%.4f°", target, ra, dec)
         try:
             with _device_lock:
+                # Issue #258 review: the wait for the device lock can be long.
+                # Look at the cancel flag and tonight's intent again once the
+                # lock is held, right before the command goes out.
+                if _sched_cancelled():
+                    return
+                if not _tonight_allows_observing():
+                    reason = (_tonight_intent().get("reason")
+                              or _tonight_intent().get("status")
+                              or "tonight intent says stop")
+                    logger.info("Schedule: not slewing to %s — tonight's "
+                                "intent changed while waiting for the mount "
+                                "(%s)", target, reason)
+                    with _sched_lock:
+                        _sched_state["current_item_outcome"] = "skipped"
+                        _sched_state["current_failure_reason"] = (
+                            f"tonight intent: {reason}")[:300]
+                    return
                 _tel.begin_slew(ra, dec)
                 _remember_commanded_slew(ra, dec, label=f"schedule:{target}")
             slew_ok = _wait_slew_complete(timeout=180.0)
@@ -10158,8 +10733,13 @@ def _aavso_research_block_reason(source: str = "manual") -> Optional[str]:
 
 
 def _run_schedule_bg(items: list, source: str = "manual",
-                     wait_for_dark: bool = False) -> None:
-    """Background thread: slew + expose for each scheduled observation."""
+                     wait_for_dark: bool = False) -> Optional[str]:
+    """Background thread: slew + expose for each scheduled observation.
+
+    Returns "aborted" when an abort refused the run, "held" when another
+    schedule or directed work had the scope (an interrupt batch should wait
+    and try again), and None otherwise.
+    """
     blocked = _aavso_research_block_reason(source)
     if blocked:
         logger.error("Schedule refused (%s): %s", source, blocked)
@@ -10181,29 +10761,55 @@ def _run_schedule_bg(items: list, source: str = "manual",
         return
 
     with _sched_lock:
-        _sched_state.update({
-            "running": True, "cancelled": False,
-            "current_idx": -1, "current_target": "",
-            "current_phase": "starting",
-            "current_frame": 0, "total_frames": 0,
-            "frames_completed": 0,
-            "completed": 0, "total": len(items), "error": None,
-            "source": source,
-            "started_at": time.time(),
-            "items": [
-                {
-                    "target":    it.get("target", "Unknown"),
-                    "ra":        it.get("ra"),
-                    "dec":       it.get("dec"),
-                    "expDur":    it.get("expDur"),
-                    "expCount":  it.get("expCount"),
-                    "startTime": it.get("startTime", ""),
-                    "filter":    it.get("filter", ""),
-                    "item_id":   it.get("item_id", ""),
-                }
-                for it in items
-            ],
-        })
+        # Issue #259: decide admission in the same critical section that
+        # marks the runner started, so an abort cannot slip in between.
+        refused = None
+        if source in ("cloud", "interrupt") and _sched_abort_latched():
+            refused = "the schedule was aborted; run it again to resume"
+        elif source == "interrupt" and any(
+                it.get("_abort_gen", _sched_abort_generation())
+                != _sched_abort_generation() for it in items):
+            # Accepted before an abort that has since been cleared. The abort
+            # bumps the generation before it takes _sched_lock, so this check
+            # and the abort cannot interleave.
+            refused = "the schedule was aborted after these were queued"
+        elif source == "interrupt" and _sched_state["running"]:
+            refused = "another schedule is running"
+        if refused:
+            if not _sched_state["running"]:
+                _sched_state.update({"current_phase": "held_aborted"
+                                     if "aborted" in refused else "held",
+                                     "error": refused, "source": source})
+        else:
+            _sched_state.update({
+                "running": True, "cancelled": False,
+                "current_idx": -1, "current_target": "",
+                "current_phase": "starting",
+                "current_frame": 0, "total_frames": 0,
+                "frames_completed": 0,
+                "completed": 0, "total": len(items), "error": None,
+                "source": source,
+                "started_at": time.time(),
+                "items": [
+                    {
+                        "target":    it.get("target", "Unknown"),
+                        "ra":        it.get("ra"),
+                        "dec":       it.get("dec"),
+                        "expDur":    it.get("expDur"),
+                        "expCount":  it.get("expCount"),
+                        "startTime": it.get("startTime", ""),
+                        "filter":    it.get("filter", ""),
+                        "item_id":   it.get("item_id", ""),
+                    }
+                    for it in items
+                ],
+            })
+    if refused:
+        logger.warning("Schedule refused (%s): %s", source, refused)
+        _telemetry.event("schedule_refused", severity="info",
+                         detail={"source": source, "reason": refused,
+                                 "items": len(items)})
+        return "aborted" if "aborted" in refused else "held"
     imaging_handoff = False
     logger.info("Schedule started: %d observations", len(items))
     _telemetry.event("schedule_started", severity="info",
@@ -10270,6 +10876,33 @@ def _run_schedule_bg(items: list, source: str = "manual",
                          detail={"source": source, "reason": str(reason)[:200],
                                  "after_reconnect_wait": True})
         return
+
+    # Issue #259: the darkness and reconnect waits can be long. An abort or
+    # directed work (a stack, centering, a control-lock holder) that began
+    # meanwhile wins; an unattended runner must not unpark and slew now.
+    if source in ("cloud", "interrupt"):
+        held = None
+        if _sched_abort_latched():
+            held = "the schedule was aborted; run it again to resume"
+        elif source == "interrupt" and any(
+                it.get("_abort_gen", _sched_abort_generation())
+                != _sched_abort_generation() for it in items):
+            held = "the schedule was aborted after these were queued"
+        elif source == "interrupt":
+            holder = _directed_work_holder()
+            if holder:
+                held = f"{holder} is driving the scope"
+        if held:
+            logger.info("Schedule: not preparing mount after wait (%s)", held)
+            with _sched_lock:
+                _sched_state["running"] = False
+                _sched_state["current_phase"] = (
+                    "held_aborted" if "aborted" in held else "held")
+                _sched_state["error"] = held[:300]
+            _telemetry.event("schedule_refused", severity="info",
+                             detail={"source": source, "reason": held[:200],
+                                     "after_wait": True})
+            return "aborted" if "aborted" in held else "held"
 
     _sched_prepare_mount()
 
@@ -10518,6 +11151,7 @@ def api_standdown_rearm():
     """Clear the local stand-down latch so observing can resume (issue #135)."""
     data = request.get_json(force=True) or {}
     _clear_stand_down_latch(reason=str(data.get("reason") or "re-arm")[:200])
+    _clear_sched_abort_latch("stand-down re-armed")
     enable_auto = data.get("enable_auto_run")
     if enable_auto is not None:
         try:
@@ -10527,7 +11161,16 @@ def api_standdown_rearm():
                 cfg, default_flow_style=False, sort_keys=False, allow_unicode=True))
         except Exception as exc:
             logger.warning("Could not persist auto_run_plans: %s", exc)
-    return jsonify({"ok": True, "stood_down": False})
+    # Re-arming only lifts the local hold: it starts no plan (issue #258).
+    # Unattended plans still follow tonight's intent from the cloud.
+    observing = _tonight_allows_observing()
+    return jsonify({
+        "ok": True, "stood_down": False,
+        "tonight_observing": observing,
+        "message": ("Re-armed for directed work. No schedule was started"
+                    + ("." if observing else
+                       "; cloud plans still wait for tonight to be accepted.")),
+    })
 
 
 @app.route("/api/standdown", methods=["GET"])
@@ -10535,9 +11178,15 @@ def api_standdown_status():
     with _stand_down_latch_lock:
         latched = bool(_stand_down_latch)
         reason = _stand_down_latch_reason
+        source = _stand_down_latch_source
     return jsonify({
         "stood_down": latched or (not _tonight_allows_observing()),
         "latch": latched,
+        # Issue #258: what armed the latch ("local" or "tonight"), and whether
+        # directed slews are refused (only the latch refuses them).
+        "latch_source": source or None,
+        "directed_work_blocked": latched,
+        "tonight_status": _tonight_intent().get("status") or None,
         "reason": reason or (
             (_tonight_intent().get("reason") or "") if not _tonight_allows_observing() else ""
         ),
@@ -10553,7 +11202,7 @@ def api_schedule_run():
     if _stand_down_latched():
         return jsonify({
             "error": f"Stood down — schedule blocked until re-arm "
-                     f"({_stand_down_latch_reason or 'latch'}) (issue #135)",
+                     f"({_stand_down_latch_detail()}) (issue #135)",
             "stood_down": True,
         }), 409
     if not _tonight_allows_observing():
@@ -10584,6 +11233,7 @@ def api_schedule_run():
     if err is not None:
         return jsonify({"error": err}), 400
 
+    _clear_sched_abort_latch("schedule run by an operator")
     threading.Thread(
         target=_run_schedule_bg, args=(valid,),
         daemon=True, name="sched-runner",
@@ -10689,16 +11339,44 @@ def api_schedule_status():
         ]
         if blocking:
             snapshot["blocked_by"] = blocking
+    # Issue #259: say whether unattended plans/interrupts are being held.
+    snapshot["abort_latched"] = _sched_abort_latched()
+    if snapshot["abort_latched"]:
+        with _sched_abort_lock:
+            until = _sched_abort_until
+        snapshot["abort_held_until"] = (
+            datetime.fromtimestamp(until, timezone.utc).isoformat() if until else None)
+    with _interrupt_dispatch_lock:
+        waiting = _interrupt_dispatch_waiting
+    snapshot["interrupts_queued"] = _interrupt_queue.qsize() + waiting
     return jsonify(snapshot)
 
 
 @app.route("/api/schedule/abort", methods=["DELETE"])
 def api_schedule_abort():
+    # Issue #259: keep it aborted. Without this a cloud interrupt batch
+    # restarted the runner 17 minutes later and took the mount mid-stack.
+    # The hold goes on before the cancel, so an unattended runner admitted in
+    # between either sees the hold or is cancelled here.
+    _set_sched_abort_latch("schedule aborted")
     with _sched_lock:
-        if _sched_state["running"]:
+        was_running = bool(_sched_state["running"])
+        if was_running:
             _sched_state["cancelled"] = True
     logger.info("Schedule abort requested")
-    return jsonify({"ok": True})
+    with _sched_abort_lock:
+        until = _sched_abort_until
+    return jsonify({
+        "ok": True,
+        "schedule_was_running": was_running,
+        "held_until": (datetime.fromtimestamp(until, timezone.utc).isoformat()
+                       if until else None),
+        "message": ("Schedule aborted. Cloud plans and interrupts will not "
+                    "start again until you run the schedule "
+                    "(node_schedule_run or node_schedule_resync), re-arm after "
+                    "a stand-down, or accept tonight again; the hold ends by "
+                    "itself at local noon."),
+    })
 
 
 @app.route("/api/history", methods=["GET"])

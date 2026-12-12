@@ -17,6 +17,32 @@ from ..guard import (GuardError, require_confirmation, require_non_production,
 from ..redact import redact
 
 
+def _read_last_exposure(agent: AgentClient) -> dict | None:
+    """camera.last_exposure from node status, or None if the read failed."""
+    try:
+        status = agent.get("/api/status") or {}
+    except Exception:
+        return None
+    if not isinstance(status, dict):
+        return None
+    return (status.get("camera") or {}).get("last_exposure") or {}
+
+
+def _pending_exposure(req: str, last: dict) -> dict:
+    """What node_expose returns for an exposure that has not finished."""
+    phase = last.get("phase") or "unknown"
+    out = {
+        "request_id": req, "done": False, "fits_written": None,
+        "phase": phase, "elapsed_s": last.get("elapsed_s"),
+        "frame": last.get("frame"), "count": last.get("count"),
+        "error": (f"not finished yet (step: {phase}); call "
+                  f"node_exposure_result('{req}') to collect it"),
+    }
+    if last.get("retry_reason"):
+        out["retry_reason"] = last["retry_reason"]
+    return out
+
+
 def register(server, agent: AgentClient) -> None:
 
     # ── Status and diagnosis ──────────────────────────────────────────────
@@ -463,11 +489,16 @@ def register(server, agent: AgentClient) -> None:
         Optional ``target_name`` / ``auid`` writes a real OBJECT (not
         ``Manual RA …``) so photometry/VSP can resolve comparison stars (#89).
 
-        For up to 60 s of total exposure this waits and returns ``fits_written``
-        (the saved paths) and ``error``. Longer runs return at once: read
-        ``node_status`` → ``camera.last_exposure`` later. Either way check
-        ``node_status`` → ``camera.blank_frame``: if set, no light is reaching
-        the sensor (cap, arm, dew, filter, cloud), so stop and tell the owner.
+        For up to 60 s of total exposure this waits for the FITS (allowing for
+        readout and download, not just the exposure time) and returns
+        ``fits_written`` (the saved paths) and ``error``. Longer runs, or a
+        wait that runs out, return ``request_id`` with ``done: false`` and the
+        step the node is on (``phase``: waiting_for_mount,
+        waiting_for_camera, exposing, downloading, retrying,
+        reconnecting_camera); call ``node_exposure_result(request_id)`` to
+        collect the result. Either way check ``node_status`` →
+        ``camera.blank_frame``: if set, no light is reaching the sensor (cap,
+        arm, dew, filter, cloud), so stop and tell the owner.
         """
         require_non_production("expose the camera")
         body: dict = {"seconds": seconds, "count": int(count)}
@@ -481,19 +512,63 @@ def register(server, agent: AgentClient) -> None:
                              timeout=max(60.0, seconds * count + 30.0))
         req = started.get("request_id") if isinstance(started, dict) else None
         if not req or seconds * count > 60:
+            if req:
+                return {**started, "done": False,
+                        "next": f"node_exposure_result('{req}')"}
             return started
-        deadline = time.monotonic() + seconds * count + 60
+        # Issue #272: the wait used to be exposure time + 60 s, so a frame
+        # whose readout or download ran long came back as "still not
+        # finished" with no way to find it. Allow each frame its readout
+        # timeout too, and keep polling through a slow status read.
+        try:
+            readout = float(started.get("readout_timeout") or 45.0)
+        except (TypeError, ValueError):
+            readout = 45.0
+        deadline = time.monotonic() + (seconds + readout) * max(1, int(count)) + 60
+        last: dict = {}
         while time.monotonic() < deadline:
             time.sleep(1.0)
-            last = ((agent.get("/api/status") or {}).get("camera") or {}
-                    ).get("last_exposure") or {}
-            if last.get("request_id") != req:
+            seen = _read_last_exposure(agent)
+            if seen is None:
+                continue  # status read failed or timed out; try again
+            if seen.get("request_id") != req:
+                if last:
+                    break  # a newer exposure replaced this one
                 continue
+            last = seen
             if last.get("done"):
-                return {**started, "fits_written": last.get("fits_written"),
-                        "error": last.get("error")}
-        return {**started, "fits_written": None,
-                "error": "still not finished: check camera.last_exposure later"}
+                return {**started, "done": True,
+                        "fits_written": last.get("fits_written"),
+                        "error": last.get("error"),
+                        "elapsed_s": last.get("elapsed_s")}
+        return {**started, **_pending_exposure(req, last)}
+
+    @server.tool()
+    def node_exposure_result(request_id: str) -> dict:
+        """The result of a node_expose that returned before its FITS was saved.
+
+        Returns ``done``, ``fits_written`` and ``error`` once the node has
+        finished; until then ``done: false`` with the step it is on
+        (``phase``) and how long it has been at it. Read-only.
+        """
+        req = (request_id or "").strip()
+        seen = _read_last_exposure(agent)
+        if seen is None:
+            return {"ok": False, "request_id": req, "done": None,
+                    "error": "could not read the node's status; try again"}
+        if seen.get("request_id") != req:
+            return {"ok": False, "request_id": req, "done": None,
+                    "error": ("the node's last exposure is "
+                              f"{seen.get('request_id') or 'none'}, not {req}: "
+                              "a later exposure replaced it. Look for its FITS "
+                              "with node_fits_list (its file name contains "
+                              "the request id)")}
+        if seen.get("done"):
+            return {"ok": True, "request_id": req, "done": True,
+                    "fits_written": seen.get("fits_written"),
+                    "error": seen.get("error"),
+                    "elapsed_s": seen.get("elapsed_s")}
+        return {"ok": True, **_pending_exposure(req, seen)}
 
     @server.tool()
     def node_abort_exposure() -> dict:
@@ -642,10 +717,39 @@ def register(server, agent: AgentClient) -> None:
 
     @server.tool()
     def node_schedule_status() -> dict:
-        """Progress through tonight's schedule."""
+        """Progress through tonight's schedule.
+
+        ``abort_latched`` is true while an abort holds unattended plans and
+        interrupts; ``interrupts_queued`` counts interrupts waiting to run.
+        """
         return agent.get("/api/schedule/status")
 
     @server.tool()
+    def node_rearm(reason: str = "") -> dict:
+        """Clear this node's stand-down latch for directed work.
+
+        Use when a slew is refused with "Stood down" and the refusal says what
+        armed it. This starts no schedule and does not accept tonight: cloud
+        plans still wait for tonight to be accepted, and the node's
+        ``cloud.auto_run_plans`` setting is left as it is. Needs no cloud
+        sign-in. Stand down again with stand_down if needed.
+        """
+        require_non_production("re-arm the node after a stand-down")
+        body: dict = {"reason": (reason or "re-armed from MCP for directed work")[:200]}
+        return agent.post("/api/standdown/rearm", body)
+
+    @server.tool()
+    def node_standdown_status() -> dict:
+        """Whether the node is stood down, by what, and whether tonight is observing."""
+        return agent.get("/api/standdown")
+
+    @server.tool()
     def node_schedule_abort() -> dict:
-        """Abort the running schedule. Always allowed — this stops activity."""
+        """Abort the running schedule. Always allowed — this stops activity.
+
+        The abort holds: cloud plans and cloud interrupts will not start again
+        until node_schedule_run or node_schedule_resync, a re-arm after a
+        stand-down, a fresh tonight accept, or local noon. Queued interrupts
+        are dropped. node_schedule_status shows ``abort_latched``.
+        """
         return agent.delete("/api/schedule/abort")

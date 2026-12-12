@@ -23,6 +23,21 @@ def _free_control_lock():
 
 
 @pytest.fixture(autouse=True)
+def _clear_schedule_abort_latch():
+    """Start every test with no schedule abort held (issue #259).
+
+    ``/api/schedule/abort`` holds cloud plans and interrupts until the next
+    local noon; left set, it would make later tests' plans look refused.
+    Only touches the module if a test already imported it.
+    """
+    dash = sys.modules.get("src.dashboard")
+    clear = getattr(dash, "_clear_sched_abort_latch", None) if dash is not None else None
+    if clear is not None:
+        clear("test reset")
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _stop_leftover_poller():
     """Stop the NodeAgent's background device poller when a test leaves it running.
 
