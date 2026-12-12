@@ -3854,7 +3854,11 @@ def _run_stacking_bg(
                         _stack_state.get("frames_failed") or 0) + 1
                     _stack_state["last_error"] = reason
                     _stack_state["last_reason"] = reason
-                if consecutive_failures >= _STACK_MAX_CONSECUTIVE_CAPTURE_FAILURES:
+                # The unattended imaging handoff owns this worker and does not
+                # watch for it ending, so keep retrying there: a camera that
+                # recovers should still get the rest of the night's frames.
+                if (not is_science_capture and consecutive_failures
+                        >= _STACK_MAX_CONSECUTIVE_CAPTURE_FAILURES):
                     msg = (f"stopped: {consecutive_failures} frames in a row "
                            f"failed to capture; last: {exc}")[:300]
                     logger.error("Live stacking: %s", msg)

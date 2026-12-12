@@ -75,6 +75,22 @@ class StackStallTest(unittest.TestCase):
         self.assertFalse(st["running"])
         self.assertEqual(st["status"], "finished")
 
+    def test_imaging_handoff_keeps_retrying_after_capture_failures(self):
+        """The handoff does not watch its stack worker, so it must not die."""
+        cam = self._cam()
+        n_fail = dash._STACK_MAX_CONSECUTIVE_CAPTURE_FAILURES + 1
+        cam.expose.side_effect = [RuntimeError("drop")] * n_fail + [None]
+        with patch.object(dash, "_cam", cam), \
+                patch.object(dash, "LiveStacker", side_effect=_fake_stacker), \
+                patch("src.telescope_specs.is_bayer_camera", return_value=False):
+            dash._run_stacking_bg(n_fail + 1, 0.01, 1, export_science=False,
+                                  is_science_capture=True)
+        st = dict(dash._stack_state)
+        self.assertEqual(cam.expose.call_count, n_fail + 1)
+        self.assertEqual(st["frames_stacked"], 1)
+        self.assertEqual(st["frames_failed"], n_fail)
+        self.assertIsNone(st["error"])
+
     def test_one_failed_capture_does_not_stop_the_stack(self):
         cam = self._cam()
         cam.expose.side_effect = [RuntimeError("blip"), None, None]
