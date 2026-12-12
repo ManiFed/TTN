@@ -1733,6 +1733,7 @@ def _bayer_luminance_copy(fits_path: str) -> Optional[str]:
     bayer_luminance() of the mosaic, so solving that same image also keeps the
     WCS in the pixel frame the apertures are placed in.
     """
+    tmp_path = None
     try:
         with fits.open(fits_path, memmap=False, ignore_missing_simple=True) as hdul:
             hdr = hdul[0].header
@@ -1747,14 +1748,15 @@ def _bayer_luminance_copy(fits_path: str) -> Optional[str]:
         for key in ("BAYERPAT", "XBAYROFF", "YBAYROFF", "BSCALE", "BZERO"):
             out_hdr.remove(key, ignore_missing=True, remove_all=True)
         _strip_wcs(out_hdr)
-        fd, tmp_path = tempfile.mkstemp(
-            suffix=".fits", prefix="bs_lum_",
-            dir=os.path.dirname(os.path.abspath(fits_path)) or None)
+        # System temp dir, never beside the frame: the image watcher would
+        # ingest a scratch .fits in fits_export/ as a new exposure.
+        fd, tmp_path = tempfile.mkstemp(suffix=".fits", prefix="bs_lum_")
         os.close(fd)
         fits.PrimaryHDU(data=np.asarray(lum, dtype=np.float32),
                         header=out_hdr).writeto(tmp_path, overwrite=True)
         return tmp_path
     except Exception as exc:
+        _remove_solve_files(tmp_path)
         logger.warning("Could not build a luminance copy for the plate solve "
                        "(%s); solving the raw mosaic", exc)
         return None
@@ -1798,7 +1800,10 @@ def _run_astap_unlocked(fits_path: str, ra_deg: float, dec_deg: float,
         try:
             with fits.open(fits_path, mode="update", memmap=False,
                            ignore_missing_simple=True) as hdul:
-                hdul[0].header["PLTSOLVD"] = (True, "ASTAP (Bayer luminance)")
+                hdr = hdul[0].header
+                hdr["PLTSOLVD"] = (True, "ASTAP (Bayer luminance)")
+                # A solved WCS replaces any earlier pointing fallback.
+                hdr.remove("BS_WCS", ignore_missing=True, remove_all=True)
                 hdul.flush()
         except Exception as exc:
             logger.debug("Could not mark PLTSOLVD: %s", exc)

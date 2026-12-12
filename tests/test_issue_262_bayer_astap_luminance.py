@@ -72,6 +72,7 @@ def test_bayer_frame_is_solved_from_luminance_and_wcs_copied_back(tmp_path, asta
     assert len(astap) == 1
     solved_input = astap[0]
     assert solved_input.path != frame
+    assert os.path.dirname(solved_input.path) != str(tmp_path)  # not in watched dir
     assert "BAYERPAT" not in solved_input.header
     # No checkerboard left in what ASTAP saw.
     d = solved_input.data[10:90, 10:170]
@@ -95,6 +96,35 @@ def test_ensure_wcs_uses_solve_not_off_pointing_mount(tmp_path, astap):
     with fits.open(frame) as hdul:
         assert hdul[0].header["CRVAL1"] == pytest.approx(RA)
         assert hdul[0].header.get("BS_WCS") != "pointing"
+
+
+def test_solve_clears_earlier_pointing_fallback_marker(tmp_path, astap):
+    frame = _mosaic(tmp_path / "W And_01.fits")
+    with fits.open(frame, mode="update") as hdul:
+        hdul[0].header["BS_WCS"] = "pointing"
+    assert phot._run_astap(frame, RA, DEC, "astap", 10)
+    with fits.open(frame) as hdul:
+        assert "BS_WCS" not in hdul[0].header
+        assert hdul[0].header["CRVAL1"] == pytest.approx(RA)
+
+
+def test_failed_luminance_write_removes_scratch_file(tmp_path, monkeypatch):
+    frame = _mosaic(tmp_path / "W And_01.fits")
+    made = []
+    real_mkstemp = phot.tempfile.mkstemp
+
+    def mkstemp(**kw):
+        fd, path = real_mkstemp(**kw)
+        made.append(path)
+        return fd, path
+
+    def boom(self, *a, **kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(phot.tempfile, "mkstemp", mkstemp)
+    monkeypatch.setattr(fits.PrimaryHDU, "writeto", boom)
+    assert phot._bayer_luminance_copy(frame) is None
+    assert made and not os.path.exists(made[0])
 
 
 def test_mono_frame_is_solved_in_place(tmp_path, astap):
