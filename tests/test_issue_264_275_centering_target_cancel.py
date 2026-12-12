@@ -40,6 +40,7 @@ def _reset_center():
             "running": False, "cancelled": False, "iterations": [],
             "result": None, "error": None, "phase": "idle",
             "phase_since": None, "state": "idle", "stall_reason": None,
+            "mount_stopped": None,
         })
     dash._recenter_retry_cancel.clear()
     dash._expose_cancel.clear()
@@ -448,43 +449,40 @@ class RetryFrameAfterCancelTest(unittest.TestCase):
         capture.assert_called_once()
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class ConfirmMountStoppedTest(unittest.TestCase):
     """#275: a cancelled run reports stopped only once the mount says so."""
 
     def test_still_mount_is_confirmed_without_an_abort(self):
         tel = MagicMock()
-        tel.is_slewing.return_value = False
+        tel.slewing_state.return_value = False
         with patch.object(dash, "_tel", tel):
             self.assertIs(dash._confirm_mount_stopped(timeout_s=0.5), True)
         tel.abort_slew.assert_not_called()
 
     def test_moving_mount_is_aborted_and_then_confirmed(self):
         tel = MagicMock()
-        tel.is_slewing.side_effect = [True, False]
+        tel.slewing_state.side_effect = [True, False]
         with patch.object(dash, "_tel", tel):
             self.assertIs(dash._confirm_mount_stopped(timeout_s=2.0), True)
         tel.abort_slew.assert_called_once()
 
     def test_failed_abort_is_not_a_stop(self):
         tel = MagicMock()
-        tel.is_slewing.return_value = True
+        tel.slewing_state.return_value = True
         tel.abort_slew.side_effect = AlpacaError("abortslew failed")
         with patch.object(dash, "_tel", tel):
             self.assertIs(dash._confirm_mount_stopped(timeout_s=0.5), False)
 
     def test_mount_that_keeps_moving_is_not_a_stop(self):
         tel = MagicMock()
-        tel.is_slewing.return_value = True
+        tel.slewing_state.return_value = True
         with patch.object(dash, "_tel", tel):
             self.assertIs(dash._confirm_mount_stopped(timeout_s=0.5), False)
 
     def test_unreadable_mount_is_unknown(self):
         tel = MagicMock()
-        tel.is_slewing.side_effect = AlpacaError("no slewing property")
+        tel.slewing_state.side_effect = AlpacaError("no slewing property")
         with patch.object(dash, "_tel", tel):
             self.assertIsNone(dash._confirm_mount_stopped(timeout_s=0.5))
 
@@ -512,7 +510,7 @@ class CancelledRunRecordsMountStateTest(unittest.TestCase):
 
     def test_cancelled_run_aborts_a_still_moving_mount(self):
         tel = MagicMock()
-        tel.is_slewing.side_effect = [True, False]
+        tel.slewing_state.side_effect = [True, False]
         state = self._run(lambda: None, tel)
         tel.abort_slew.assert_called_once()
         self.assertIs(state["mount_stopped"], True)
@@ -520,7 +518,7 @@ class CancelledRunRecordsMountStateTest(unittest.TestCase):
 
     def test_cancelled_run_with_failed_abort_records_it(self):
         tel = MagicMock()
-        tel.is_slewing.return_value = True
+        tel.slewing_state.return_value = True
         tel.abort_slew.side_effect = AlpacaError("abortslew failed")
         state = self._run(lambda: None, tel)
         self.assertIs(state["mount_stopped"], False)
@@ -547,3 +545,96 @@ class ExposureCancelDuringCenteringTest(unittest.TestCase):
         with dash._center_lock:
             self.assertEqual(dash._center_state["error"],
                              "Auto-centering stopped: stalled")
+
+
+class NullSlewingTest(unittest.TestCase):
+    def test_null_slewing_is_unknown_not_stopped(self):
+        tel = MagicMock()
+        tel.slewing_state.return_value = None
+        with patch.object(dash, "_tel", tel):
+            self.assertIsNone(dash._confirm_mount_stopped(timeout_s=0.5))
+
+    def test_telescope_reports_null_slewing_as_none(self):
+        from alpaca.telescope import Telescope
+        t = Telescope.__new__(Telescope)
+        t._c = MagicMock()
+        t._c._get.return_value = None
+        self.assertIsNone(t.slewing_state())
+        t._c._get.return_value = False
+        self.assertIs(t.slewing_state(), False)
+
+
+class RepeatCancelTest(unittest.TestCase):
+    def setUp(self):
+        _reset_center()
+        self.addCleanup(_reset_center)
+
+    def test_repeat_cancel_keeps_an_unconfirmed_stop(self):
+        with dash._center_lock:
+            dash._center_state.update({"run_id": 9001, "running": False,
+                                       "cancelled": True,
+                                       "mount_stopped": False})
+        body = dash.app.test_client().delete("/api/center/run").get_json()
+        self.assertFalse(body["stopped"])
+        self.assertIs(body["mount_stopped"], False)
+
+    def test_repeat_cancel_after_a_confirmed_stop_says_stopped(self):
+        with dash._center_lock:
+            dash._center_state.update({"run_id": 9001, "running": False,
+                                       "cancelled": True,
+                                       "mount_stopped": True})
+        body = dash.app.test_client().delete("/api/center/run").get_json()
+        self.assertTrue(body["stopped"])
+
+    def test_failed_stop_is_kept_in_the_run_error(self):
+        tel = MagicMock()
+        tel.slewing_state.return_value = True
+        tel.abort_slew.side_effect = AlpacaError("abortslew failed")
+        run_id = dash._claim_center_run(10.0, 20.0)
+
+        def _body(*a, **k):
+            with dash._center_lock:
+                dash._center_state["cancelled"] = True
+
+        with patch.object(dash, "_center_run_body", side_effect=_body), \
+                patch.object(dash, "_tel", tel), \
+                patch.object(dash, "_center_stall_watchdog", lambda *a: None):
+            dash._run_centering_bg(10.0, 20.0, 3.0, 2.0, 3, 1.0,
+                                   claimed_run_id=run_id)
+        with dash._center_lock:
+            self.assertIn("did not confirm", dash._center_state["error"] or "")
+
+
+class WatchdogSetsRetryCancelUnderLockTest(unittest.TestCase):
+    def setUp(self):
+        _reset_center()
+        self.addCleanup(_reset_center)
+        self.addCleanup(dash._recenter_retry_cancel.clear)
+
+    def test_retry_cancel_is_set_while_the_center_lock_is_held(self):
+        seen = []
+
+        class _Spy:
+            def set(self_inner):
+                seen.append(dash._center_lock.locked())
+
+        with dash._center_lock:
+            run_id = int(dash._center_state.get("run_id") or 0) + 1
+            dash._center_state.update({
+                "running": True, "cancelled": False, "run_id": run_id,
+                "phase": "solving", "phase_since": time.time() - 30})
+        with patch.object(dash, "_recenter_retry_cancel", _Spy()):
+            t = threading.Thread(target=dash._center_stall_watchdog,
+                                 args=(run_id, 1.0), daemon=True)
+            t.start()
+            deadline = time.time() + 5
+            while time.time() < deadline and not seen:
+                time.sleep(0.05)
+            with dash._center_lock:
+                dash._center_state["running"] = False
+            t.join(timeout=5)
+        self.assertEqual(seen, [True])
+
+
+if __name__ == "__main__":
+    unittest.main()

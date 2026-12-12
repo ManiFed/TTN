@@ -138,6 +138,13 @@ class Telescope:
     def is_slewing(self) -> bool:
         return bool(self._c._get("slewing"))
 
+    def slewing_state(self) -> "bool | None":
+        """Slewing as the driver reported it: True, False, or None when the
+        value is not a boolean (e.g. null). ``is_slewing`` turns null into
+        False, which must not count as "the mount stopped" (#275)."""
+        raw = self._c._get("slewing")
+        return raw if isinstance(raw, bool) else None
+
     def is_parked(self) -> bool:
         return bool(self._c._get("atpark"))
 

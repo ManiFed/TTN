@@ -3590,7 +3590,9 @@ def _confirm_mount_stopped(timeout_s: float = 5.0) -> Optional[bool]:
 
     def _slewing() -> Optional[bool]:
         try:
-            return tel.is_slewing() is True
+            # The raw value: a null Slewing is unknown, not "stopped".
+            state = tel.slewing_state()
+            return state if isinstance(state, bool) else None
         except Exception as exc:  # noqa: BLE001 - unknown, not "stopped"
             logger.debug("Could not read Slewing after centering cancel: %s", exc)
             return None
@@ -3649,8 +3651,9 @@ def _center_stall_watchdog(run_id: int, stall_s: float) -> None:
             _center_state["cancelled"] = True
             _center_state["stall_reason"] = reason
             _center_state["state"] = "cancelling"
-        # The recenter's retry frame is part of the same stalled run.
-        _recenter_retry_cancel.set()
+            # The recenter's retry frame is part of the same stalled run. Set
+            # under the lock so the retry cannot start in between.
+            _recenter_retry_cancel.set()
         logger.error("%s — cancelling the run", reason)
         _telemetry.event("centering_stalled", severity="warning",
                          detail={"phase": phase, "stalled_s": round(stalled_for)})
@@ -3801,6 +3804,12 @@ def _run_centering_bg(
         with _center_lock:
             if _center_state.get("run_id") == claimed_run_id:
                 _center_state["mount_stopped"] = mount_stopped
+                if was_cancelled and mount_stopped is False:
+                    # Keep the failed stop in the run's own record (#275).
+                    base = _center_state.get("error") or "Auto-centering cancelled"
+                    _center_state["error"] = (
+                        f"{base}; the mount did not confirm it stopped "
+                        "(AbortSlew failed or it still reports Slewing)")[:500]
                 _center_state["running"] = False
                 _center_state["phase"] = "done"
                 _center_state["phase_since"] = time.time()
@@ -8981,6 +8990,18 @@ def api_center_cancel():
     _recenter_retry_cancel.set()
     with _center_lock:
         if not _center_state["running"]:
+            last_ms = _center_state.get("mount_stopped")
+            if (_center_state.get("run_id") and _center_state.get("cancelled")
+                    and last_ms is not True):
+                # A repeat cancel after a stop that was never confirmed must
+                # not turn into "stopped" (#275).
+                return jsonify({
+                    "ok": True, "stopped": False, "mount_stopped": last_ms,
+                    "message": ("No auto-centering running, but the last "
+                                "cancelled run did not confirm the mount "
+                                "stopped. Check the mount before sending "
+                                "another command."),
+                })
             return jsonify({"ok": True, "stopped": True,
                             "message": "No auto-centering running"})
         _center_state["cancelled"] = True
