@@ -87,6 +87,14 @@ class CloudClient:
                                              expected_base=self.base)
         return bool(self._token)
 
+    def signed_out_reason(self) -> str:
+        """Plain words for why this client holds no session."""
+        if not self._persist:
+            return ("This shared connection keeps no saved sign-in; sign in "
+                    "in this chat.")
+        return session_store.missing_reason(self._session_path,
+                                            expected_base=self.base)
+
     def set_token(self, token: str | None) -> None:
         with self._lock:
             self._token = token
