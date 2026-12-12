@@ -78,7 +78,7 @@ def _frame(path, exptime, trailed):
     data = rng.normal(500, 5, (400, 400)).astype(np.float32)
     yy, xx = np.mgrid[0:400, 0:400]
     for cx, cy in rng.uniform(20, 380, (30, 2)):
-        steps = np.linspace(-8, 8, 17) if trailed else [0.0]
+        steps = np.linspace(-5, 5, 11) if trailed else [0.0]
         for step in steps:
             data += (3000 / len(steps)) * np.exp(
                 -(((xx - cx - step) ** 2) + (yy - cy - step / 2) ** 2) / 4.0)
