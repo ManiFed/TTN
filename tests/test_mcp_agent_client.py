@@ -58,6 +58,7 @@ class _Session:
 
     def get(self, url, **kwargs):
         self.calls.append(("GET", url))
+        self.get_kwargs = kwargs
         return self._next()
 
     def close(self):
@@ -172,20 +173,27 @@ class TransportTest(_ScriptedClient):
 
     def test_the_pool_that_failed_is_thrown_away(self):
         """One dead socket must not fail every later call in this process."""
-        # Session 2 is the replacement main session used after the drop.
-        # Session 3 is the separate diagnostic probe session.
+        # Session 2 is the replacement pool: the probe runs on it first
+        # (without the client header), then later calls use it.
         agent = self.make([refused()],
-                          [_Response(200, '{}')],
-                          [_Response(200, '{"ok": true}')])
+                          [_Response(200, '{}'), _Response(200, '{}')])
         self.failed(agent, lambda a: a.post("/api/slew", {"ra": 5.5, "dec": 22.0}))
         self.assertTrue(self.sessions[0].closed)
         self.assertIs(agent._session, self.sessions[1],
                       "the replacement pool is the one later calls must use")
-        self.assertEqual(self.sessions[2].calls, [("GET", self.BASE + "/api/status")])
-        self.assertNotIn("X-TTN-Client", getattr(self.sessions[2], "headers", {}),
-                         "probe must not refresh the control lease")
-        self.assertTrue(self.sessions[2].closed)
+        self.assertEqual(self.sessions[1].calls, [("GET", self.BASE + "/api/status")])
+        from telescope_mcp.client import CLIENT_HEADER
+        self.assertIn(CLIENT_HEADER, self.sessions[1].get_kwargs["headers"])
+        self.assertIsNone(self.sessions[1].get_kwargs["headers"][CLIENT_HEADER],
+                          "probe must not refresh the control lease")
         self.assertEqual(agent.get("/api/status"), {})
+
+    def test_a_malformed_base_stays_an_api_error(self):
+        agent = self.make([requests.exceptions.InvalidURL("bad")],
+                          [requests.exceptions.InvalidURL("bad")])
+        agent.base = "http://[::1"
+        exc = self.failed(agent, lambda a: a.get("/api/status"))
+        self.assertIn("<invalid node URL>", exc.message)
 
     def test_reads_and_writes_fail_the_same_way(self):
         for call in (lambda a: a.get("/api/safety"),

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -236,14 +237,7 @@ class AgentClient:
         on a new connection, which also drops the pool entry that just failed.
         """
         answer = self._probe()
-        parsed_base = urlsplit(self.base)
-        safe_base = urlunsplit((
-            parsed_base.scheme,
-            parsed_base.netloc.rsplit("@", 1)[-1],
-            parsed_base.path,
-            parsed_base.query,
-            parsed_base.fragment,
-        ))
+        safe_base = self._safe_base()
         reason = _reason(exc).replace(self.base, safe_base)
         if answer is None:
             state = (f"A read of {self.PROBE_PATH} on a new connection answers "
@@ -258,6 +252,30 @@ class AgentClient:
                 f"check node_status and where the telescope is pointing before "
                 f"you send it again.")
 
+    def _safe_base(self) -> str:
+        """The node base URL without any userinfo, safe to show in errors.
+
+        A malformed base (e.g. "http://[::1") makes urlsplit raise; that must
+        not escape the caller's ApiError handling.
+        """
+        try:
+            parsed = urlsplit(self.base)
+            return urlunsplit((
+                parsed.scheme,
+                parsed.netloc.rsplit("@", 1)[-1],
+                parsed.path,
+                parsed.query,
+                parsed.fragment,
+            ))
+        except ValueError:
+            return "<invalid node URL>"
+
+    # A failing diagnostic must not hold the command's outcome report open:
+    # bound the probe's wall time and the bytes it reads, independently of
+    # the socket inactivity timeout.
+    PROBE_TIMEOUT_S = 5.0
+    PROBE_MAX_BYTES = 4096
+
     def _probe(self) -> str | None:
         """Read PROBE_PATH on a fresh connection. None means the node answered.
 
@@ -267,35 +285,53 @@ class AgentClient:
         cause, which is the mistake this whole report exists to avoid.
         """
         self._drop_session()
-        # A diagnostic read must not refresh the caller's control lease. Use
-        # a fresh session without CLIENT_HEADER so it cannot act as keepalive.
-        probe_session = requests.Session()
+        deadline = time.monotonic() + self.PROBE_TIMEOUT_S
         try:
-            resp = probe_session.get(
-                f"{self.base}{self.PROBE_PATH}", timeout=5.0)
+            # The fresh pool from _drop_session, but with CLIENT_HEADER
+            # removed (a None header value drops it) so a diagnostic read
+            # cannot refresh the caller's control lease.
+            resp = self._session.get(
+                f"{self.base}{self.PROBE_PATH}",
+                headers={CLIENT_HEADER: None},
+                timeout=self.PROBE_TIMEOUT_S, stream=True)
         except requests.Timeout:
-            return "no answer within 5s"
+            return f"no answer within {self.PROBE_TIMEOUT_S:.0f}s"
         except requests.RequestException as exc:
-            parsed_base = urlsplit(self.base)
-            safe_base = urlunsplit((
-                parsed_base.scheme,
-                parsed_base.netloc.rsplit("@", 1)[-1],
-                parsed_base.path,
-                parsed_base.query,
-                parsed_base.fragment,
-            ))
-            return _reason(exc).replace(self.base, safe_base)
+            return _reason(exc).replace(self.base, self._safe_base())
+        try:
+            if 200 <= resp.status_code < 300:
+                return None
+            body = self._bounded_text(resp, deadline)
         finally:
-            probe_session.close()
-        if 200 <= resp.status_code < 300:
-            return None
+            close = getattr(resp, "close", None)
+            if callable(close):
+                close()
         reason = ""
         try:
-            reason = str(json.loads(resp.text or "{}").get("error") or "")
+            reason = str(json.loads(body or "{}").get("error") or "")
         except (ValueError, AttributeError):
-            reason = " ".join((resp.text or "").split())[:120]
-        detail = f": {reason}" if reason else ""
+            reason = " ".join((body or "").split())[:120]
+        detail = f": {reason[:200]}" if reason else ""
         return f"HTTP {resp.status_code}{detail}"
+
+    def _bounded_text(self, resp, deadline: float) -> str:
+        """At most PROBE_MAX_BYTES of a streamed body, read before deadline."""
+        iter_content = getattr(resp, "iter_content", None)
+        if not callable(iter_content):
+            return (getattr(resp, "text", "") or "")[: self.PROBE_MAX_BYTES]
+        chunks: list[bytes] = []
+        size = 0
+        try:
+            for chunk in iter_content(chunk_size=1024):
+                if chunk:
+                    chunks.append(chunk)
+                    size += len(chunk)
+                if size >= self.PROBE_MAX_BYTES or time.monotonic() >= deadline:
+                    break
+        except requests.RequestException:
+            pass
+        return b"".join(chunks)[: self.PROBE_MAX_BYTES].decode(
+            "utf-8", errors="replace")
 
     def _drop_session(self) -> None:
         """Close the pool that just failed, so the next call starts clean."""
