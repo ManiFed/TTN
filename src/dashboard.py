@@ -6423,11 +6423,13 @@ def api_slew():
                 _sync_mount_site_time("slew")
                 _tel.begin_slew(ra, dec)
                 _remember_commanded_slew(ra, dec, label="api_slew")
-            _mark_slew_started()
-            slew_gen = _slew_gen
-            telescope = _tel
-            with _state_lock:
-                command_record = _state.get("last_commanded_slew")
+                # Capture ownership while still holding the device lock, so a
+                # nudge cannot slip in and hand its record to this monitor.
+                _mark_slew_started()
+                slew_gen = _slew_gen
+                telescope = _tel
+                with _state_lock:
+                    command_record = _state.get("last_commanded_slew")
             try:
                 threading.Thread(
                     target=_monitor_slew_residual, args=(ra, dec),
