@@ -106,3 +106,18 @@ def test_all_blank_sweep_reports_failed_restore():
     assert info.value.restored is False
     assert "could not confirm" in str(info.value)
     assert "focuser refused move" in info.value.restore_error
+
+
+def test_all_blank_sweep_reports_mismatched_readback():
+    from alpaca.autofocus import AutofocusError, run_autofocus
+
+    pos = {"p": 1500}
+
+    def move(p):
+        pos["p"] = p if p != 1500 else 1600  # return move lands elsewhere
+
+    with pytest.raises(AutofocusError) as info:
+        run_autofocus(move, lambda: None, start_position=1500, step_size=10,
+                      steps_per_side=2, settle_s=0, position_fn=lambda: pos["p"])
+    assert info.value.restored is False
+    assert "1600" in info.value.restore_error

@@ -105,6 +105,7 @@ def run_autofocus(
     samples_per_point: int = 1,
     cancel_check: Optional[Callable[[], bool]] = None,
     progress_cb: Optional[Callable[[FocusSample, int, int], None]] = None,
+    position_fn: Optional[Callable[[], int]] = None,
 ) -> AutofocusResult:
     """
     Sweep the focuser symmetrically around ``start_position`` and return the
@@ -197,6 +198,14 @@ def run_autofocus(
         restore_error = None
         try:
             move_fn(start_position)
+            if position_fn is not None:
+                # A completed move is not proof of where it ended: confirm
+                # the read-back matches before reporting the restore.
+                readback = int(position_fn())
+                if readback != int(start_position):
+                    raise RuntimeError(
+                        f"focuser reads back position {readback}, "
+                        f"not {start_position}")
         except Exception as exc:
             restored = False
             restore_error = str(exc)
@@ -324,4 +333,5 @@ def autofocus_device(
         samples_per_point=samples_per_point,
         cancel_check=cancel_check,
         progress_cb=progress_cb,
+        position_fn=focuser.position,
     )
