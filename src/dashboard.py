@@ -8554,6 +8554,8 @@ _fits_header_errors: set = set()
 # with it (issue #266). Local folders are read directly.
 _FITS_SHARE_TIMEOUT_S = 3.0
 _bounded_io_threads: dict = {}
+#: group -> the abandoned read that marks the whole group as stalled
+_bounded_io_stalled: dict = {}
 _bounded_io_lock = threading.Lock()
 
 
@@ -8568,15 +8570,27 @@ class _BoundedRead:
         self.abandoned = False
 
 
-def _bounded_io(key: str, fn, timeout_s: float):
+def _bounded_io(key: str, fn, timeout_s: float, group: Optional[str] = None):
     """Run fn() on a worker thread; (result, None) or (None, reason).
 
     A read that a caller already gave up on is not started again, so a dead
     share costs one parked thread, not one per request. A read that is merely
     in flight for another, overlapping request is waited on (within this
     caller's timeout_s) and its result shared, not treated as stalled.
+
+    ``key`` must name exactly what ``fn`` reads, because an in-flight read's
+    result is shared with every caller using the same key. ``group`` (for
+    example one share directory) only spreads a stall: while any read in the
+    group that a caller gave up on is still stuck, new reads in the group are
+    refused at once instead of each parking another thread.
     """
     with _bounded_io_lock:
+        if group is not None:
+            stalled = _bounded_io_stalled.get(group)
+            if stalled is not None:
+                if stalled.thread.is_alive():
+                    return None, "still waiting on an earlier read"
+                _bounded_io_stalled.pop(group, None)
         cur = _bounded_io_threads.get(key)
         if cur is not None and cur.thread.is_alive():
             if cur.abandoned:
@@ -8597,7 +8611,10 @@ def _bounded_io(key: str, fn, timeout_s: float):
             t.start()
     cur.thread.join(timeout_s)
     if cur.thread.is_alive():
-        cur.abandoned = True
+        with _bounded_io_lock:
+            cur.abandoned = True
+            if group is not None:
+                _bounded_io_stalled[group] = cur
         return None, f"did not answer within {timeout_s:.0f} s"
     with _bounded_io_lock:
         if _bounded_io_threads.get(key) is cur:
@@ -8723,10 +8740,14 @@ def api_fits_list():
             if share_header_why is not None:
                 got, why = None, share_header_why
             else:
+                # Keyed by the file (and its version): an overlapping request
+                # may share this read's result, so it must be the same file.
+                # The directory only groups stalls.
                 got, why = _bounded_io(
-                    f"header:{os.path.dirname(path)}",
+                    f"header:{path}:{stat.st_mtime_ns}:{stat.st_size}",
                     lambda p=path, st=stat: _fits_header_info(p, st),
-                    _FITS_SHARE_TIMEOUT_S)
+                    _FITS_SHARE_TIMEOUT_S,
+                    group=f"header-dir:{os.path.dirname(path)}")
             if why is not None:
                 if share_header_why is None:
                     share_header_why = why

@@ -177,6 +177,53 @@ class FitsListStaysResponsiveTest(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 0.5)
         self.assertIn("earlier read", why)
 
+    def test_overlapping_reads_of_different_files_keep_their_own_results(self):
+        """Codex P2 on #312: same directory, different files, no mix-up."""
+        started = threading.Event()
+
+        def slow_a():
+            started.set()
+            time.sleep(0.3)
+            return "A"
+
+        results = {}
+
+        def first():
+            results["a"] = dash._bounded_io("t:dir/a.fit", slow_a, 2.0,
+                                            group="t:dir")
+
+        th = threading.Thread(target=first)
+        th.start()
+        self.assertTrue(started.wait(1.0))
+        results["b"] = dash._bounded_io("t:dir/b.fit", lambda: "B", 2.0,
+                                        group="t:dir")
+        th.join()
+        self.assertEqual(results["a"], ("A", None))
+        self.assertEqual(results["b"], ("B", None))
+
+    def test_stall_in_a_group_refuses_other_reads_in_it(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        _r, why = dash._bounded_io("t:g/a.fit", lambda: release.wait(30), 0.1,
+                                   group="t:g")
+        self.assertIn("did not answer", why)
+        t0 = time.monotonic()
+        _r, why = dash._bounded_io("t:g/b.fit", lambda: 1, 2.0, group="t:g")
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertIn("earlier read", why)
+        # A different group is unaffected.
+        self.assertEqual(dash._bounded_io("t:h/a.fit", lambda: 2, 1.0,
+                                          group="t:h"), (2, None))
+        # Once the stuck read finishes, the group reads again.
+        release.set()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            got = dash._bounded_io("t:g/b.fit", lambda: 3, 1.0, group="t:g")
+            if got == (3, None):
+                break
+            time.sleep(0.05)
+        self.assertEqual(got, (3, None))
+
     def test_header_stall_stops_further_share_header_reads(self):
         """One header timeout ends share header work for the request."""
         release = threading.Event()
