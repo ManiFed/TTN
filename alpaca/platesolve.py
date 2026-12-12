@@ -18,6 +18,7 @@ All sky coordinates are handled in **degrees** internally; the telescope slew
 callback receives RA in **hours** (the ALPACA convention) and Dec in degrees.
 """
 
+import inspect
 import json
 import logging
 import math
@@ -29,6 +30,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from .client import AlpacaError
+from .telescope import SlewCancelled, is_equipment_moving_error
 
 logger = logging.getLogger(__name__)
 
@@ -591,6 +593,55 @@ def solve_image_array(
                 pass
 
 
+# How long centering waits for a moving mount to stop before its goto.
+MOUNT_STILL_TIMEOUT_S = 180.0
+
+
+def _accepts_kwarg(device, method: str, kwarg: str) -> bool:
+    """True when device.method takes *kwarg* (looks through lock proxies)."""
+    target = getattr(device, "_target", device)
+    fn = getattr(target, method, None)
+    if fn is None:
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return kwarg in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _wait_mount_still(telescope, cancel_check=None,
+                      timeout: float = MOUNT_STILL_TIMEOUT_S,
+                      poll_interval: float = 1.0) -> None:
+    """Block until the mount reports Slewing=False (issue #264).
+
+    Cancellable. A mount that keeps moving past *timeout* ends the run with a
+    clear reason instead of a goto the driver would refuse anyway. A driver
+    that cannot report Slewing is not waited on.
+    """
+    deadline = time.monotonic() + timeout
+    logged = False
+    while True:
+        if cancel_check is not None and cancel_check():
+            raise CenteringCancelled("Auto-centering cancelled")
+        try:
+            moving = telescope.is_slewing() is True
+        except Exception as exc:  # noqa: BLE001 - unknown state: don't block
+            logger.debug("Could not read Slewing before centering goto: %s", exc)
+            return
+        if not moving:
+            return
+        if time.monotonic() >= deadline:
+            raise CenteringError(
+                f"Auto-centering stopped: the mount was still moving after "
+                f"{timeout:.0f}s, so its goto could not be sent.")
+        if not logged:
+            logger.info("Mount is still moving — waiting before the centering goto")
+            logged = True
+        time.sleep(poll_interval)
+
+
 def center_on_target_device(
     telescope,
     camera,
@@ -625,11 +676,37 @@ def center_on_target_device(
         solver_path = astap_path
     solver_path = resolve_solver_path(solver, solver_path)
 
+    slew_kw = ({"cancel_check": cancel_check}
+               if cancel_check is not None
+               and _accepts_kwarg(telescope, "slew_to_coordinates", "cancel_check")
+               else {})
+
+    def _goto(ra_hours: float, dec_deg: float):
+        # Issue #264: a run started while the mount was still moving failed at
+        # once with Seestar 1279 equipment_is_moving. Wait for the mount to
+        # stop first, and if the driver still says it is moving, wait and
+        # send the goto once more.
+        _wait_mount_still(telescope, cancel_check)
+        try:
+            return telescope.slew_to_coordinates(ra_hours, dec_deg, **slew_kw)
+        except Exception as exc:
+            if isinstance(exc, SlewCancelled):
+                raise CenteringCancelled("Auto-centering cancelled during slew") from exc
+            if not is_equipment_moving_error(exc):
+                raise
+            logger.warning("Goto refused while the mount is moving (%s) — "
+                           "waiting for it to stop and sending it once more", exc)
+        _wait_mount_still(telescope, cancel_check)
+        try:
+            return telescope.slew_to_coordinates(ra_hours, dec_deg, **slew_kw)
+        except SlewCancelled as exc:
+            raise CenteringCancelled("Auto-centering cancelled during slew") from exc
+
     def slew_fn(ra_hours: float, dec_deg: float) -> None:
         # Issue #265: slew_to_coordinates returns False when the mount never
         # reported Slewing=True and did not move. End the run with the exact
         # command instead of exposing a frame the mount never went to.
-        started = telescope.slew_to_coordinates(ra_hours, dec_deg)
+        started = _goto(ra_hours, dec_deg)
         quiet_error = None
         if started is False:
             # Read this slew's own endpoint now rather than a value shared

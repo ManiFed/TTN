@@ -665,13 +665,22 @@ def register(server, agent: AgentClient) -> None:
         Angles carry their unit in the key name: ``*_ra_deg`` and ``*_dec_deg``
         are degrees, ``*_ra_hours`` are hours, ``slew_ra_hours`` /
         ``slew_dec_deg`` are the exact command sent to the mount, and
-        ``error_arcmin`` is arcminutes (issue #265).
+        ``error_arcmin`` is arcminutes (issue #265). ``state`` is one of
+        idle, running, cancelling or done, and ``phase`` says what the run is
+        doing (starting, slewing, exposing, solving).
         """
         return agent.get("/api/center/status")
 
     @server.tool()
     def node_center_cancel() -> dict:
-        """Cancel the centring run."""
+        """Cancel the centring run, abort its slew and its retry frame.
+
+        ``stopped: true`` means the run has ended and the mount itself
+        reported it is no longer slewing. ``stopped: false`` means the run is
+        still unwinding, or it ended but the mount did not confirm it stopped
+        (``mount_stopped`` false: AbortSlew failed or it still slews; null:
+        the mount cannot say). Check the mount before moving it.
+        """
         return agent.delete("/api/center/run")
 
     @server.tool()

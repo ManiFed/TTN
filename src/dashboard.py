@@ -2342,6 +2342,27 @@ def _config_target_coords(cfg: dict, target: str) -> tuple:
     return tgt.get("ra_deg"), tgt.get("dec_deg")
 
 
+def _schedule_target_coords(target: str) -> tuple:
+    """(ra_deg, dec_deg) of the running schedule item, only if it is *target*.
+
+    Issues #264/#275: after a schedule was aborted its last item's coordinates
+    (TOI-4137 b) stayed in ``_sched_state`` and every later empty-field
+    recenter for a manually exposed star (RX And, R And, Algol, R Aur, U Ari)
+    slewed the mount to that stale field. Coordinates from the schedule count
+    only while that schedule is running and its current item is this target.
+    """
+    with _sched_lock:
+        running = bool(_sched_state.get("running")) and not _sched_state.get("cancelled")
+        name = str(_sched_state.get("current_target") or "").strip()
+        sra = _sched_state.get("current_ra")
+        sdec = _sched_state.get("current_dec")
+    if not running or sra is None or sdec is None:
+        return None, None
+    if not name or name.casefold() != str(target or "").strip().casefold():
+        return None, None
+    return float(sra) * 15.0, float(sdec)
+
+
 def _handle_empty_field_rejection(rejection: dict, fits_path: str, cfg: dict) -> None:
     """Empty-field reject → same recenter+retry path as SNR collapse (#116).
 
@@ -2380,12 +2401,24 @@ def _handle_empty_field_rejection(rejection: dict, fits_path: str, cfg: dict) ->
     if dec_deg is None:
         dec_deg = cfg_dec
     if ra_deg is None or dec_deg is None:
-        with _sched_lock:
-            sra = _sched_state.get("current_ra")
-            sdec = _sched_state.get("current_dec")
-        if sra is not None and sdec is not None:
-            ra_deg = float(sra) * 15.0
-            dec_deg = float(sdec)
+        sra_deg, sdec = _schedule_target_coords(target)
+        if sra_deg is not None and sdec is not None:
+            ra_deg, dec_deg = sra_deg, sdec
+    if ra_deg is None or dec_deg is None:
+        # Never fall back to whatever the mount or an old plan last pointed
+        # at (#264/#275); without this target's own coordinates there is
+        # nothing safe to recenter on, and the retry budget stays unspent.
+        logger.warning(
+            "Empty-field reject on %s but no coordinates for that target — "
+            "not recentering",
+            target,
+        )
+        _telemetry.event(
+            "empty_field_recenter_skipped", severity="warning", target=target,
+            detail={"reason": "no_target_coordinates",
+                    "file": os.path.basename(fits_path)},
+        )
+        return
 
     with _poor_quality_lock:
         retries_used = _poor_quality_retries.get(target, 0)
@@ -2475,6 +2508,11 @@ def _recenter_and_retry_target(target: str, result: dict, cfg: dict,
         return
 
     phot = cfg.get("photometry") or {}
+    # A cancel sent before this recenter began is not for it. _expose_cancel is
+    # cleared too, as a manual expose does, so an old abort does not eat this
+    # run's retry frame.
+    _recenter_retry_cancel.clear()
+    _expose_cancel.clear()
     logger.warning(
         "SNR collapse on %s — aborting pointing and recentering before retrying", target,
     )
@@ -2499,6 +2537,10 @@ def _recenter_and_retry_target(target: str, result: dict, cfg: dict,
         )
         return
 
+    if _recenter_retry_cancel.is_set():
+        logger.warning("Retry exposure for %s skipped — centering was cancelled",
+                       target)
+        return
     exp_dur = float(retry_exp_dur or 30.0)
     safe_tgt = "".join(
         c if c.isalnum() or c in "-_ " else "_" for c in target
@@ -2507,11 +2549,28 @@ def _recenter_and_retry_target(target: str, result: dict, cfg: dict,
         pathlib.Path("data") / "fits" /
         f"{safe_tgt}_recenter_retry_{int(time.time())}.fits"
     )
+    def _retry_cancelled() -> bool:
+        # node_center_cancel or node_abort_exposure (#275).
+        return _recenter_retry_cancel.is_set() or _expose_cancel.is_set()
+
     try:
         with _device_lock:
-            _cam.expose(duration=exp_dur, light=True, cancel_check=lambda: False)
+            if _retry_cancelled():
+                logger.warning("Retry exposure for %s skipped — cancelled", target)
+                return
+            _cam.expose(duration=exp_dur, light=True, cancel_check=_retry_cancelled,
+                        stop_check=_retry_cancelled)
+            if _retry_cancelled():
+                logger.warning("Retry exposure for %s cancelled — no frame written",
+                               target)
+                return
             _capture_image(fits_path=retry_path, exp_dur=exp_dur, target=target)
     except Exception as exc:
+        from alpaca.camera import ExposureCancelled
+        if isinstance(exc, ExposureCancelled):
+            logger.warning("Retry exposure for %s cancelled — no frame written",
+                           target)
+            return
         logger.error("Retry exposure after recenter failed for %s: %s", target, exc)
         return
 
@@ -3728,7 +3787,108 @@ _center_state: dict = {
     "result":     None,   # CenterResult.as_dict() on completion
     "error":      None,
     "run_id":     0,      # bumped when a run starts; /api/center/run returns it
+    # Issue #264: what the run is doing now, and since when, so a run that
+    # makes no progress says where it is stuck.
+    "phase":      "idle",  # starting | slewing | exposing | solving | iteration_done | done
+    "phase_since": None,   # unix time the phase began
+    "state":      "idle",  # idle | running | cancelling | done
 }
+
+# Issue #264: a run whose current step (slew, exposure or solve) has gone
+# this long without moving on is stopped with a reason (one 2026-12-10 run
+# sat >15 min with no iterations until it was cancelled by hand).
+_CENTER_STALL_TIMEOUT_S = 600.0
+
+# Issue #275: node_center_cancel / node_abort_exposure also stop the one
+# retry frame that an automatic recenter takes after it finishes.
+_recenter_retry_cancel = threading.Event()
+
+
+def _center_phase_reset() -> dict:
+    return {"phase": "starting", "phase_since": time.time(),
+            "state": "running", "stall_reason": None, "mount_stopped": None}
+
+
+def _confirm_mount_stopped(timeout_s: float = 5.0) -> Optional[bool]:
+    """After a cancelled centering run, check the mount really stopped (#275).
+
+    True: the mount reports Slewing=False (after an AbortSlew if it was still
+    moving). False: it is still moving or AbortSlew failed. None: the mount
+    cannot say. Only True lets a cancel answer ``stopped: true``.
+    """
+    tel = _tel
+    if tel is None:
+        return None
+
+    def _slewing() -> Optional[bool]:
+        try:
+            # The raw value: a null Slewing is unknown, not "stopped".
+            state = tel.slewing_state()
+            return state if isinstance(state, bool) else None
+        except Exception as exc:  # noqa: BLE001 - unknown, not "stopped"
+            logger.debug("Could not read Slewing after centering cancel: %s", exc)
+            return None
+
+    moving = _slewing()
+    if moving is None:
+        return None
+    if not moving:
+        return True
+    try:
+        tel.abort_slew()
+    except Exception as exc:  # noqa: BLE001 - report, the mount may still move
+        logger.error("AbortSlew failed after centering cancel: %s", exc)
+        return False
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        time.sleep(0.25)
+        moving = _slewing()
+        if moving is None:
+            return None
+        if not moving:
+            return True
+    logger.error("Mount still reports Slewing=True after centering cancel")
+    return False
+
+
+def _set_center_phase(phase: str) -> None:
+    with _center_lock:
+        if not _center_state.get("running"):
+            return
+        _center_state["phase"] = phase
+        _center_state["phase_since"] = time.time()
+
+
+def _center_stall_watchdog(run_id: int, stall_s: float) -> None:
+    """Stop a centering run whose current step makes no progress (#264).
+
+    The run cannot be killed from outside, so the watchdog cancels it (the
+    run checks between steps, and a slew in flight is aborted) and records
+    why. It never marks the run idle itself: that stays with the run's own
+    thread, so a second run cannot start while the first still drives the
+    mount.
+    """
+    while True:
+        time.sleep(min(5.0, max(0.5, stall_s / 10.0)))
+        with _center_lock:
+            if _center_state.get("run_id") != run_id or not _center_state.get("running"):
+                return
+            since = _center_state.get("phase_since") or time.time()
+            phase = _center_state.get("phase") or "running"
+            stalled_for = time.time() - float(since)
+            if stalled_for < stall_s or _center_state.get("cancelled"):
+                continue
+            reason = (f"Auto-centering stopped: no progress for "
+                      f"{stalled_for:.0f}s while {phase}")
+            _center_state["cancelled"] = True
+            _center_state["stall_reason"] = reason
+            _center_state["state"] = "cancelling"
+            # The recenter's retry frame is part of the same stalled run. Set
+            # under the lock so the retry cannot start in between.
+            _recenter_retry_cancel.set()
+        logger.error("%s — cancelling the run", reason)
+        _telemetry.event("centering_stalled", severity="warning",
+                         detail={"phase": phase, "stalled_s": round(stalled_for)})
 
 
 def _claim_center_run(target_ra_deg: float, target_dec_deg: float) -> Optional[int]:
@@ -3748,7 +3908,7 @@ def _claim_center_run(target_ra_deg: float, target_dec_deg: float) -> Optional[i
         "target_ra_deg": target_ra_deg, "target_dec_deg": target_dec_deg,
         "target_ra_hours": target_ra_deg / 15.0,
         "iterations": [], "result": None, "error": None,
-        "run_id": run_id,
+        "run_id": run_id, **_center_phase_reset(),
     })
     return run_id
 
@@ -3838,8 +3998,17 @@ def _run_centering_bg(
                 "target_ra_deg": target_ra_deg, "target_dec_deg": target_dec_deg,
                 "target_ra_hours": target_ra_deg / 15.0,
                 "iterations": [], "result": None, "error": None,
-                "run_id": claimed_run_id,
+                "run_id": claimed_run_id, **_center_phase_reset(),
             })
+    try:
+        stall_s = float((_load_config().get("centering") or {}).get(
+            "stall_timeout_s", _CENTER_STALL_TIMEOUT_S))
+    except (TypeError, ValueError, AttributeError):
+        stall_s = _CENTER_STALL_TIMEOUT_S
+    if stall_s > 0:
+        threading.Thread(target=_center_stall_watchdog,
+                         args=(claimed_run_id, stall_s),
+                         daemon=True, name="auto-center-watchdog").start()
     try:
         _center_run_body(target_ra_deg, target_dec_deg, exposure_s,
                          tolerance_arcmin, max_iterations, settle_s)
@@ -3853,11 +4022,34 @@ def _run_centering_bg(
                 _center_state["error"] = f"Auto-centering crashed: {exc}"
         logger.error("Auto-centering crashed: %s", exc, exc_info=True)
     finally:
+        # A cancelled run (user, watchdog or failed AbortSlew) checks that the
+        # mount really stopped before it reports itself done, so a cancel never
+        # answers "stopped" while the mount still drives to the target (#275).
+        with _center_lock:
+            was_cancelled = (_center_state.get("run_id") == claimed_run_id
+                             and bool(_center_state.get("cancelled")))
+            succeeded = bool((_center_state.get("result") or {}).get("success"))
+        mount_stopped = _confirm_mount_stopped() if was_cancelled else (
+            True if succeeded else None)
         # The only place a run ends. Checking the run id keeps a finished run
         # from marking a newer one idle.
         with _center_lock:
             if _center_state.get("run_id") == claimed_run_id:
+                _center_state["mount_stopped"] = mount_stopped
+                if was_cancelled and mount_stopped is not True:
+                    # Keep the failed or unconfirmed stop in the run's own
+                    # record (#275).
+                    base = _center_state.get("error") or "Auto-centering cancelled"
+                    why = ("the mount did not confirm it stopped "
+                           "(AbortSlew failed or it still reports Slewing)"
+                           if mount_stopped is False else
+                           "the mount could not confirm it stopped "
+                           "(no Slewing reading)")
+                    _center_state["error"] = f"{base}; {why}"[:500]
                 _center_state["running"] = False
+                _center_state["phase"] = "done"
+                _center_state["phase_since"] = time.time()
+                _center_state["state"] = "done"
 
 
 def _center_run_body(
@@ -3888,6 +4080,7 @@ def _center_run_body(
             return _center_state["cancelled"]
 
     def _progress(it) -> None:
+        _set_center_phase("iteration_done")
         with _center_lock:
             # Unit-labelled keys only (issue #265): "commanded_ra": 34.45
             # could not be told apart from a directed slew in hours.
@@ -3920,10 +4113,14 @@ def _center_run_body(
         # mount's coordinate frame. Either way the old record is stale; with
         # none, the expose guards the live position. A goto that completes
         # records its own coordinates.
+        def _before_goto(*a, **k):
+            _set_center_phase("slewing")
+            _forget_commanded_slew()
+
         mount = _LockedDeviceProxy(
             _tel,
             before_call={
-                "slew_to_coordinates": lambda *a, **k: _forget_commanded_slew(),
+                "slew_to_coordinates": _before_goto,
                 "sync_to_coordinates": lambda *a, **k: _forget_commanded_slew(),
             },
             after_call={
@@ -3933,8 +4130,12 @@ def _center_run_body(
                         sky_ra_h=target_ra_deg / 15.0,
                         sky_dec_deg=target_dec_deg, verified=False),
             })
+        camera = _LockedDeviceProxy(
+            _cam,
+            before_call={"expose": lambda *a, **k: _set_center_phase("exposing")},
+            after_call={"image_array": lambda *a, **k: _set_center_phase("solving")})
         result = center_on_target_device(
-            mount, _LockedDeviceProxy(_cam),
+            mount, camera,
             target_ra_deg, target_dec_deg,
             exposure_s=exposure_s,
             tolerance_arcmin=tolerance_arcmin,
@@ -3959,10 +4160,27 @@ def _center_run_body(
                         result.error_arcmin)
         else:
             logger.warning("Auto-centering finished without reaching tolerance")
-    except CenteringCancelled:
+    except (CenteringCancelled, ExposureCancelled) as exc:
+        # A cancel that lands during the centering exposure surfaces as
+        # ExposureCancelled; it is the same cancel, stall reason included.
+        # Keep a failed AbortSlew from the slew's own cancel in the record
+        # (#275 review): CenteringCancelled wraps it as its cause.
+        abort_failure = None
+        cause = exc.__cause__
+        while cause is not None:
+            if "AbortSlew failed" in str(cause):
+                abort_failure = str(cause)
+                break
+            cause = cause.__cause__
         with _center_lock:
-            _center_state["error"] = "cancelled"
-        logger.warning("Auto-centering cancelled by user")
+            stall = _center_state.get("stall_reason")
+            base = stall or "cancelled"
+            _center_state["error"] = (f"{base}; {abort_failure}"
+                                      if abort_failure else base)[:500]
+        if stall:
+            logger.error("%s", stall)
+        else:
+            logger.warning("Auto-centering cancelled by user")
     except BlankFrameError as exc:
         _record_blank_frame(exc.report)
         with _center_lock:
@@ -9303,20 +9521,89 @@ def api_center_start():
     return jsonify({"ok": True, "run_id": run_id})
 
 
+# How long DELETE /api/center/run waits for the run to stop before answering.
+_CENTER_CANCEL_WAIT_S = 8.0
+
+
 @app.route("/api/center/run", methods=["DELETE"])
 def api_center_cancel():
+    """Cancel centering, stop its slew, and stop its retry frame (#275).
+
+    The run polls the cancel while the mount moves and sends AbortSlew, so
+    the mount no longer finishes the trip to the run's target. The answer
+    waits briefly for the run to end and says whether it did, so ``ok`` with
+    ``stopped: false`` is not read as "the mount has stopped".
+    """
+    # Also stops the one retry exposure an automatic recenter takes after the
+    # centering itself has finished, which no centering flag covers.
+    _recenter_retry_cancel.set()
     with _center_lock:
         if not _center_state["running"]:
-            return jsonify({"ok": True, "message": "No auto-centering running"})
+            last_ms = _center_state.get("mount_stopped")
+            if (_center_state.get("run_id") and _center_state.get("cancelled")
+                    and last_ms is not True):
+                # A repeat cancel after a stop that was never confirmed must
+                # not turn into "stopped" (#275).
+                return jsonify({
+                    "ok": True, "stopped": False, "mount_stopped": last_ms,
+                    "message": ("No auto-centering running, but the last "
+                                "cancelled run did not confirm the mount "
+                                "stopped. Check the mount before sending "
+                                "another command."),
+                })
+            return jsonify({"ok": True, "stopped": True,
+                            "message": "No auto-centering running"})
         _center_state["cancelled"] = True
+        _center_state["state"] = "cancelling"
+        run_id = _center_state.get("run_id")
     logger.info("Auto-centering cancellation requested")
-    return jsonify({"ok": True})
+    deadline = time.monotonic() + _CENTER_CANCEL_WAIT_S
+    while time.monotonic() < deadline:
+        with _center_lock:
+            ended = (_center_state.get("run_id") != run_id
+                     or not _center_state["running"])
+            mount_stopped = (_center_state.get("mount_stopped")
+                             if _center_state.get("run_id") == run_id else None)
+        if ended:
+            # "stopped" means the mount itself reported it stopped, not only
+            # that the run's thread exited (#275).
+            if mount_stopped is True:
+                return jsonify({"ok": True, "stopped": True, "mount_stopped": True,
+                                "message": "Auto-centering stopped and the mount is still"})
+            if mount_stopped is False:
+                msg = ("Auto-centering ended, but the mount did not confirm it "
+                       "stopped (AbortSlew failed or it still reports Slewing). "
+                       "Check the mount before sending another command.")
+            else:
+                msg = ("Auto-centering ended, but the mount could not report "
+                       "whether it is still moving. Check it before sending "
+                       "another command.")
+            return jsonify({"ok": True, "stopped": False,
+                            "mount_stopped": mount_stopped, "message": msg})
+        time.sleep(0.2)
+    with _center_lock:
+        phase = _center_state.get("phase") or "running"
+    return jsonify({
+        "ok": True, "stopped": False, "phase": phase,
+        "message": (f"Cancel requested; the run is still stopping ({phase}). "
+                    "Check node_center_status before moving the mount."),
+    })
 
 
 @app.route("/api/center/status", methods=["GET"])
 def api_center_status():
     with _center_lock:
-        return jsonify(dict(_center_state))
+        out = dict(_center_state)
+    # One field to read instead of cancelled + running (#275): a cancelled run
+    # that has not unwound yet is "cancelling", not both cancelled and running.
+    if out.get("running"):
+        out["state"] = "cancelling" if out.get("cancelled") else "running"
+    elif out.get("run_id"):
+        out["state"] = "done"
+    else:
+        out["state"] = "idle"
+    out.pop("stall_reason", None)
+    return jsonify(out)
 
 
 # ── Live stacking ─────────────────────────────────────────────────────────────
@@ -10781,6 +11068,13 @@ def _run_schedule_bg(items: list, source: str = "manual",
             _sched_state["current_phase"] = (
                 "cancelled" if _sched_state["cancelled"] else "done"
             )
+            # A finished or aborted run has no current target. Leaving its
+            # last item here steered later recenters to that field (#264,
+            # #275); the name stays readable as last_target.
+            if _sched_state.get("current_target"):
+                _sched_state["last_target"] = _sched_state["current_target"]
+            _sched_state.update({"current_target": "", "current_ra": None,
+                                 "current_dec": None, "current_item_id": ""})
             completed = _sched_state["completed"]
             error = _sched_state["error"]
             cancelled = _sched_state["cancelled"]
