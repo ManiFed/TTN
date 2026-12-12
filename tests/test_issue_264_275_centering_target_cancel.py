@@ -605,6 +605,45 @@ class RepeatCancelTest(unittest.TestCase):
             self.assertIn("did not confirm", dash._center_state["error"] or "")
 
 
+class FailedAbortWithUnreadableMountTest(unittest.TestCase):
+    """AbortSlew fails during the goto's cancel and Slewing then can't be
+    read: the run keeps the abort failure and says the stop is unconfirmed
+    (second review on #307)."""
+
+    def setUp(self):
+        _reset_center()
+        self.addCleanup(_reset_center)
+
+    def test_abort_failure_and_unconfirmed_stop_are_both_reported(self):
+        def _cancelled_goto(*a, **k):
+            with dash._center_lock:
+                dash._center_state["cancelled"] = True
+            try:
+                raise SlewCancelled(
+                    "Slew cancelled, but AbortSlew failed: timeout")
+            except SlewCancelled as exc:
+                raise CenteringCancelled(
+                    "Auto-centering cancelled during slew") from exc
+
+        tel = MagicMock()
+        tel.slewing_state.return_value = None
+        run_id = dash._claim_center_run(10.0, 20.0)
+        with patch("alpaca.platesolve.center_on_target_device",
+                   side_effect=_cancelled_goto), \
+                patch.object(dash, "_tel", tel), \
+                patch.object(dash, "_cam", MagicMock()), \
+                patch.object(dash, "_center_stall_watchdog", lambda *a: None):
+            dash._run_centering_bg(10.0, 20.0, 3.0, 2.0, 3, 1.0,
+                                   claimed_run_id=run_id)
+        with dash._center_lock:
+            state = dict(dash._center_state)
+        self.assertIsNone(state["mount_stopped"])
+        self.assertIn("AbortSlew failed: timeout", state["error"] or "")
+        self.assertIn("could not confirm it stopped", state["error"] or "")
+        body = dash.app.test_client().delete("/api/center/run").get_json()
+        self.assertFalse(body["stopped"])
+
+
 class WatchdogSetsRetryCancelUnderLockTest(unittest.TestCase):
     def setUp(self):
         _reset_center()

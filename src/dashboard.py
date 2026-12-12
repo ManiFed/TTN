@@ -3804,12 +3804,16 @@ def _run_centering_bg(
         with _center_lock:
             if _center_state.get("run_id") == claimed_run_id:
                 _center_state["mount_stopped"] = mount_stopped
-                if was_cancelled and mount_stopped is False:
-                    # Keep the failed stop in the run's own record (#275).
+                if was_cancelled and mount_stopped is not True:
+                    # Keep the failed or unconfirmed stop in the run's own
+                    # record (#275).
                     base = _center_state.get("error") or "Auto-centering cancelled"
-                    _center_state["error"] = (
-                        f"{base}; the mount did not confirm it stopped "
-                        "(AbortSlew failed or it still reports Slewing)")[:500]
+                    why = ("the mount did not confirm it stopped "
+                           "(AbortSlew failed or it still reports Slewing)"
+                           if mount_stopped is False else
+                           "the mount could not confirm it stopped "
+                           "(no Slewing reading)")
+                    _center_state["error"] = f"{base}; {why}"[:500]
                 _center_state["running"] = False
                 _center_state["phase"] = "done"
                 _center_state["phase_since"] = time.time()
@@ -3924,12 +3928,23 @@ def _center_run_body(
                         result.error_arcmin)
         else:
             logger.warning("Auto-centering finished without reaching tolerance")
-    except (CenteringCancelled, ExposureCancelled):
+    except (CenteringCancelled, ExposureCancelled) as exc:
         # A cancel that lands during the centering exposure surfaces as
         # ExposureCancelled; it is the same cancel, stall reason included.
+        # Keep a failed AbortSlew from the slew's own cancel in the record
+        # (#275 review): CenteringCancelled wraps it as its cause.
+        abort_failure = None
+        cause = exc.__cause__
+        while cause is not None:
+            if "AbortSlew failed" in str(cause):
+                abort_failure = str(cause)
+                break
+            cause = cause.__cause__
         with _center_lock:
             stall = _center_state.get("stall_reason")
-            _center_state["error"] = stall or "cancelled"
+            base = stall or "cancelled"
+            _center_state["error"] = (f"{base}; {abort_failure}"
+                                      if abort_failure else base)[:500]
         if stall:
             logger.error("%s", stall)
         else:
