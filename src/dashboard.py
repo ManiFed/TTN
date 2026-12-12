@@ -6252,6 +6252,14 @@ def api_status():
     from src.app_version import info as _agent_info
     snapshot.update(_agent_info())
     snapshot["data_dir"] = str(pathlib.Path.cwd().resolve())
+    # Issue #256: say so when the installed app this node restarts from is
+    # gone, while this process can still answer.
+    if _self_updater is not None:
+        try:
+            _self_updater.check_bundle()
+            snapshot["self_update"] = _self_updater.status()
+        except Exception as exc:
+            logger.debug("self-update status failed: %s", exc)
     return jsonify(snapshot)
 
 
