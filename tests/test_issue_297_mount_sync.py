@@ -30,7 +30,8 @@ class MountSyncRouteTest(unittest.TestCase):
     def setUp(self):
         self.client = dash.app.test_client()
         self.tel = MagicMock(spec=Telescope)
-        self.tel.is_slewing.return_value = False
+        self.tel._c = MagicMock()
+        self.tel._c._get.return_value = False
         self.tel.ra.return_value = MOUNT_RA_H
         self.tel.dec.return_value = MOUNT_DEC
         self._patches = [
@@ -134,24 +135,44 @@ class MountSyncRouteTest(unittest.TestCase):
         self.tel.sync_to_coordinates.assert_not_called()
 
     def test_slewing_mount_blocks(self):
-        self.tel.is_slewing.return_value = True
+        self.tel._c._get.return_value = True
         r = self._post(ra=SOLVED_RA_H, dec=SOLVED_DEC)
         self.assertEqual(r.status_code, 409)
         self.assertTrue(r.get_json()["retryable"])
         self.tel.sync_to_coordinates.assert_not_called()
 
     def test_unreadable_or_unknown_motion_state_fails_closed(self):
-        for value in (RuntimeError("boom"), None):
+        # None is what a null Alpaca Value reads as; Telescope.is_slewing()
+        # would coerce it to False, so the route must read the raw value.
+        for value in (RuntimeError("boom"), None, "false"):
             with self.subTest(value=value):
                 self.tel.sync_to_coordinates.reset_mock()
                 if isinstance(value, Exception):
-                    self.tel.is_slewing.side_effect = value
+                    self.tel._c._get.side_effect = value
                 else:
-                    self.tel.is_slewing.side_effect = None
-                    self.tel.is_slewing.return_value = value
+                    self.tel._c._get.side_effect = None
+                    self.tel._c._get.return_value = value
                 r = self._post(ra=SOLVED_RA_H, dec=SOLVED_DEC)
                 self.assertEqual(r.status_code, 502)
                 self.tel.sync_to_coordinates.assert_not_called()
+
+    def test_out_of_range_mount_readback_fails_closed(self):
+        for ra, dec in ((2.0, 360.0), (30.0, 0.0), (-1.0, 0.0), (2.0, -91.0)):
+            with self.subTest(ra=ra, dec=dec):
+                self.tel.ra.return_value, self.tel.dec.return_value = ra, dec
+                r = self._post(ra=2.0, dec=0.0)
+                self.assertEqual(r.status_code, 502)
+                self.tel.sync_to_coordinates.assert_not_called()
+
+    def test_stand_down_latched_while_waiting_for_device_lock(self):
+        # Latch appears after the early check but before the sync acts.
+        calls = iter([False, True])
+        with patch.object(dash, "_stand_down_latched",
+                          side_effect=lambda: next(calls)):
+            r = self._post(ra=SOLVED_RA_H, dec=SOLVED_DEC)
+        self.assertEqual(r.status_code, 409)
+        self.assertTrue(r.get_json()["stood_down"])
+        self.tel.sync_to_coordinates.assert_not_called()
 
     def test_centering_run_blocks(self):
         with patch.dict(dash._center_state, {"running": True}):

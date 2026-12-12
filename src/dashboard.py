@@ -6506,10 +6506,11 @@ def api_telescope_sync():
                     "blocked": True,
                 }), 409
             with _device_lock:
-                # Fail closed: unlike the slew routes, an unreadable motion
-                # state is a refusal, not a pass.
+                # Fail closed: unlike the slew routes, an unreadable or null
+                # motion state is a refusal, not a pass. Read the raw value:
+                # Telescope.is_slewing() coerces None to False.
                 try:
-                    slewing = _tel.is_slewing()
+                    slewing = _tel._c._get("slewing")
                 except Exception as exc:
                     logger.warning("Mount sync refused: cannot read mount "
                                    "motion: %s", exc)
@@ -6532,9 +6533,12 @@ def api_telescope_sync():
                     return jsonify({"error": "Cannot read the mount's current "
                                              "position, so the sync offset "
                                              "can't be checked"}), 502
-                if not (math.isfinite(before_ra) and math.isfinite(before_dec)):
-                    return jsonify({"error": "Mount reported a non-finite "
-                                             "position"}), 502
+                if not (math.isfinite(before_ra) and math.isfinite(before_dec)
+                        and 0.0 <= before_ra < 24.0
+                        and -90.0 <= before_dec <= 90.0):
+                    return jsonify({"error": "Mount reported an invalid "
+                                             "position, so the sync offset "
+                                             "can't be checked"}), 502
                 offset = _sky_separation_deg(before_ra, before_dec, ra, dec)
                 if offset > MAX_MOUNT_SYNC_OFFSET_DEG:
                     msg = (f"Mount sync rejected — requested position is "
@@ -6549,6 +6553,15 @@ def api_telescope_sync():
                 # applies the sync but the reply is lost, the next expose must
                 # guard the live position, not the old-frame goto (as in
                 # centering). A refused sync just falls back to live coords.
+                # The device lock may have been held (autofocus, ...) while a
+                # stand-down latched: re-check right before acting.
+                if _stand_down_latched():
+                    return jsonify({
+                        "error": f"Stood down — refusing mount sync "
+                                 f"({_stand_down_latch_reason or 'latch'})",
+                        "blocked": True,
+                        "stood_down": True,
+                    }), 409
                 _forget_commanded_slew()
                 _tel.sync_to_coordinates(ra, dec)
                 try:
