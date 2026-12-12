@@ -190,7 +190,103 @@ class StackOffTargetTest(unittest.TestCase):
         self.assertIsNone(st["left_target"])
 
 
+    def test_unreadable_mount_position_stops_before_the_first_frame(self):
+        mount = MagicMock()
+        mount.ra.side_effect = RuntimeError("no RA")
+        mount.is_slewing.return_value = False
+        cam = self._cam()
+        with patch.object(dash, "_cam", cam), \
+                patch.object(dash, "_tel", mount), \
+                patch.object(dash.time, "sleep"):
+            dash._run_stacking_bg(3, 0.01, 1, export_science=False,
+                                  target_name="SS Cyg")
+        st = dict(dash._stack_state)
+        self.assertEqual(st["frames_stacked"], 0)
+        cam.expose.assert_not_called()
+        self.assertIn("could not be read", st["last_reason"])
+
+    def test_position_read_that_recovers_still_anchors_the_stack(self):
+        mount = _Mount(*SS_CYG)
+        reads = {"n": 0}
+        real_ra = mount.ra
+
+        def flaky_ra():
+            reads["n"] += 1
+            if reads["n"] == 1:
+                raise RuntimeError("busy")
+            return real_ra()
+
+        mount.ra = flaky_ra
+        with patch.object(dash, "_cam", self._cam()), \
+                patch.object(dash, "_tel", mount), \
+                patch.object(dash.time, "sleep"):
+            dash._run_stacking_bg(2, 0.01, 1, export_science=False,
+                                  target_name="SS Cyg")
+        st = dict(dash._stack_state)
+        self.assertEqual(st["frames_stacked"], 2)
+        self.assertIsNone(st["left_target"])
+
+    def test_unverified_centering_goto_gives_the_stack_no_coordinates(self):
+        with dash._state_lock:
+            dash._state["last_commanded_slew"] = {
+                "ra": SS_CYG[0] + 0.01, "dec": SS_CYG[1], "sky_ra": SS_CYG[0],
+                "sky_dec": SS_CYG[1], "ts": time.time(), "unverified": True}
+        with patch.object(dash, "_cam", self._cam()), \
+                patch.object(dash, "_tel", _Mount(*SS_CYG)):
+            dash._run_stacking_bg(2, 0.01, 1, export_science=False,
+                                  target_name="SS Cyg")
+        st = dict(dash._stack_state)
+        self.assertEqual(st["frames_stacked"], 2)
+        # Neither the unverified goto nor the mount's own reading names it.
+        self.assertIsNone(st["field_ra_h"])
+        self.assertIsNone(st["field_dec"])
+
+    def test_same_field_nudge_that_is_still_slewing_pauses_the_stack(self):
+        mount = _Mount(*SS_CYG)
+        polls = {"n": 0}
+        real_slewing = mount.is_slewing
+
+        def on_expose(n):
+            if n == 2:
+                _record_goto(SS_CYG[0] + 0.001, SS_CYG[1] + 0.05)
+                mount.slewing = True
+
+        def slewing():
+            if mount.slewing:
+                polls["n"] += 1
+                if polls["n"] >= 3:
+                    mount.slewing = False
+            return real_slewing()
+
+        mount.is_slewing = slewing
+        with patch.object(dash, "_cam", self._cam(on_expose)), \
+                patch.object(dash, "_tel", mount), \
+                patch.object(dash.time, "sleep"):
+            dash._run_stacking_bg(4, 0.01, 1, export_science=False,
+                                  target_name="SS Cyg")
+        st = dict(dash._stack_state)
+        self.assertEqual(st["frames_stacked"], 4)
+        self.assertIsNone(st["left_target"])
+
+
 class ExportUsesStackFieldTest(unittest.TestCase):
+    def test_export_gives_no_coordinates_for_an_unverified_field(self):
+        written = {}
+        stacker = SimpleNamespace(
+            frames_stacked=3, filter_name=None,
+            sky_ra_h=None, sky_dec=None, field_unverified=True,
+            write_fits=lambda d, f, header_cards=None:
+                written.update(header_cards or {}) or True)
+        with patch.object(dash, "_fits_export_dir", return_value="/tmp"), \
+                patch.object(dash, "_cam", None), \
+                patch.object(dash, "_commanded_sky_radec",
+                             return_value=TOI_4137), \
+                patch.object(dash, "_enqueue_photometry"):
+            self.assertTrue(dash._export_live_stack_science(
+                stacker, target_name="SS Cyg", enqueue=False))
+        self.assertNotIn("RA", written)
+        self.assertNotIn("DEC", written)
+
     def test_export_header_uses_field_recorded_at_stack_start(self):
         written = {}
         enqueued = {}
