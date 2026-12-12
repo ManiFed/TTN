@@ -486,7 +486,13 @@ def register(server, agent: AgentClient) -> None:
 
     @server.tool()
     def node_center_status() -> dict:
-        """Progress of the centring run."""
+        """Progress of the centring run.
+
+        Angles carry their unit in the key name: ``*_ra_deg`` and ``*_dec_deg``
+        are degrees, ``*_ra_hours`` are hours, ``slew_ra_hours`` /
+        ``slew_dec_deg`` are the exact command sent to the mount, and
+        ``error_arcmin`` is arcminutes (issue #265).
+        """
         return agent.get("/api/center/status")
 
     @server.tool()

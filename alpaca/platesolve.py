@@ -49,6 +49,15 @@ class CenteringCancelled(Exception):
     """Raised when auto-centering is aborted via its cancel_check callback."""
 
 
+class SlewNotStarted(CenteringError):
+    """Raised when centering commands a slew and the mount never starts moving.
+
+    Issue #265: a centering run logged its commanded coordinates and
+    ``Mount never reported Slewing=True``, but the run carried on and looked
+    like it had slewed. The run now fails with the exact command it sent.
+    """
+
+
 def resolve_solver_path(solver: str, configured_path: str) -> str:
     """Resolve a configured solver executable or fail with an actionable error."""
     configured = os.path.expanduser(str(configured_path or "").strip())
@@ -101,6 +110,8 @@ class CenterIteration:
     error_arcmin: Optional[float]  # angular separation from target
     solve_error: Optional[str] = None  # reason the solve failed, e.g. ASTAP's
                                         # own "No solution found!" (issue #79)
+    slew_ra_hours: Optional[float] = None  # exactly what was sent to the mount
+    slew_dec_deg: Optional[float] = None   # (ALPACA takes RA in hours)
 
 
 @dataclass
@@ -116,20 +127,29 @@ class CenterResult:
     def as_dict(self) -> dict:
         def _r(v, n=5):
             return round(v, n) if v is not None else None
+        # Every angle carries its unit in the key name (issue #265: a bare
+        # "commanded_ra": 34.45 could be hours or degrees, and an operator
+        # could not tell whether centering commanded the wrong one).
         return {
             "success": self.success,
-            "target_ra": _r(self.target_ra),
-            "target_dec": _r(self.target_dec),
-            "final_ra": _r(self.final_ra),
-            "final_dec": _r(self.final_dec),
+            "target_ra_deg": _r(self.target_ra),
+            "target_dec_deg": _r(self.target_dec),
+            "target_ra_hours": _r(self.target_ra / 15.0),
+            "final_ra_deg": _r(self.final_ra),
+            "final_dec_deg": _r(self.final_dec),
+            "final_ra_hours": _r(None if self.final_ra is None else self.final_ra / 15.0),
             "error_arcmin": _r(self.error_arcmin, 3),
             "iterations": [
                 {
                     "iteration": it.iteration,
-                    "commanded_ra": _r(it.commanded_ra),
-                    "commanded_dec": _r(it.commanded_dec),
-                    "solved_ra": _r(it.solved_ra),
-                    "solved_dec": _r(it.solved_dec),
+                    "commanded_ra_deg": _r(it.commanded_ra),
+                    "commanded_dec_deg": _r(it.commanded_dec),
+                    "slew_ra_hours": _r(it.slew_ra_hours),
+                    "slew_dec_deg": _r(it.slew_dec_deg),
+                    "solved_ra_deg": _r(it.solved_ra),
+                    "solved_dec_deg": _r(it.solved_dec),
+                    "solved_ra_hours": _r(
+                        None if it.solved_ra is None else it.solved_ra / 15.0),
                     "error_arcmin": _r(it.error_arcmin, 3),
                     "solve_error": it.solve_error,
                 }
@@ -228,10 +248,17 @@ def center_on_target(
 
     for i in range(1, max_iterations + 1):
         _check_cancel()
-        logger.info("Centering iteration %d/%d — slewing to RA=%.5f° Dec=%.5f°",
-                    i, max_iterations, commanded_ra, commanded_dec)
+        # Log the command actually sent, with units (issue #265).  RA is
+        # converted to hours here because that is what ALPACA takes.
+        slew_ra_hours, slew_dec_deg = commanded_ra / 15.0, commanded_dec
+        logger.info(
+            "Centering iteration %d/%d — commanded RA=%.5f° Dec=%.5f°; "
+            "slew command RA=%.5f h Dec=%.5f°",
+            i, max_iterations, commanded_ra, commanded_dec,
+            slew_ra_hours, slew_dec_deg,
+        )
         try:
-            slew_fn(commanded_ra / 15.0, commanded_dec)  # RA deg → hours for ALPACA
+            slew_fn(slew_ra_hours, slew_dec_deg)  # RA deg → hours for ALPACA
         except Exception as exc:
             if _is_empty_or_non_json_error(exc):
                 raise _centering_json_error("Slew", exc) from exc
@@ -287,7 +314,9 @@ def center_on_target(
             detail = f" ({last_solve_error})" if last_solve_error else ""
             logger.warning("Centering iteration %d: plate solve failed%s", i, detail)
             it = CenterIteration(i, commanded_ra, commanded_dec, None, None, None,
-                                 solve_error=last_solve_error)
+                                 solve_error=last_solve_error,
+                                 slew_ra_hours=slew_ra_hours,
+                                 slew_dec_deg=slew_dec_deg)
             iterations.append(it)
             if progress_cb:
                 _safe_progress(progress_cb, it)
@@ -298,7 +327,9 @@ def center_on_target(
         last_solved = (solved_ra, solved_dec)
         error = angular_separation_arcmin(target_ra, target_dec, solved_ra, solved_dec)
         last_error = error
-        it = CenterIteration(i, commanded_ra, commanded_dec, solved_ra, solved_dec, error)
+        it = CenterIteration(i, commanded_ra, commanded_dec, solved_ra, solved_dec, error,
+                             slew_ra_hours=slew_ra_hours,
+                             slew_dec_deg=slew_dec_deg)
         iterations.append(it)
         if progress_cb:
             _safe_progress(progress_cb, it)
@@ -589,7 +620,35 @@ def center_on_target_device(
     solver_path = resolve_solver_path(solver, solver_path)
 
     def slew_fn(ra_hours: float, dec_deg: float) -> None:
-        telescope.slew_to_coordinates(ra_hours, dec_deg)
+        # Issue #265: slew_to_coordinates returns False when the mount never
+        # reported Slewing=True and did not move. End the run with the exact
+        # command instead of exposing a frame the mount never went to.
+        started = telescope.slew_to_coordinates(ra_hours, dec_deg)
+        quiet_error = None
+        if started is False:
+            # Read this slew's own endpoint now rather than a value shared
+            # across slews, so another move cannot decide this one.
+            try:
+                quiet_error = angular_separation_arcmin(
+                    float(telescope.ra()) * 15.0, float(telescope.dec()),
+                    ra_hours * 15.0, dec_deg)
+            except Exception:
+                quiet_error = None
+        if (started is False and isinstance(quiet_error, (int, float))
+                and quiet_error <= tolerance_arcmin):
+            # Already inside the centering tolerance by the mount's own
+            # reading: the next plate solve verifies the actual field.
+            logger.info(
+                "Slew made no visible adjustment; mount reports %.2f' from the "
+                "command (tolerance %.2f') -- verifying by plate solve",
+                quiet_error, tolerance_arcmin)
+            started = True
+        if started is False:
+            raise SlewNotStarted(
+                f"Slew did not start: commanded RA={ra_hours:.5f} h "
+                f"({ra_hours * 15.0:.5f}°) Dec={dec_deg:.5f}°, but the mount "
+                f"never reported Slewing=True and did not move."
+            )
 
     def capture_fn():
         # A manual exposure leaves its binning on the camera; the -fov hint

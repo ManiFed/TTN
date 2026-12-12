@@ -6,6 +6,7 @@ park, and tracking operations.
 """
 
 import logging
+import math
 import time
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -247,14 +248,23 @@ class Telescope:
         self._c._put("slewtoaltazasync", timeout=30, Altitude=alt, Azimuth=az)
         logger.info("Alt-Az slew commanded: Alt=%.4f °  Az=%.4f °", alt, az)
 
-    def slew_to_coordinates(self, ra: float, dec: float) -> None:
+    def slew_to_coordinates(self, ra: float, dec: float) -> bool:
         """
         Slew to equatorial coordinates and wait until the mount stops moving.
 
         ra  – Right ascension in decimal hours (0–24)
         dec – Declination in decimal degrees (-90 to +90)
+
+        Returns True when the slew was seen to start (or the mount moved),
+        False when the mount never reported Slewing=True and its position did
+        not change — the command was not acted on (issue #265).
         """
+        start_time = time.monotonic()
         start_ra, start_dec = self.ra(), self.dec()
+        try:
+            tracking = self.is_tracking()
+        except Exception:
+            tracking = False
         logger.info("Current position  RA=%.4f h  Dec=%.4f °", start_ra, start_dec)
         logger.info("Slewing to        RA=%.4f h  Dec=%.4f °", ra, dec)
 
@@ -262,18 +272,41 @@ class Telescope:
 
         # Some drivers return from the async PUT before the mount has begun
         # moving, so is_slewing() may read False for a brief window right after
-        # the command is accepted.  Wait up to 5 s for slewing to go True first;
-        # if it never does the mount either didn't move or was already there.
+        # the command is accepted. Wait up to 5 s for slewing to go True first.
         slew_started = self._c.wait_for_either(
             lambda: self.is_slewing(), timeout=5, label="slew start"
         )
         if not slew_started:
             end_ra, end_dec = self.ra(), self.dec()
+            elapsed = max(0.0, time.monotonic() - start_time)
+
+            def separation_deg(ra1_hours, dec1_deg, ra2_hours, dec2_deg):
+                dra = math.radians(((ra1_hours - ra2_hours + 12.0) % 24.0 - 12.0) * 15.0)
+                d1, d2 = math.radians(dec1_deg), math.radians(dec2_deg)
+                hav = (math.sin((d1 - d2) / 2.0) ** 2
+                       + math.cos(d1) * math.cos(d2) * math.sin(dra / 2.0) ** 2)
+                return math.degrees(2.0 * math.asin(min(1.0, math.sqrt(hav))))
+
+            # An already-reached destination (or a completed fast slew) is
+            # success even when the driver never raises Slewing=True.
+            target_error_deg = separation_deg(end_ra, end_dec, ra, dec)
+            at_target = target_error_deg <= 0.03  # 1.8 arcmin
+
+            motion_deg = separation_deg(start_ra, start_dec, end_ra, end_dec)
+            # With tracking off, a stationary mount can show up to one
+            # sidereal-rate of apparent sky drift in reported coordinates.
+            drift_deg = 15.041 / 3600.0 * elapsed if not tracking else 0.0
+            moved = motion_deg > drift_deg + 0.01  # plus 36 arcsec tolerance
+            succeeded = at_target or moved
             logger.warning(
-                "Mount never reported Slewing=True — it may not have moved. "
-                "Position after command: RA=%.4f h  Dec=%.4f °", end_ra, end_dec
+                "Mount never reported Slewing=True — %s. "
+                "Commanded RA=%.4f h Dec=%.4f °; position after command: "
+                "RA=%.4f h  Dec=%.4f °",
+                "it reached the target" if at_target else
+                "it moved beyond expected sky drift" if moved else "it did not move",
+                ra, dec, end_ra, end_dec,
             )
-            return
+            return succeeded
 
         self._c.wait_for(lambda: not self.is_slewing(), timeout=120, label="slew complete")
         end_ra, end_dec = self.ra(), self.dec()
@@ -281,6 +314,7 @@ class Telescope:
             "Slew complete — RA=%.4f h  Dec=%.4f °  (ΔRA=%.4f h  ΔDec=%.4f °)",
             end_ra, end_dec, end_ra - start_ra, end_dec - start_dec,
         )
+        return True
 
     def verify_movement(self, ra_delta: float = 0.1, dec_delta: float = 0.0) -> bool:
         """

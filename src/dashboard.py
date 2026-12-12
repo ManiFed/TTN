@@ -3401,8 +3401,9 @@ _center_lock  = threading.Lock()
 _center_state: dict = {
     "running":    False,
     "cancelled":  False,
-    "target_ra":  None,   # degrees
-    "target_dec": None,   # degrees
+    "target_ra_deg":   None,   # degrees
+    "target_dec_deg":  None,   # degrees
+    "target_ra_hours": None,   # same target, in hours (issue #265)
     "iterations": [],     # list of CenterIteration dicts
     "result":     None,   # CenterResult.as_dict() on completion
     "error":      None,
@@ -3424,7 +3425,8 @@ def _claim_center_run(target_ra_deg: float, target_dec_deg: float) -> Optional[i
     run_id = int(_center_state.get("run_id") or 0) + 1
     _center_state.update({
         "running": True, "cancelled": False,
-        "target_ra": target_ra_deg, "target_dec": target_dec_deg,
+        "target_ra_deg": target_ra_deg, "target_dec_deg": target_dec_deg,
+        "target_ra_hours": target_ra_deg / 15.0,
         "iterations": [], "result": None, "error": None,
         "run_id": run_id,
     })
@@ -3513,7 +3515,8 @@ def _run_centering_bg(
             claimed_run_id = int(_center_state.get("run_id") or 0) + 1
             _center_state.update({
                 "running": True, "cancelled": False,
-                "target_ra": target_ra_deg, "target_dec": target_dec_deg,
+                "target_ra_deg": target_ra_deg, "target_dec_deg": target_dec_deg,
+                "target_ra_hours": target_ra_deg / 15.0,
                 "iterations": [], "result": None, "error": None,
                 "run_id": claimed_run_id,
             })
@@ -3566,12 +3569,18 @@ def _center_run_body(
 
     def _progress(it) -> None:
         with _center_lock:
+            # Unit-labelled keys only (issue #265): "commanded_ra": 34.45
+            # could not be told apart from a directed slew in hours.
             _center_state["iterations"].append({
                 "iteration": it.iteration,
-                "commanded_ra": round(it.commanded_ra, 5),
-                "commanded_dec": round(it.commanded_dec, 5),
-                "solved_ra": round(it.solved_ra, 5) if it.solved_ra is not None else None,
-                "solved_dec": round(it.solved_dec, 5) if it.solved_dec is not None else None,
+                "commanded_ra_deg": round(it.commanded_ra, 5),
+                "commanded_dec_deg": round(it.commanded_dec, 5),
+                "slew_ra_hours": getattr(it, "slew_ra_hours", None),
+                "slew_dec_deg": getattr(it, "slew_dec_deg", None),
+                "solved_ra_deg": round(it.solved_ra, 5) if it.solved_ra is not None else None,
+                "solved_dec_deg": round(it.solved_dec, 5) if it.solved_dec is not None else None,
+                "solved_ra_hours": (None if it.solved_ra is None
+                                    else round(it.solved_ra / 15.0, 5)),
                 "error_arcmin": round(it.error_arcmin, 3) if it.error_arcmin is not None else None,
                 "solve_error": getattr(it, "solve_error", None),
             })
@@ -4586,12 +4595,58 @@ def _run_imaging_block(target: Optional[dict] = None) -> None:
     # handler: folded together, a mount that failed to move would fall through
     # to "stacking anyway" and spend the night imaging whatever it happened to
     # be pointing at, reporting success.
+    provisional_slew = False
     try:
         with _device_lock:
             # slew_to_coordinates takes RA in HOURS, which is how the catalogue
             # stores it. _run_centering_bg takes DEGREES. Getting that wrong
             # points the telescope fifteen times too far round the sky.
-            _tel.slew_to_coordinates(ra, dec)
+            from alpaca.platesolve import angular_separation_arcmin
+            center_tol = _num(centering, "tolerance_arcmin", 3.0, float)
+            # If the mount already reports the target before the command, a
+            # "success" may be a quiet at-target return with no movement:
+            # treat it as provisional so the field must be confirmed.
+            try:
+                pre_error = angular_separation_arcmin(
+                    float(_tel.ra()) * 15.0, float(_tel.dec()), ra * 15.0, dec)
+            except Exception:
+                pre_error = None
+            slew_started = _tel.slew_to_coordinates(ra, dec)
+            if (slew_started is True and isinstance(pre_error, (int, float))
+                    and pre_error <= center_tol):
+                logger.info(
+                    "Imaging: mount already reported %.2f' from %s before the "
+                    "slew -- field must be confirmed by plate solve", pre_error, name)
+                provisional_slew = True
+            quiet_error = None
+            if slew_started is False:
+                # This slew's own endpoint, read under the same device lock.
+                try:
+                    quiet_error = angular_separation_arcmin(
+                        float(_tel.ra()) * 15.0, float(_tel.dec()),
+                        ra * 15.0, dec)
+                except Exception:
+                    quiet_error = None
+            if (slew_started is False and isinstance(quiet_error, (int, float))
+                    and quiet_error <= center_tol):
+                # The mount made no observable adjustment but already reports
+                # a position inside the centering tolerance. Let centering's
+                # plate solve verify the field rather than abandoning the run.
+                logger.info(
+                    "Imaging: mount did not visibly slew but reports %.2f' "
+                    "from %s (tolerance %.2f') -- verifying by plate solve",
+                    quiet_error, name, center_tol)
+                slew_started = True
+                provisional_slew = True
+            if slew_started is False:
+                try:
+                    # A failed initial slew must not leave a tracking mount
+                    # running when this imaging block exits before stacking.
+                    _tel.park()
+                except Exception as park_exc:
+                    logger.error("Imaging: could not park after failed slew: %s", park_exc)
+                raise RuntimeError(
+                    "mount did not start the slew and is not at the requested target")
     except Exception as exc:
         logger.warning("Imaging: could not slew to %s: %s", name, exc)
         with _imaging_lock:
@@ -4600,6 +4655,9 @@ def _run_imaging_block(target: Optional[dict] = None) -> None:
                          detail={"target": name, "error": str(exc)[:200]})
         return
 
+    with _center_lock:
+        run_before = _center_state.get("run_id")
+    centering_raised = False
     try:
         _run_centering_bg(
             ra * 15.0, dec,
@@ -4609,10 +4667,42 @@ def _run_imaging_block(target: Optional[dict] = None) -> None:
             _num(centering, "settle_s", 2.0, float),
         )
     except Exception as exc:
+        centering_raised = True
         # Centring is an improvement, not a requirement: an uncentred frame is
         # still a frame, and giving up here would waste the rest of the night.
         logger.info("Imaging: centring on %s failed (%s) — stacking anyway",
                     name, exc)
+    if provisional_slew:
+        # The initial slew was only provisionally accepted (no visible move,
+        # readback inside tolerance). Science stacking needs the field
+        # established first: require THIS centering invocation to have solved
+        # it -- never an earlier run's result left in the shared status.
+        with _center_lock:
+            own_run = (_center_state.get("run_id") != run_before
+                       and _center_state.get("target_ra_deg") == ra * 15.0
+                       and _center_state.get("target_dec_deg") == dec)
+            center_result = (_center_state.get("result") or {}) if own_run else {}
+        verified = (not centering_raised and own_run
+                    and bool(center_result.get("success")))
+        if not verified:
+            busy_refusal = centering_raised and not own_run
+            msg = ("mount did not visibly slew and centering could not "
+                   "confirm the field"
+                   + (" (centering was refused: device busy)" if busy_refusal else ""))
+            logger.warning("Imaging: %s for %s — not stacking", msg, name)
+            if not busy_refusal:
+                # Centering ran and failed: nothing else owns the mount.
+                try:
+                    with _device_lock:
+                        _tel.park()
+                except Exception as park_exc:
+                    logger.error("Imaging: could not park after unconfirmed field: %s",
+                                 park_exc)
+            with _imaging_lock:
+                _imaging_state.update({"running": False, "error": msg})
+            _telemetry.event("imaging_failed", severity="warning",
+                             detail={"target": name, "error": msg})
+            return
 
     try:
         exposure_s = _num(stacking, "exposure_s", 10.0, float)
