@@ -90,6 +90,7 @@ class EndpointTest(_Base):
         self.assertEqual(body["observer_code"], "SMZA")
         self.assertEqual(body["submission"]["status"], "dry_run")
         text = Path(body["submission"]["file_path"]).read_text()
+        self.assertIn("/previews/", body["submission"]["file_path"])
         self.assertIn("#OBSCODE=SMZA", text)
         self.assertIn("W And", text)
         # A preview must not look like a real submission to the status tool.
@@ -210,12 +211,150 @@ class EndpointTest(_Base):
         post.assert_not_called()
         self.assertTrue(r.get_json()["dry_run"])
 
+
+    def test_preview_never_overwrites_an_accepted_audit_record(self):
+        self._add(_measurement())
+        audit = Path(self.cfg["aavso"]["audit_dir"])
+        ok_post = {"status": "accepted", "accepted": 1, "rejected": 0, "file_path": "f",
+                   "response_path": None, "record_path": None, "message": "ok"}
+        with patch("src.aavso_submission._post_to_webobs", return_value=ok_post):
+            self._post(dry_run=False, confirm=True)
+        records = {p: p.read_text() for p in audit.rglob("*_record.json")}
+        self.assertEqual(len(records), 1)
+        self.assertEqual(json.loads(next(iter(records.values())))["status"], "accepted")
+        self._post()  # preview of the same measurement
+        for path, text in records.items():
+            self.assertEqual(path.read_text(), text)
+        self.assertEqual(len(list(audit.rglob("*_record.json"))), 2)
+
+    def test_preview_failure_is_not_reported_ok(self):
+        self._add(_measurement())
+        bad = {"status": "error", "accepted": 0, "rejected": 0, "file_path": None,
+               "response_path": None, "record_path": None,
+               "message": "audit directory error: /secret/path denied"}
+        with patch.object(dash, "_aavso_submit", return_value=bad):
+            body = self._post().get_json()
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["submission"]["status"], "error")
+        self.assertNotIn("/secret/path", json.dumps(body))
+
+    def test_error_detail_is_not_echoed_on_a_real_send(self):
+        self._add(_measurement())
+        boom = {"status": "error", "accepted": 0, "rejected": 0, "file_path": None,
+                "response_path": None, "record_path": None,
+                "message": "Traceback: ConnectionError host=10.1.2.3"}
+        with patch.object(dash, "_aavso_submit", return_value=boom):
+            body = self._post(dry_run=False, confirm=True).get_json()
+        self.assertFalse(body["ok"])
+        self.assertNotIn("Traceback", json.dumps(body))
+        self.assertNotIn("10.1.2.3", json.dumps(body))
+
+    def test_rehearsal_measurement_can_be_previewed_but_never_sent(self):
+        self._add(_measurement(_local_only=True))
+        with patch("src.aavso_submission._post_to_webobs") as post:
+            preview = self._post()
+            real = self._post(dry_run=False, confirm=True)
+        post.assert_not_called()
+        self.assertEqual(preview.status_code, 200)
+        self.assertNotIn("_local_only", json.dumps(preview.get_json()))
+        self.assertEqual(real.status_code, 409)
+        self.assertIn("rehearsal", real.get_json()["error"])
+
+    def test_older_retry_inside_the_interval_of_an_accepted_point_is_suppressed(self):
+        newer = _measurement(bjd=2461385.80)
+        older = _measurement(bjd=2461385.79)
+        self._add(older, newer)
+        ok_post = {"status": "accepted", "accepted": 1, "rejected": 0, "file_path": "f",
+                   "response_path": None, "record_path": None, "message": "ok"}
+        with patch("src.aavso_submission._post_to_webobs", return_value=ok_post) as post:
+            self._post(dry_run=False, confirm=True)
+            r = self._post(dry_run=False, confirm=True, bjd=2461385.79)
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(r.get_json()["submission"]["status"], "skipped")
+
+    def test_far_older_retry_posts_once_then_is_suppressed(self):
+        newer = _measurement(bjd=2461385.80)
+        older = _measurement(bjd=2461385.60)   # 4.8 h earlier
+        self._add(older, newer)
+        ok_post = {"status": "accepted", "accepted": 1, "rejected": 0, "file_path": "f",
+                   "response_path": None, "record_path": None, "message": "ok"}
+        with patch("src.aavso_submission._post_to_webobs", return_value=ok_post) as post:
+            self._post(dry_run=False, confirm=True)                      # newer
+            self._post(dry_run=False, confirm=True, bjd=2461385.60)      # older
+            again = self._post(dry_run=False, confirm=True, bjd=2461385.60)
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(again.get_json()["submission"]["status"], "skipped")
+        # the newest acceptance is preserved, not overwritten by the older one
+        self.assertAlmostEqual(
+            dash._state["aavso"]["recent_submissions"]["W And"], 2461385.80)
+
+    def test_automatic_and_manual_submissions_share_one_lock(self):
+        import threading
+        self._add(_measurement())
+        calls = []
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_submit(m, cfg):
+            calls.append(m["bjd"])
+            started.set()
+            release.wait(5)
+            return {"status": "accepted", "accepted": 1, "rejected": 0, "file_path": "f",
+                    "response_path": None, "record_path": None, "message": "ok"}
+
+        with patch.object(dash, "_aavso_submit", side_effect=slow_submit):
+            auto = threading.Thread(
+                target=dash._maybe_aavso_submit, args=(_measurement(), self.cfg))
+            auto.start()
+            self.assertTrue(started.wait(5))
+            out = {}
+            manual = threading.Thread(
+                target=lambda: out.update(r=self._post(dry_run=False, confirm=True)))
+            manual.start()
+            manual.join(0.3)
+            self.assertTrue(manual.is_alive(), "manual submit must wait for the auto POST")
+            release.set()
+            auto.join(5)
+            manual.join(5)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(out["r"].get_json()["submission"]["status"], "skipped")
+
     def test_recent_results_are_a_bounded_ring(self):
         ring = dash._state["photometry"]["recent_results"]
         for i in range(dash._RECENT_RESULTS_MAX + 5):
             ring.append(_measurement(bjd=2461385.0 + i))
             del ring[:-dash._RECENT_RESULTS_MAX]
         self.assertEqual(len(ring), dash._RECENT_RESULTS_MAX)
+
+
+class WorkerRetentionTest(unittest.TestCase):
+    """The photometry worker retains full results, tagging rehearsal frames."""
+
+    def setUp(self):
+        self._saved = copy.deepcopy(dash._state["photometry"])
+        dash._state["photometry"]["recent_results"] = []
+
+    def tearDown(self):
+        dash._state["photometry"] = self._saved
+
+    def _run(self, tmp_path, rehearsal):
+        from tests.test_rehearsal_frames_stay_local import _frame, _process
+        _process(_frame(Path(tmp_path), rehearsal=rehearsal))
+        return dash._state["photometry"]["recent_results"]
+
+    def test_rehearsal_frame_result_is_tagged_local_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            kept = self._run(td, rehearsal=True)
+        self.assertEqual(len(kept), 1)
+        self.assertTrue(kept[0].get("_local_only"))
+
+    def test_ordinary_frame_result_is_not_tagged(self):
+        with tempfile.TemporaryDirectory() as td:
+            kept = self._run(td, rehearsal=False)
+        self.assertEqual(len(kept), 1)
+        self.assertNotIn("_local_only", kept[0])
+        self.assertEqual(kept[0]["target_name"], "SS Cyg")
+
 
 
 class McpToolTest(unittest.TestCase):

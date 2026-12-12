@@ -290,8 +290,9 @@ _state_lock = threading.Lock()
 
 # Full measurement dicts kept for the manual AAVSO submit path (issue #295).
 _RECENT_RESULTS_MAX = 10
-# One manual AAVSO submit at a time: it checks, POSTs, then records the result.
-_aavso_manual_lock = threading.Lock()
+# Serialises the duplicate check, WebObs POST and acceptance record so the
+# automatic worker and a manual submit can never both post the same point.
+_aavso_submit_lock = threading.Lock()
 
 # Bounded queue for photometry jobs.  A single worker thread drains this queue
 # so rapid captures don't race each other and multi-frame sequences don't lose
@@ -2178,7 +2179,15 @@ def _maybe_aavso_submit(result: dict, cfg: dict) -> dict:
     Repeated submissions of the same target from the same node within a short
     window provide no additional value to AAVSO's database.  The minimum
     interval is configurable via aavso.min_submit_interval_hours (default 2 h).
+    The whole check -> POST -> record sequence is serialised (issue #295) so
+    the automatic worker and the manual /api/aavso/submit path cannot both
+    post the same observation.
     """
+    with _aavso_submit_lock:
+        return _maybe_aavso_submit_locked(result, cfg)
+
+
+def _maybe_aavso_submit_locked(result: dict, cfg: dict) -> dict:
     target = result.get("target_name", "")
     bjd    = float(result.get("bjd", 0.0))
     min_interval_bjd = float(
@@ -2187,11 +2196,17 @@ def _maybe_aavso_submit(result: dict, cfg: dict) -> dict:
 
     with _state_lock:
         last_bjd = _state["aavso"]["recent_submissions"].get(target)
+        accepted_bjds = list(_state["aavso"].setdefault("accepted_bjds", {}).get(target, []))
+    known = ([last_bjd] if last_bjd is not None else []) + accepted_bjds
 
-    if last_bjd is not None and (bjd - last_bjd) < min_interval_bjd:
-        gap_min = (bjd - last_bjd) * 1440
+    # Spacing is checked in both directions: retrying an older point after a
+    # newer one was accepted must still be suppressed when they are within the
+    # interval, and a retry of an already-accepted older point must not post.
+    nearest = min((abs(bjd - b) for b in known), default=None)
+    if nearest is not None and nearest < min_interval_bjd:
+        gap_min = nearest * 1440
         logger.info(
-            "AAVSO submission skipped: %s already submitted %.0f min ago "
+            "AAVSO submission skipped: %s already submitted %.0f min apart "
             "(min interval %.0f min) — increase aavso.min_submit_interval_hours to override",
             target, gap_min, min_interval_bjd * 1440,
         )
@@ -2207,7 +2222,11 @@ def _maybe_aavso_submit(result: dict, cfg: dict) -> dict:
     # or operators see "duplicate suppressed" while AAVSO never received data.
     if sub.get("status") == "accepted":
         with _state_lock:
-            _state["aavso"]["recent_submissions"][target] = bjd
+            prev = _state["aavso"]["recent_submissions"].get(target)
+            _state["aavso"]["recent_submissions"][target] = (
+                bjd if prev is None else max(prev, bjd))
+            _state["aavso"].setdefault("accepted_bjds", {}).setdefault(
+                target, []).append(bjd)
     return sub
 
 
@@ -2697,7 +2716,12 @@ def _run_photometry_bg(fits_path: str, target_name: str | None = None,
                 if len(hist) > 20:
                     del hist[:-20]
                 recent = _state["photometry"].setdefault("recent_results", [])
-                recent.append(dict(result))
+                kept = dict(result)
+                if local_only:
+                    # Never lets a rehearsal frame be posted later by hand,
+                    # even after dry_run is switched off (issue #295).
+                    kept["_local_only"] = True
+                recent.append(kept)
                 if len(recent) > _RECENT_RESULTS_MAX:
                     del recent[:-_RECENT_RESULTS_MAX]
             elif rejection:
@@ -7637,6 +7661,47 @@ def _aavso_candidate_summary(m: dict) -> dict:
     }
 
 
+_AAVSO_STATUS_MESSAGES = {
+    "accepted": "accepted by AAVSO WebObs",
+    "rejected": "rejected by AAVSO WebObs; see the response file",
+    "dry_run":  "dry_run: file saved, no POST",
+    "audit":    "cloud owns submission; node saved audit file only",
+    "skipped":  "skipped; see NodeAgent log",
+    "error":    "AAVSO submission failed; see NodeAgent log",
+}
+
+
+def _aavso_public_result(sub: dict) -> dict:
+    """The submit() result, with a fixed message per status.
+
+    submit() messages can embed exception text from the network or filesystem;
+    that detail stays in the NodeAgent log and is not echoed to API callers.
+    """
+    status = str(sub.get("status") or "error")
+    message = _AAVSO_STATUS_MESSAGES.get(status, _AAVSO_STATUS_MESSAGES["error"])
+    raw = str(sub.get("message") or "")
+    if status == "skipped":
+        for prefix, text in (
+            ("quality=poor", "quality=poor, submission skipped"),
+            ("duplicate suppressed", raw),
+            ("credentials not configured", "credentials not configured"),
+        ):
+            if raw.startswith(prefix):
+                message = text if prefix != "duplicate suppressed" else (
+                    "duplicate suppressed: this target was submitted within "
+                    "aavso.min_submit_interval_hours")
+                break
+    return {
+        "status": status,
+        "accepted": int(sub.get("accepted") or 0),
+        "rejected": int(sub.get("rejected") or 0),
+        "file_path": sub.get("file_path"),
+        "response_path": sub.get("response_path"),
+        "record_path": sub.get("record_path"),
+        "message": message,
+    }
+
+
 def _pick_aavso_measurement(recent: list, target: str, bjd: Optional[float]) -> Optional[dict]:
     """Newest recent measurement matching *target* (substring) and *bjd*."""
     want = target.strip().lower()
@@ -7702,6 +7767,7 @@ def api_aavso_submit():
     with _state_lock:
         recent = [dict(m) for m in _state["photometry"].get("recent_results", [])]
     measurement = _pick_aavso_measurement(recent, target, bjd)
+    local_only = bool(measurement.pop("_local_only", False)) if measurement else False
     if measurement is None:
         return jsonify({
             "ok": False, "observer_code": observer_code,
@@ -7710,14 +7776,20 @@ def api_aavso_submit():
         }), 404
 
     if dry_run:
+        # Previews go to their own directory so they can never replace the
+        # audit record or text of a real (accepted) submission.
         preview_cfg = dict(cfg)
-        preview_cfg["aavso"] = dict(aavso_cfg, dry_run=True)
+        preview_cfg["aavso"] = dict(
+            aavso_cfg, dry_run=True,
+            audit_dir=str(pathlib.Path(str(aavso_cfg.get("audit_dir") or "aavso_submissions"))
+                          / "previews"))
         sub = _aavso_submit(measurement, preview_cfg)
         return jsonify({
-            "ok": True, "dry_run": True, "submitted": False,
+            "ok": sub.get("status") == "dry_run",
+            "dry_run": True, "submitted": False,
             "observer_code": observer_code,
             "measurement": _aavso_candidate_summary(measurement),
-            "submission": sub,
+            "submission": _aavso_public_result(sub),
         })
 
     # ── real submission: every gate must hold ──
@@ -7727,6 +7799,13 @@ def api_aavso_submit():
             "error": "a real AAVSO submission needs confirm=true",
             "measurement": _aavso_candidate_summary(measurement),
         }), 400
+    if local_only:
+        return jsonify({
+            "ok": False, "submitted": False, "observer_code": observer_code,
+            "error": "this measurement came from a rehearsal frame and can "
+                     "only be previewed, never submitted",
+            "problems": ["rehearsal frame (local files only)"],
+        }), 409
     pf = _aavso_preflight(cfg, cloud_connected=_cloud is not None)
     if not pf.get("ok") or pf.get("dry_run"):
         return jsonify({
@@ -7741,15 +7820,9 @@ def api_aavso_submit():
                      "(aavso.submit_from_node is false); nothing was posted",
             "problems": ["aavso.submit_from_node: false"],
         }), 409
-    if not _aavso_manual_lock.acquire(blocking=False):
-        return jsonify({"ok": False, "submitted": False,
-                        "error": "another AAVSO submission is in progress"}), 409
-    try:
-        sub = _maybe_aavso_submit(measurement, cfg)
-        with _state_lock:
-            _state["aavso"]["last_submission"] = sub
-    finally:
-        _aavso_manual_lock.release()
+    sub = _maybe_aavso_submit(measurement, cfg)
+    with _state_lock:
+        _state["aavso"]["last_submission"] = sub
     logger.info("Manual AAVSO submission: %s status=%s accepted=%d rejected=%d — %s",
                 measurement.get("target_name"), sub["status"], sub["accepted"],
                 sub["rejected"], sub["message"])
@@ -7758,7 +7831,7 @@ def api_aavso_submit():
         "dry_run": False, "submitted": sub["status"] == "accepted",
         "observer_code": observer_code,
         "measurement": _aavso_candidate_summary(measurement),
-        "submission": sub,
+        "submission": _aavso_public_result(sub),
     })
 
 
