@@ -167,6 +167,33 @@ class TelescopeSlewReturnTest(unittest.TestCase):
         self.assertTrue(tel.slew_to_coordinates(2.296667, 44.305278))
 
 
+class QuietSlewNearTargetTest(unittest.TestCase):
+    def test_records_target_error_for_quiet_slew(self):
+        tel = Telescope("127.0.0.1", 1)
+        # Mount sits 2.4' from the command and makes no visible adjustment.
+        tel._c = _FakeClient(False, [2.296667, 2.296667], [44.265278, 44.265278])
+        self.assertFalse(tel.slew_to_coordinates(2.296667, 44.305278))
+        self.assertAlmostEqual(tel.last_slew_target_error_arcmin, 2.4, places=2)
+
+    def test_quiet_slew_inside_tolerance_goes_on_to_plate_solve(self):
+        tel = _FakeTelescope(False)
+        tel.last_slew_target_error_arcmin = 2.4
+        with self.assertRaises(_ExposeBoom):
+            center_on_target_device(
+                tel, _NoCaptureCamera(), 34.450005, 44.305278, settle_s=0,
+                tolerance_arcmin=3.0, solver="astap", solver_path="/bin/echo",
+            )
+
+    def test_quiet_slew_outside_tolerance_still_fails(self):
+        tel = _FakeTelescope(False)
+        tel.last_slew_target_error_arcmin = 30.0
+        with self.assertRaises(SlewNotStarted):
+            center_on_target_device(
+                tel, _NoCaptureCamera(), 34.450005, 44.305278, settle_s=0,
+                tolerance_arcmin=3.0, solver="astap", solver_path="/bin/echo",
+            )
+
+
 class DashboardCenterStateUnitsTest(unittest.TestCase):
     def test_claim_records_target_in_both_units(self):
         from src import dashboard as dash

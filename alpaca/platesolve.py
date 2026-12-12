@@ -603,6 +603,16 @@ def center_on_target_device(
         # reported Slewing=True and did not move. End the run with the exact
         # command instead of exposing a frame the mount never went to.
         started = telescope.slew_to_coordinates(ra_hours, dec_deg)
+        quiet_error = getattr(telescope, "last_slew_target_error_arcmin", None)
+        if (started is False and isinstance(quiet_error, (int, float))
+                and quiet_error <= tolerance_arcmin):
+            # Already inside the centering tolerance by the mount's own
+            # reading: the next plate solve verifies the actual field.
+            logger.info(
+                "Slew made no visible adjustment; mount reports %.2f' from the "
+                "command (tolerance %.2f') -- verifying by plate solve",
+                quiet_error, tolerance_arcmin)
+            started = True
         if started is False:
             raise SlewNotStarted(
                 f"Slew did not start: commanded RA={ra_hours:.5f} h "

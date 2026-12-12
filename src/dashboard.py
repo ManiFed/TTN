@@ -4289,6 +4289,18 @@ def _run_imaging_block(target: Optional[dict] = None) -> None:
             # stores it. _run_centering_bg takes DEGREES. Getting that wrong
             # points the telescope fifteen times too far round the sky.
             slew_started = _tel.slew_to_coordinates(ra, dec)
+            quiet_error = getattr(_tel, "last_slew_target_error_arcmin", None)
+            center_tol = _num(centering, "tolerance_arcmin", 3.0, float)
+            if (slew_started is False and isinstance(quiet_error, (int, float))
+                    and quiet_error <= center_tol):
+                # The mount made no observable adjustment but already reports
+                # a position inside the centering tolerance. Let centering's
+                # plate solve verify the field rather than abandoning the run.
+                logger.info(
+                    "Imaging: mount did not visibly slew but reports %.2f' "
+                    "from %s (tolerance %.2f') -- verifying by plate solve",
+                    quiet_error, name, center_tol)
+                slew_started = True
             if slew_started is False:
                 try:
                     # A failed initial slew must not leave a tracking mount
