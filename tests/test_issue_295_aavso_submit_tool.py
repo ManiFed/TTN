@@ -18,6 +18,11 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from pathlib import PurePath
+
+
+def pathlib_parts(path):
+    return PurePath(path).parts
 import json
 import tempfile
 import unittest
@@ -91,7 +96,7 @@ class EndpointTest(_Base):
         self.assertEqual(body["submission"]["status"], "dry_run")
         text = body["file_text"]
         self.assertTrue(body["submission"]["file_saved"])
-        self.assertTrue(body["submission"]["audit_dir"].endswith("previews"))
+        self.assertIn("previews", pathlib_parts(body["submission"]["audit_dir"]))
         self.assertTrue(any((Path(self.cfg["aavso"]["audit_dir"]) / "previews").rglob("*.txt")))
         self.assertIn("#OBSCODE=SMZA", text)
         self.assertIn("W And", text)
@@ -427,6 +432,14 @@ class EndpointTest(_Base):
             auto.join(5)
             manual.join(5)
         self.assertEqual(out["r"].get_json()["observer_code"], "ZZZZ")
+
+
+    def test_concurrent_previews_get_their_own_directory(self):
+        self._add(_measurement())
+        a = self._post().get_json()["submission"]["audit_dir"]
+        b = self._post().get_json()["submission"]["audit_dir"]
+        self.assertNotEqual(a, b)
+        self.assertIn("previews", a)
 
     def test_recent_results_are_a_bounded_ring(self):
         ring = dash._state["photometry"]["recent_results"]

@@ -7829,8 +7829,10 @@ def api_aavso_submit():
         preview_cfg = dict(cfg)
         preview_cfg["aavso"] = dict(
             aavso_cfg, dry_run=True,
+            # One directory per request, so two concurrent previews of the same
+            # target and BJD can never return each other's file text.
             audit_dir=str(pathlib.Path(str(aavso_cfg.get("audit_dir") or "aavso_submissions"))
-                          / "previews"))
+                          / "previews" / uuid.uuid4().hex))
         sub = _aavso_submit(measurement, preview_cfg)
         return jsonify({
             "ok": sub.get("status") == "dry_run",
