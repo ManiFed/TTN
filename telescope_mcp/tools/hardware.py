@@ -40,6 +40,9 @@ def register(server, agent: AgentClient) -> None:
 
         Telescope and camera connection, safety state and reason, whether
         photometry is running, queued frame count, and commissioning progress.
+        Also the running agent's version, build, app bundle, executable path
+        and data directory, so you can tell which build is live after an
+        update. Compare version with latest_version.
         """
         return agent.get("/api/status")
 

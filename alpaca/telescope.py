@@ -25,6 +25,8 @@ _POSITION_RETRY_DELAYS_S = (0.25, 0.75)
 # Results of Telescope.park() (issue #203).
 PARK_PARKED = "parked"
 PARK_TRACKING_STOPPED = "tracking_stopped"
+_TRACKING_STOP_VERIFY_TIMEOUT_S = 5.0
+_TRACKING_STOP_READ_TIMEOUT_S = 2.0
 
 
 def is_transient_position_error(exc: BaseException) -> bool:
@@ -353,6 +355,47 @@ class Telescope:
         self._c._put("moveaxis", Axis=axis, Rate=rate)
         logger.debug("MoveAxis axis=%d rate=%.4f deg/s", axis, rate)
 
+    def _confirm_tracking_stopped(
+        self, timeout: float = _TRACKING_STOP_VERIFY_TIMEOUT_S
+    ) -> None:
+        """Poll until the mount reports an explicit Boolean tracking=false.
+
+        Polling is bounded by *timeout*: each GET is given only the time
+        left in the budget (capped at _TRACKING_STOP_READ_TIMEOUT_S), no new
+        read starts after the deadline, and a reading that arrives after the
+        deadline is not accepted. That keeps an unresponsive driver from
+        holding the dashboard's device lock or delaying a safety disconnect
+        for the HTTP client's default ten seconds per read. Requests applies
+        that timeout per socket read, so a driver that trickles its response
+        a byte at a time can still stretch the one in-flight read past the
+        budget; such a reading is then rejected as late.
+
+        A missing/null value can pass _require_value() and would be coerced
+        to False by is_tracking(), so only False itself confirms. Raises
+        TimeoutError if no confirmation arrives in time.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                value = self._c._get(
+                    "tracking",
+                    timeout=min(_TRACKING_STOP_READ_TIMEOUT_S, remaining),
+                )
+            except Exception as exc:  # noqa: BLE001 -- retried until deadline
+                logger.debug("Tracking stop check read failed: %s", exc)
+                value = None
+            if time.monotonic() > deadline:
+                break
+            if isinstance(value, bool) and value is False:
+                return
+            if not isinstance(value, bool):
+                logger.debug("Tracking stop check got non-Boolean value %r", value)
+            time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+        raise TimeoutError("Timed out waiting for: tracking stop")
+
     def park(self) -> str:
         """Park the mount, falling back to stopping tracking where unsupported.
 
@@ -362,9 +405,10 @@ class Telescope:
         here, for every caller: tracking is stopped.
 
         Returns ``"parked"`` when the mount really parked, or
-        ``"tracking_stopped"`` when Park is unsupported and tracking was
-        stopped instead. Raises if Park fails for any other reason, or if the
-        fallback itself fails.
+        ``"tracking_stopped"`` when Park is unsupported and a follow-up
+        device read confirms tracking stopped. Raises if Park fails for any
+        other reason, if the fallback itself fails, or if the mount continues
+        reporting tracking after the fallback command.
         """
         logger.info("Parking telescope…")
         try:
@@ -376,6 +420,12 @@ class Telescope:
                 "Park unsupported by this driver — stopping tracking instead"
             )
             self.set_tracking(False)
+            # Some drivers acknowledge the command before applying it, and
+            # some report a successful PUT without changing tracking at all.
+            # Do not report the fallback as successful until the device itself
+            # confirms the state change.
+            self._confirm_tracking_stopped()
+            logger.info("Tracking stop confirmed by mount")
             return PARK_TRACKING_STOPPED
         self._c.wait_for(self.is_parked, timeout=180, label="park complete")
         logger.info("Telescope parked")
