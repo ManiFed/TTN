@@ -8023,36 +8023,54 @@ _bounded_io_threads: dict = {}
 _bounded_io_lock = threading.Lock()
 
 
-def _bounded_io(key: str, fn, timeout_s: float):
-    """Run ``fn()`` on a worker thread; (result, None) or (None, reason).
+class _BoundedRead:
+    """One in-flight share read and whether a caller already gave up on it."""
 
-    A call that is still stuck from an earlier request is not started again,
-    so a dead share costs one parked thread, not one per request.
+    __slots__ = ("thread", "box", "abandoned")
+
+    def __init__(self, thread, box):
+        self.thread = thread
+        self.box = box
+        self.abandoned = False
+
+
+def _bounded_io(key: str, fn, timeout_s: float):
+    """Run fn() on a worker thread; (result, None) or (None, reason).
+
+    A read that a caller already gave up on is not started again, so a dead
+    share costs one parked thread, not one per request. A read that is merely
+    in flight for another, overlapping request is waited on (within this
+    caller's timeout_s) and its result shared, not treated as stalled.
     """
     with _bounded_io_lock:
-        prev = _bounded_io_threads.get(key)
-        if prev is not None and prev.is_alive():
-            return None, "still waiting on an earlier read"
-        box: dict = {}
+        cur = _bounded_io_threads.get(key)
+        if cur is not None and cur.thread.is_alive():
+            if cur.abandoned:
+                return None, "still waiting on an earlier read"
+        else:
+            box: dict = {}
 
-        def _run():
-            try:
-                box["result"] = fn()
-            except Exception as exc:  # pragma: no cover - reported below
-                box["error"] = exc
+            def _run():
+                try:
+                    box["result"] = fn()
+                except Exception as exc:  # pragma: no cover - reported below
+                    box["error"] = exc
 
-        t = threading.Thread(target=_run, daemon=True, name=f"bounded-io:{key[:40]}")
-        _bounded_io_threads[key] = t
-        t.start()
-    t.join(timeout_s)
-    if t.is_alive():
+            t = threading.Thread(target=_run, daemon=True,
+                                 name=f"bounded-io:{key[:40]}")
+            cur = _BoundedRead(t, box)
+            _bounded_io_threads[key] = cur
+            t.start()
+    cur.thread.join(timeout_s)
+    if cur.thread.is_alive():
+        cur.abandoned = True
         return None, f"did not answer within {timeout_s:.0f} s"
     with _bounded_io_lock:
-        if _bounded_io_threads.get(key) is t:
+        if _bounded_io_threads.get(key) is cur:
             _bounded_io_threads.pop(key, None)
-    if "error" in box:
-        return None, str(box["error"])[:200]
-    return box.get("result"), None
+    if "error" in cur.box:
+        return None, str(cur.box["error"])[:200]
+    return cur.box.get("result"), None
 
 
 def _walk_fits_root(root: str, source: str, export_dir: str) -> list:
@@ -8158,6 +8176,7 @@ def api_fits_list():
     files = []
     truncated = False
     skipped: list = []
+    share_header_why: Optional[str] = None
     for _mtime, path, date, source, stat in (
             _fits_files_on_disk(export_dir, skipped) if limit > 0 else []):
         if date_filter and date != date_filter:
@@ -8165,11 +8184,21 @@ def api_fits_list():
         header_skipped = False
         if source == "image_watcher":
             # A share that answered the listing can still stall on a read.
-            got, why = _bounded_io(
-                f"header:{os.path.dirname(path)}",
-                lambda p=path, st=stat: _fits_header_info(p, st),
-                _FITS_SHARE_TIMEOUT_S)
+            # One failed header read ends share header work for this request,
+            # so an outage costs one wait, not one per directory.
+            if share_header_why is not None:
+                got, why = None, share_header_why
+            else:
+                got, why = _bounded_io(
+                    f"header:{os.path.dirname(path)}",
+                    lambda p=path, st=stat: _fits_header_info(p, st),
+                    _FITS_SHARE_TIMEOUT_S)
             if why is not None:
+                if share_header_why is None:
+                    share_header_why = why
+                    skipped.append({"source": source,
+                                    "path": os.path.dirname(path),
+                                    "reason": "header reads stopped: " + why})
                 obj, date_obs, header_skipped = "", "", True
             else:
                 obj, date_obs = got

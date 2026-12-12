@@ -7,6 +7,9 @@ frames that failed, and node_fits_list timed out while the Seestar's network
 share hung.
 """
 
+import os
+import shutil
+import tempfile
 import threading
 import time
 import unittest
@@ -138,6 +141,78 @@ class FitsListStaysResponsiveTest(unittest.TestCase):
 
     def test_bounded_io_returns_result(self):
         self.assertEqual(dash._bounded_io("t:ok", lambda: 42, 1.0), (42, None))
+
+    def test_overlapping_request_waits_for_an_active_read(self):
+        """A read still in flight is shared, not reported as a timeout."""
+        started = threading.Event()
+        calls = []
+
+        def slow():
+            calls.append(1)
+            started.set()
+            time.sleep(0.3)
+            return "headers"
+
+        results = {}
+
+        def first():
+            results["a"] = dash._bounded_io("t:overlap", slow, 2.0)
+
+        th = threading.Thread(target=first)
+        th.start()
+        self.assertTrue(started.wait(1.0))
+        results["b"] = dash._bounded_io("t:overlap", slow, 2.0)
+        th.join()
+        self.assertEqual(results["a"], ("headers", None))
+        self.assertEqual(results["b"], ("headers", None))
+        self.assertEqual(len(calls), 1)  # one read, shared
+
+    def test_abandoned_read_is_skipped_immediately(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        _r, why = dash._bounded_io("t:dead", lambda: release.wait(30), 0.1)
+        self.assertIn("did not answer", why)
+        t0 = time.monotonic()
+        _r, why = dash._bounded_io("t:dead", lambda: 1, 2.0)
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertIn("earlier read", why)
+
+    def test_header_stall_stops_further_share_header_reads(self):
+        """One header timeout ends share header work for the request."""
+        release = threading.Event()
+        self.addCleanup(release.set)
+        base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, base, True)
+        entries = []
+        for i in range(5):
+            d = os.path.join(base, f"dir{i}")
+            os.makedirs(d)
+            f = os.path.join(d, "a.fit")
+            open(f, "wb").write(b"x")
+            st = os.stat(f)
+            entries.append((st.st_mtime + i, f, f"dir{i}", "image_watcher", st,
+                            os.path.realpath(f)))
+        reads = []
+
+        def stalled_header(path, stat):
+            reads.append(path)
+            release.wait(30)
+            return "", ""
+
+        with patch.object(dash, "_walk_fits_root", return_value=entries), \
+                patch.object(dash, "_fits_header_info",
+                             side_effect=stalled_header), \
+                patch.object(dash, "_FITS_SHARE_TIMEOUT_S", 0.3), \
+                patch.dict(dash._state["image_watcher"], {"watch_path": base}):
+            t0 = time.monotonic()
+            body = dash.app.test_client().get("/api/fits/list").get_json()
+            elapsed = time.monotonic() - t0
+        self.assertEqual(len(reads), 1)  # not one worker per directory
+        self.assertLess(elapsed, 1.0)  # one budget, not 5 x 0.3 s
+        self.assertEqual(body["count"], 5)
+        self.assertTrue(all(f.get("header_skipped") for f in body["files"]))
+        self.assertEqual(sum("header reads stopped" in s["reason"]
+                             for s in body["skipped"]), 1)
 
 
 if __name__ == "__main__":
