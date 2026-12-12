@@ -507,7 +507,8 @@ See [website/README.md](website/README.md) for details.
 ```bash
 # 1. Set AAVSO credentials in cloud/config.yaml
 #    aavso.observer_code: MXXX
-#    AAVSO_SESSION_COOKIE: ...  (recommended — see below)
+#    aavso.session_cookie: '${AAVSO_SESSION_COOKIE}'   (add this key if missing)
+#    then export AAVSO_SESSION_COOKIE=...  (recommended — see below)
 
 # 2. Verify the Extended File Format looks correct (no live POST)
 python3 scripts/manage.py check-aavso
@@ -535,7 +536,10 @@ API is read-only (`GET`/`DELETE` on `/v2/api/observations/photometry/`), so a
 submission has to go through the same authenticated upload form a person uses.
 Sign in to [WebObs 2.0](https://apps.aavso.org/v2/data/submit/photometry/) in a
 browser, copy the cookie string from the developer tools, and export it as
-`AAVSO_SESSION_COOKIE` (`sessionid=...; csrftoken=...`).
+`AAVSO_SESSION_COOKIE` (`sessionid=...; csrftoken=...`). The uploader reads the
+cookie from `aavso.session_cookie`, which expands `${AAVSO_SESSION_COOKIE}`;
+`cloud/config.production.yaml` ships that key, but `cloud/config.yaml` does not,
+so add `session_cookie: '${AAVSO_SESSION_COOKIE}'` under `aavso` there.
 
 **Where submission happens.** When `cloud.enabled` is true, the cloud owns
 AAVSO submission (one network batch under a single OBSCODE) and the node only
