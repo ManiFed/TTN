@@ -55,7 +55,7 @@ class FakeRun:
         raise AssertionError(cmd)
 
 
-class UpdaterTest(unittest.TestCase):
+class _UpdaterBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
@@ -100,6 +100,9 @@ class UpdaterTest(unittest.TestCase):
                           side_effect=lambda n, **k: self.events.append((n, k))):
             return upd.check_and_install()
 
+
+
+class UpdaterTest(_UpdaterBase):
     def test_installs_newer_release_and_restarts(self):
         self.assertEqual(self.run_check(self.updater()), "installed")
         self.assertEqual(self.installed(), "1.3.0")
@@ -160,6 +163,86 @@ class UpdaterTest(unittest.TestCase):
         # And it does not try that version again.
         back = self.updater(current="1.2.0")
         self.assertEqual(self.run_check(back), "skipped_bad_version")
+
+
+class BundleSafetyTest(_UpdaterBase):
+    """Issue #256: a failed update must never leave the app unlaunchable,
+    and a missing app must be reported loudly, not only as an event."""
+
+    def names(self):
+        return [n for n, _k in self.events]
+
+    def test_missing_app_is_reported_and_no_update_is_attempted(self):
+        import shutil
+        shutil.rmtree(self.app)
+        downloads = []
+        upd = self.updater(current="1.2.0")
+        upd._download = lambda url, dest: downloads.append(url)
+        self.assertEqual(self.run_check(upd), "app_missing")
+        self.assertEqual(downloads, [])
+        self.assertIn("app_bundle_broken", self.names())
+        broken = dict(self.events)["app_bundle_broken"]
+        self.assertEqual(broken["severity"], "critical")
+        self.assertIn("missing", upd.status()["problem"])
+
+    def test_missing_executable_is_reported_once(self):
+        (self.app / "Contents" / "MacOS" / "TelescopeNetNode").unlink()
+        upd = self.updater()
+        self.run_check(upd)
+        self.run_check(upd)
+        self.assertEqual(self.names().count("app_bundle_broken"), 1)
+        self.assertIn("no executable", upd.problem)
+
+    def test_unwritable_app_fails_before_touching_anything(self):
+        with patch.object(self_update.os, "access", return_value=False):
+            self.assertEqual(self.run_check(self.updater()), "failed")
+        self.assertEqual(self.installed(), "1.2.0")
+        self.assertFalse((self.app / ".update-staging").exists())
+        self.assertEqual(self.events[-1][1]["detail"]["stage"], "preflight")
+
+    def test_failed_swap_keeps_the_installed_app(self):
+        real = Path.rename
+
+        def rename(path, target):
+            if ".update-staging" in str(path):
+                raise OSError("disk full")
+            return real(path, target)
+
+        with patch.object(Path, "rename", rename):
+            self.assertEqual(self.run_check(self.updater()), "failed")
+        self.assertEqual(self.installed(), "1.2.0")
+        self.assertTrue((self.app / "Contents" / "MacOS" / "TelescopeNetNode").is_file())
+        self.assertNotIn("app_bundle_broken", self.names())
+
+    def test_update_that_breaks_the_app_is_reported(self):
+        upd = self.updater()
+        real_download = upd._download
+
+        def download(url, dest):
+            real_download(url, dest)
+            (self.app / "Contents" / "MacOS" / "TelescopeNetNode").unlink()
+
+        upd._download = download
+        with patch.object(upd, "_verify", side_effect=ValueError("bad build")):
+            self.assertEqual(self.run_check(upd), "failed")
+        self.assertIn("app_bundle_broken", self.names())
+
+    def test_failed_rollback_restore_keeps_contents(self):
+        self.run_check(self.updater())
+        crashing = self.updater(current="1.3.0")
+        real = Path.rename
+
+        def rename(path, target):
+            if path.name == "Contents.previous":
+                raise OSError("busy")
+            return real(path, target)
+
+        with patch.object(Path, "rename", rename), \
+                patch.object(self_update.telemetry, "event"):
+            with self.assertRaises(OSError):
+                crashing.rollback({"from": "1.2.0", "to": "1.3.0"}, reason="test")
+        self.assertTrue((self.app / "Contents").is_dir())
+        self.assertEqual(self.installed(), "1.3.0")
 
 
 class VersionTest(unittest.TestCase):

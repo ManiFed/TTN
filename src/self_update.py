@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import shutil
 import subprocess
 import threading
@@ -47,6 +48,10 @@ MAX_DOWNLOAD_BYTES = 600 * 1024 * 1024
 
 PENDING_FILE = "update_pending.json"
 SKIP_FILE = "update_skip.json"
+
+
+class BundleUnavailable(RuntimeError):
+    """The installed app cannot be updated in place; nothing was changed."""
 
 
 def _sha256(path: Path) -> str:
@@ -98,6 +103,8 @@ class SelfUpdater:
         self._download = download
         self._stop = threading.Event()
         self._started_mono = time.monotonic()
+        #: Why the installed app is not launchable, once noticed (#256).
+        self.problem: Optional[str] = None
 
     # ── markers ────────────────────────────────────────────────────────────
 
@@ -163,7 +170,12 @@ class SelfUpdater:
         failed = self.app / "Contents.failed"
         shutil.rmtree(failed, ignore_errors=True)
         (self.app / "Contents").rename(failed)
-        previous.rename(self.app / "Contents")
+        try:
+            previous.rename(self.app / "Contents")
+        except OSError:
+            # Never leave the bundle without Contents (#256).
+            failed.rename(self.app / "Contents")
+            raise
         shutil.rmtree(failed, ignore_errors=True)
         self._clear(PENDING_FILE)
         self._write(SKIP_FILE, {"version": pending.get("to")})
@@ -175,9 +187,58 @@ class SelfUpdater:
 
     # ── checking and installing ────────────────────────────────────────────
 
+    # ── installed bundle health (#256) ─────────────────────────────────────
+
+    def bundle_problem(self) -> Optional[str]:
+        """Why the installed app could not be launched again, or None.
+
+        The Claude MCP configs start the node from this bundle's executable,
+        so a bundle without one leaves the member with no telescope control
+        after the next restart, even though this process keeps running.
+        """
+        if self.app is None:
+            return None
+        if not self.app.is_dir():
+            return f"the installed app is missing: {self.app} does not exist"
+        exe = self.app / "Contents" / "MacOS" / self.app.stem
+        if not exe.is_file():
+            return (f"the installed app at {self.app} has no executable "
+                    f"(Contents/MacOS/{self.app.stem})")
+        return None
+
+    def check_bundle(self) -> Optional[str]:
+        """Report, once per problem, when the installed app is not launchable."""
+        problem = self.bundle_problem()
+        if problem and problem != self.problem:
+            logger.error("Installed app is broken: %s", problem)
+            telemetry.event("app_bundle_broken", severity="critical",
+                            detail={"app": str(self.app), "running": self.current,
+                                    "problem": problem,
+                                    "fix": "reinstall TelescopeNetNode; the Claude "
+                                           "MCP starts the node from this path"})
+        self.problem = problem
+        return problem
+
+    def status(self) -> dict:
+        return {"running": self.current,
+                "app": str(self.app) if self.app else None,
+                "problem": self.problem}
+
+    def _preflight(self) -> None:
+        """Refuse to start an update that cannot finish; change nothing."""
+        problem = self.bundle_problem()
+        if problem:
+            raise BundleUnavailable(problem)
+        if not os.access(self.app, os.W_OK):
+            raise BundleUnavailable(
+                f"cannot write to {self.app} (installed by an administrator?); "
+                "install the update with the installer instead")
+
     def check_and_install(self) -> str:
         if self.app is None or app_version.parse(self.current) is None:
             return "dev"
+        if self.check_bundle():
+            return "app_missing"
         if not self._enabled():
             return "disabled"
         if self._read(PENDING_FILE):
@@ -198,14 +259,19 @@ class SelfUpdater:
             self._install(url, expected, latest)
         except Exception as exc:
             logger.warning("Self-update to %s failed: %s", latest, exc)
+            stage = "preflight" if isinstance(exc, BundleUnavailable) else "install"
             telemetry.event("update_failed", severity="error",
                             detail={"to": latest, "from": self.current,
-                                    "stage": "install", "error": str(exc)[:300]})
+                                    "stage": stage, "error": str(exc)[:300]})
+            # A failed update must never pass quietly if it left the app
+            # unlaunchable (#256).
+            self.check_bundle()
             return "failed"
         return "installed"
 
     def _install(self, url: str, expected_sha: str, version: str) -> None:
         # Staged inside the bundle so the final swap is a same-directory rename.
+        self._preflight()
         staging = self.app / ".update-staging"
         shutil.rmtree(staging, ignore_errors=True)
         staging.mkdir()
@@ -262,8 +328,12 @@ class SelfUpdater:
         contents.rename(previous)
         try:
             (new_app / "Contents").rename(contents)
-        except OSError:
-            previous.rename(contents)
+        except OSError as exc:
+            try:
+                previous.rename(contents)
+            except OSError as restore_exc:
+                raise OSError(f"{exc}; restoring the previous version also "
+                              f"failed: {restore_exc}") from exc
             raise
 
     # ── background loop ────────────────────────────────────────────────────
@@ -286,6 +356,7 @@ class SelfUpdater:
             return
         while not self._stop.is_set():
             try:
+                self.check_bundle()
                 outcome = self.check_and_install()
                 logger.info("Self-update check: %s", outcome)
             except Exception as exc:
