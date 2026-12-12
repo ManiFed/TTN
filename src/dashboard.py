@@ -6678,6 +6678,28 @@ def api_move_axis():
         return jsonify({"error": "Move-axis command failed"}), 500
 
 
+_DEFAULT_MAX_EXPOSURE_S = 30.0
+
+
+def _configured_max_exposure_s() -> float:
+    """Per-sub exposure cap from ``photometry.max_exposure_s`` (issue #296).
+
+    ``_load_config()`` already fills an unset value from the telescope
+    catalog, so the 30 s default only applies when the model is unknown.
+    A non-numeric, non-finite or non-positive value falls back to the
+    default rather than disabling the cap.
+    """
+    try:
+        raw = (_load_config().get("photometry") or {}).get(
+            "max_exposure_s", _DEFAULT_MAX_EXPOSURE_S)
+        limit = float(raw)
+    except Exception:
+        return _DEFAULT_MAX_EXPOSURE_S
+    if not math.isfinite(limit) or limit <= 0:
+        return _DEFAULT_MAX_EXPOSURE_S
+    return limit
+
+
 @app.route("/api/camera/expose", methods=["POST"])
 def api_expose():
     if _cam is None:
@@ -6704,6 +6726,21 @@ def api_expose():
         return jsonify({"error": "count must be >= 1"}), 400
     if count > 50:
         return jsonify({"error": "count must be <= 50"}), 400
+
+    # Enforce the configured sub-frame cap: node_expose took a 60 s frame on
+    # a node configured with max_exposure_s: 30 (issue #296).  Reject before
+    # reserving the capture latch so nothing is started.
+    max_exposure_s = _configured_max_exposure_s()
+    if not math.isfinite(duration) or duration > max_exposure_s:
+        return jsonify({
+            "ok": False,
+            "error": (f"Requested exposure {duration:g} s exceeds "
+                       f"max_exposure_s {max_exposure_s:g} s; request "
+                       f"{max_exposure_s:g} s or less"),
+            "code": "exposure_exceeds_max",
+            "requested_exposure_s": duration if math.isfinite(duration) else None,
+            "max_exposure_s": max_exposure_s,
+        }), 400
 
     # Fail-fast budget: exposure + modest readout, not the camera's 120 s
     # default which left MCP callers watching exposing:true for minutes with
