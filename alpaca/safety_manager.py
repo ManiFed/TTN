@@ -178,7 +178,8 @@ class SafetyManager:
         self._park_condition = threading.Condition(self._lock)
         self._park_in_flight_count = 0
         self._park_owner_threads: set = set()  # idents running _emergency_park
-        self._park_refresh_pending = False
+        self._exit_after_park = False  # a nested signal deferred to the park
+        self._park_refresh_pending = None
         self._stop_event     = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -442,7 +443,17 @@ class SafetyManager:
                 "SafetyManager: cannot install signal handlers (not main thread)"
             )
 
+    def _signal_interrupts_own_park(self) -> bool:
+        """True when this signal arrived on a thread mid-way through its own
+        emergency park; the interrupted handler must finish park+disconnect."""
+        with self._lock:
+            return threading.get_ident() in self._park_owner_threads
+
     def _handle_sigint(self, signum, frame) -> None:
+        if self._signal_interrupts_own_park():
+            logger.warning("SafetyManager: SIGINT during park — finishing the park first")
+            self._exit_after_park = True
+            return
         logger.warning("SafetyManager: SIGINT received — parking before exit")
         self._emergency_park("SIGINT (Ctrl+C)", wait_if_inflight=True)
         orig = self._orig_sigint
@@ -452,6 +463,11 @@ class SafetyManager:
             signal.default_int_handler(signum, frame)
 
     def _handle_sigterm(self, signum, frame) -> None:
+        if self._signal_interrupts_own_park():
+            # Returning resumes the interrupted park; its own handler exits.
+            logger.warning("SafetyManager: SIGTERM during park — finishing the park first")
+            self._exit_after_park = True
+            return
         logger.warning("SafetyManager: SIGTERM received — parking before exit")
         self._emergency_park("SIGTERM", wait_if_inflight=True)
         sys.exit(0)
@@ -662,12 +678,14 @@ class SafetyManager:
         with self._lock:
             tel = self._tel
             generation = self._park_generation
-            if (tel is None or self._park_refresh_pending
+            if (tel is None or self._park_refresh_pending is tel
                     or self._park_in_flight_count > 0):
                 # A read started during a park could sample a pre-park False
                 # and commit after the park confirms; skip it.
                 return None
-            self._park_refresh_pending = True
+            # Scoped to this attachment: an old telescope's pending read must
+            # not block a refresh for its replacement.
+            self._park_refresh_pending = tel
 
         def refresh() -> None:
             try:
@@ -685,7 +703,8 @@ class SafetyManager:
                         self._parked = parked
             finally:
                 with self._lock:
-                    self._park_refresh_pending = False
+                    if self._park_refresh_pending is tel:
+                        self._park_refresh_pending = None
 
         try:
             threading.Thread(
@@ -693,7 +712,8 @@ class SafetyManager:
             ).start()
         except Exception as exc:
             with self._lock:
-                self._park_refresh_pending = False
+                if self._park_refresh_pending is tel:
+                    self._park_refresh_pending = None
             logger.debug("SafetyManager: could not start atpark refresh: %s", exc)
         return None
 
@@ -767,6 +787,12 @@ class SafetyManager:
         """Public entry for external triggers (e.g. prolonged cloud disconnect)."""
         self._emergency_park(reason)
 
+    @staticmethod
+    def _is_auto_clearing_reason(reason: str) -> bool:
+        """Stops the manager clears on its own when the condition passes."""
+        return bool(reason) and (is_twilight_stop_reason(reason)
+                                 or reason.startswith("telescope unreachable"))
+
     def _emergency_park(self, reason: str, *, wait_if_inflight: bool = False) -> None:
         """Mark the system unsafe and park once for the current safety episode.
 
@@ -782,8 +808,17 @@ class SafetyManager:
                 # a non-solar stop that darkness can never clear, and the
                 # dashboard's error would not follow the change.
                 self._safe = False
+                upgraded = False
                 if not self._reason:
                     self._reason = reason
+                elif (self._is_auto_clearing_reason(self._reason)
+                      and not self._is_auto_clearing_reason(reason)):
+                    # A stop that clears by itself (twilight, or a mount that
+                    # comes back) must not swallow an independent stop such
+                    # as a cloud timeout: the dashboard does not retry that
+                    # during the same outage.
+                    self._reason = reason
+                    upgraded = True
                 in_flight = self._park_in_flight_count > 0
                 owns_park = threading.get_ident() in self._park_owner_threads
                 tel = self._tel
@@ -792,13 +827,21 @@ class SafetyManager:
                 self._park_latched = True
                 self._park_generation += 1
                 generation = self._park_generation
-                self._parked = False
+                # Keep the last mount observation; the park outcome or the
+                # next atpark read updates it.
                 self._safe = False
                 self._reason = reason
                 tel = self._tel
                 self._park_in_flight_count += 1
                 self._park_owner_threads.add(threading.get_ident())
                 in_flight = True
+
+        if already_latched and upgraded and self._on_unsafe:
+            # Let the dashboard publish the stronger reason; no second park.
+            try:
+                self._on_unsafe()
+            except Exception as exc:
+                logger.warning("SafetyManager: on_unsafe callback raised: %s", exc)
 
         if already_latched:
             # A nested signal on the thread that already owns the park (it
@@ -863,3 +906,9 @@ class SafetyManager:
                 self._park_in_flight_count = max(0, self._park_in_flight_count - 1)
                 self._park_owner_threads.discard(threading.get_ident())
                 self._park_condition.notify_all()
+        if (self._exit_after_park
+                and threading.current_thread() is threading.main_thread()):
+            # A shutdown signal arrived during this park and deferred to it.
+            self._exit_after_park = False
+            logger.warning("SafetyManager: park finished — exiting for deferred signal")
+            sys.exit(0)
