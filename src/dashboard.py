@@ -3863,8 +3863,12 @@ def _commanded_slew_start_record() -> tuple:
             goto = (float(last["ra"]), float(last["dec"]), ts)
         except (TypeError, ValueError):
             goto = None
-    if unverified or not fresh or sky_ra is None or sky_dec is None:
-        return None, None, unverified and fresh, goto
+    if unverified:
+        # An unverified centering goto never gives the stack sky coordinates,
+        # however old the record is: centering was never confirmed (#260).
+        return None, None, True, goto
+    if not fresh or sky_ra is None or sky_dec is None:
+        return None, None, False, goto
     try:
         return float(sky_ra), float(sky_dec), False, goto
     except (TypeError, ValueError):
@@ -3901,7 +3905,8 @@ def _commanded_slew_snapshot() -> Optional[tuple]:
 
 def _stack_left_target(start_goto: Optional[tuple],
                        ref_ra_h: Optional[float],
-                       ref_dec: Optional[float]) -> Optional[str]:
+                       ref_dec: Optional[float],
+                       settled: Optional[dict] = None) -> Optional[str]:
     """Why the stack's field is no longer the one it started on, or None.
 
     Issue #260: a cloud interrupt slewed to TOI-4137 b in the middle of an
@@ -3911,6 +3916,8 @@ def _stack_left_target(start_goto: Optional[tuple],
     reading moves more than the pointing tolerance from where it was at the
     stack's first frame (``ref_ra_h``/``ref_dec``). ``start_goto`` is the
     commanded goto that was current when the stack started, if any.
+    ``settled`` (kept by the caller across checks) records a same-field nudge
+    that has already finished, so a later slew is not mistaken for it.
     """
     now = _commanded_slew_snapshot()
     nudged = False
@@ -3926,6 +3933,9 @@ def _stack_left_target(start_goto: Optional[tuple],
             return (f"a goto to RA {now[0]:.4f} h Dec {now[1]:+.4f}\u00b0 was "
                     f"sent during the stack")
         nudged = True
+        if settled is not None and settled.get("ts") == now[2]:
+            # This nudge already settled; motion now is something else.
+            nudged = False
     if _tel is None:
         return None
     try:
@@ -3945,7 +3955,12 @@ def _stack_left_target(start_goto: Optional[tuple],
             latest = _commanded_slew_snapshot()
             if latest is not None and latest[2] != now[2]:
                 # Another goto arrived while waiting: judge it afresh.
-                return _stack_left_target(start_goto, ref_ra_h, ref_dec)
+                return _stack_left_target(start_goto, ref_ra_h, ref_dec,
+                                          settled)
+    if nudged and not slewing and settled is not None:
+        # The nudge has finished (ALPACA reports Slewing from the moment an
+        # async goto returns), so any later motion is not this nudge.
+        settled["ts"] = now[2]
     if slewing:
         return "the mount started slewing"
     if ref_ra_h is None or ref_dec is None:
@@ -4002,6 +4017,8 @@ def _run_stacking_bg(
         _commanded_slew_start_record()
     stacker.sky_ra_h, stacker.sky_dec = stack_ra_h, stack_dec
     stacker.field_unverified = field_unverified
+    # A same-field nudge that has finished, so a later slew is not taken for it.
+    nudge_settled: dict = {}
     stacker.target_name = target_name
     # The mount's own position at the first frame is the reference for "did
     # the mount leave?", alongside the goto current when the stack started.
@@ -4093,14 +4110,16 @@ def _run_stacking_bg(
                                 _stack_state["field_ra_h"] = ref_ra_h
                                 _stack_state["field_dec"] = ref_dec
                     if left is None:
-                        left = _stack_left_target(start_goto, ref_ra_h, ref_dec)
+                        left = _stack_left_target(start_goto, ref_ra_h, ref_dec,
+                                                  nudge_settled)
                     if left is None:
                         _cam.expose(exposure_s, readout_timeout=60.0,
                                     cancel_check=_cancelled)
                         img = _cam.image_array()
                         # A frame exposed while the mount moved away is not
                         # of this field: drop it rather than stack it.
-                        left = _stack_left_target(start_goto, ref_ra_h, ref_dec)
+                        left = _stack_left_target(start_goto, ref_ra_h, ref_dec,
+                                                  nudge_settled)
                 finally:
                     _device_lock.release()
             except ExposureCancelled:

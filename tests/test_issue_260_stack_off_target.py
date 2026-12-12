@@ -269,6 +269,43 @@ class StackOffTargetTest(unittest.TestCase):
         self.assertIsNone(st["left_target"])
 
 
+    def test_old_unverified_centering_goto_still_gives_no_coordinates(self):
+        with dash._state_lock:
+            dash._state["last_commanded_slew"] = {
+                "ra": SS_CYG[0] + 0.01, "dec": SS_CYG[1], "sky_ra": SS_CYG[0],
+                "sky_dec": SS_CYG[1], "unverified": True,
+                "ts": time.time() - dash._COMMANDED_SLEW_MAX_AGE_S - 60}
+        with patch.object(dash, "_cam", self._cam()), \
+                patch.object(dash, "_tel", _Mount(*SS_CYG)):
+            dash._run_stacking_bg(2, 0.01, 1, export_science=False,
+                                  target_name="SS Cyg")
+        st = dict(dash._stack_state)
+        self.assertEqual(st["frames_stacked"], 2)
+        self.assertIsNone(st["field_ra_h"])
+        self.assertIsNone(st["field_dec"])
+
+    def test_slew_after_a_settled_nudge_stops_the_stack(self):
+        mount = _Mount(*SS_CYG)
+
+        def on_expose(n):
+            if n == 2:
+                # A same-field nudge that has already settled by the next check.
+                _record_goto(SS_CYG[0] + 0.001, SS_CYG[1] + 0.05)
+            if n == 3:
+                # Later, an unrelated slew with no new goto (handset, driver).
+                mount.slewing = True
+
+        with patch.object(dash, "_cam", self._cam(on_expose)), \
+                patch.object(dash, "_tel", mount), \
+                patch.object(dash.time, "sleep"):
+            dash._run_stacking_bg(6, 0.01, 1, export_science=False,
+                                  target_name="SS Cyg")
+        st = dict(dash._stack_state)
+        # Frame 3 was exposed while the mount moved, so it is dropped.
+        self.assertEqual(st["frames_stacked"], 2)
+        self.assertIn("slewing", st["left_target"] or "")
+
+
 class ExportUsesStackFieldTest(unittest.TestCase):
     def test_export_gives_no_coordinates_for_an_unverified_field(self):
         written = {}
