@@ -7106,7 +7106,9 @@ def _set_expose_phase(req_id: str, phase: str, **extra) -> None:
             return
         last["phase"] = phase
         last["phase_since"] = now
-        started = last.get("started_ts") or now
+        started = last.get("started_ts")
+        if not isinstance(started, (int, float)):
+            started = now
         last["elapsed_s"] = round(now - started, 1)
         last.update(extra)
 

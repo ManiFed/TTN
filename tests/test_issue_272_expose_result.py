@@ -10,6 +10,7 @@ allows for readout, and node_exposure_result collects a pending one.
 
 import inspect
 import json
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -177,7 +178,8 @@ class NodePhaseTest(unittest.TestCase):
         with dash._state_lock:
             prev = dash._state["camera"].get("last_exposure")
             dash._state["camera"]["last_exposure"] = {
-                "request_id": "r1", "done": False, "started_ts": 0.0}
+                "request_id": "r1", "done": False,
+                "started_ts": time.time() - 5.0}
         try:
             dash._set_expose_phase("r1", "downloading")
             dash._set_expose_phase("other", "exposing")
