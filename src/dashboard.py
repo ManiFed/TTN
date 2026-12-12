@@ -28,7 +28,7 @@ import threading
 import time
 import uuid
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
 import yaml
@@ -3069,6 +3069,124 @@ def _cloud_disconnect_tick() -> None:
 _manual_plan_start = threading.local()
 
 
+# ── Schedule abort latch (issue #259) ─────────────────────────────────────────
+# ``node_schedule_abort`` used to cancel only the run in progress: 17 minutes
+# later a cloud interrupt batch (13 items, TOI-4137 b first) started a new
+# runner and slewed the mount off a directed SS Cyg stack. An abort now holds
+# every unattended start (cloud plans and interrupts) until an operator starts
+# a schedule again (node_schedule_run / resync), re-arms after a stand-down,
+# tonight is accepted afresh, or the next local noon, whichever comes first.
+_sched_abort_lock = threading.Lock()
+_sched_abort_until: Optional[float] = None
+_sched_abort_reason = ""
+
+
+def _next_local_noon(now: Optional[float] = None) -> float:
+    """Epoch seconds of the next 12:00 local time after *now*."""
+    base = datetime.fromtimestamp(time.time() if now is None else now).astimezone()
+    noon = base.replace(hour=12, minute=0, second=0, microsecond=0)
+    if noon <= base:
+        noon = noon + timedelta(days=1)
+    return noon.timestamp()
+
+
+def _set_sched_abort_latch(reason: str = "schedule aborted") -> None:
+    global _sched_abort_until, _sched_abort_reason
+    with _sched_abort_lock:
+        _sched_abort_until = _next_local_noon()
+        _sched_abort_reason = (reason or "schedule aborted")[:200]
+    # Interrupts already waiting would otherwise run the moment the
+    # dispatcher wakes.
+    dropped = 0
+    while True:
+        try:
+            _interrupt_queue.get_nowait()
+            dropped += 1
+        except queue.Empty:
+            break
+    logger.warning("Schedule abort latch ARMED (%s) — cloud plans and "
+                   "interrupts will not start until a schedule is run again "
+                   "(dropped %d queued interrupt(s))", _sched_abort_reason, dropped)
+    _telemetry.event("schedule_abort_latched", severity="info",
+                     detail={"reason": _sched_abort_reason,
+                             "interrupts_dropped": dropped})
+
+
+def _clear_sched_abort_latch(reason: str = "re-armed") -> None:
+    global _sched_abort_until, _sched_abort_reason
+    with _sched_abort_lock:
+        was = _sched_abort_until is not None
+        _sched_abort_until = None
+        _sched_abort_reason = ""
+    if was:
+        logger.info("Schedule abort latch CLEARED (%s)", reason)
+
+
+def _sched_abort_latched() -> bool:
+    global _sched_abort_until, _sched_abort_reason
+    with _sched_abort_lock:
+        if _sched_abort_until is None:
+            return False
+        if time.time() >= _sched_abort_until:
+            _sched_abort_until = None
+            _sched_abort_reason = ""
+            return False
+        return True
+
+
+def _unattended_start_block_reason(source: str) -> Optional[str]:
+    """Why an unattended cloud plan or interrupt must not take the mount now.
+
+    None means it may start. Checked on arrival and again just before a
+    queued interrupt runs (issue #259).
+    """
+    if _sched_abort_latched():
+        return "the schedule was aborted; run it again to resume"
+    if not _tonight_allows_observing():
+        return (_tonight_intent().get("reason")
+                or _tonight_intent().get("status")
+                or "tonight intent says stop")
+    if source == "interrupt":
+        try:
+            auto_run = bool(_load_config().get("cloud", {}).get("auto_run_plans", True))
+        except Exception:
+            auto_run = True
+        if not auto_run:
+            return "cloud.auto_run_plans is off"
+    return None
+
+
+def _directed_work_holder() -> Optional[str]:
+    """What is driving the scope that an unattended interrupt must not take.
+
+    A named client holding the control lock, or a capture, stack, centering
+    run or autofocus in progress (issue #259: the interrupt runner slewed
+    away from a running SS Cyg stack).
+    """
+    try:
+        holder = _control_lock.holder()
+    except Exception:
+        holder = None
+    if holder:
+        return f"control lock held by {holder}"
+    with _sched_lock:
+        sched_running = bool(_sched_state.get("running"))
+    # While a schedule runs, the camera's exposure is the schedule's own; the
+    # dispatcher already waits for it to finish.
+    if not sched_running and _science_capture_active():
+        return "a science capture"
+    with _stack_lock:
+        if _stack_state.get("running"):
+            return "a live stack"
+    with _center_lock:
+        if _center_state.get("running"):
+            return "auto-centering"
+    with _focus_lock:
+        if _focus_state.get("running"):
+            return "autofocus"
+    return None
+
+
 def _on_cloud_plan(items: list, contingencies: Optional[dict] = None) -> None:
     """A new observation plan arrived from the cloud.  Validate it with the
     same gate as /api/schedule/run; execute it only when auto_run_plans is on
@@ -3134,6 +3252,21 @@ def _on_cloud_plan(items: list, contingencies: Optional[dict] = None) -> None:
         return
     cfg = _load_config()
     manual_start = bool(getattr(_manual_plan_start, "active", False))
+    if manual_start:
+        _clear_sched_abort_latch("schedule started by an operator")
+    elif _sched_abort_latched():
+        logger.warning("Cloud plan received (%d items) — the schedule was aborted "
+                       "(%s); not starting it until a schedule is run again",
+                       len(valid), _sched_abort_reason)
+        if _cloud is not None:
+            _cloud.status["plan_pending_review"] = True
+            try:
+                _cloud.rearm_plan_delivery()
+            except Exception:
+                _cloud._last_plan_id = None
+        _telemetry.event("plan_deferred_aborted", severity="info",
+                         detail={"items": len(valid)})
+        return
     if (not manual_start
             and not cfg.get("cloud", {}).get("auto_run_plans", True)):
         logger.warning("Cloud plan received (%d items) — auto_run_plans is off, "
@@ -3237,16 +3370,67 @@ def _on_cloud_interrupt(item: dict) -> None:
         return
     sched_item = valid[0]
 
+    blocked = _unattended_start_block_reason("interrupt")
+    if blocked:
+        logger.warning("Interrupt %s not queued — %s", name, blocked)
+        _telemetry.event("interrupt_dropped", severity="info", target=name,
+                         detail={"reason": str(blocked)[:200]})
+        return
+
     logger.warning("Interrupt queued: %s (%.1fs × %d, time_critical=%s)",
                    name, exp_dur, exp_count, time_critical)
     _work_starved.clear()   # new work arrived — no longer starved
     _interrupt_queue.put_nowait(sched_item)
 
     if time_critical:
+        holder = _directed_work_holder()
+        if holder:
+            # Never pre-empt directed work (issue #259); the dispatcher waits.
+            logger.warning("Interrupt %s waits — %s is driving the scope",
+                           name, holder)
+            return
         with _sched_lock:
             if _sched_state["running"]:
                 logger.warning("Pre-empting running schedule for %s", name)
                 _sched_state["cancelled"] = True
+
+
+_INTERRUPT_WAIT_POLL_S = 1.0
+
+
+def _dispatch_interrupt_batch(items: list) -> bool:
+    """Run one batch of queued interrupts once nothing else drives the scope.
+
+    Returns True when the batch ran. Issue #259: the batch is dropped if the
+    schedule was aborted, tonight stood down or ``cloud.auto_run_plans`` is
+    off, checked on arrival and again after every wait, and it never starts
+    while a schedule, a directed capture, a stack, centering, autofocus or a
+    control-lock holder has the scope.
+    """
+    waiting_on = None
+    while True:
+        blocked = _unattended_start_block_reason("interrupt")
+        if blocked:
+            logger.info("Interrupt dispatcher: dropping %d item(s) — %s",
+                        len(items), blocked)
+            _telemetry.event("interrupt_dropped", severity="info",
+                             detail={"items": len(items),
+                                     "reason": str(blocked)[:200]})
+            return False
+        with _sched_lock:
+            busy = "a running schedule" if _sched_state["running"] else None
+        busy = busy or _directed_work_holder()
+        if not busy:
+            break
+        if busy != waiting_on:
+            logger.info("Interrupt dispatcher: %d item(s) waiting — %s",
+                        len(items), busy)
+            waiting_on = busy
+        time.sleep(_INTERRUPT_WAIT_POLL_S)
+
+    logger.info("Interrupt dispatcher: running %d interrupt observation(s)", len(items))
+    _run_schedule_bg(items, source="interrupt", wait_for_dark=True)
+    return True
 
 
 def _interrupt_dispatcher_loop() -> None:
@@ -3259,27 +3443,10 @@ def _interrupt_dispatcher_loop() -> None:
                 items.append(_interrupt_queue.get_nowait())
             except queue.Empty:
                 break
-
-        if not _tonight_allows_observing():
-            reason = (_tonight_intent().get("reason")
-                      or _tonight_intent().get("status")
-                      or "tonight intent says stop")
-            logger.info("Interrupt dispatcher: dropping %d item(s) — stood down (%s)",
-                        len(items), reason)
-            _telemetry.event("interrupt_dropped_stood_down", severity="info",
-                             detail={"items": len(items),
-                                     "reason": str(reason)[:200]})
-            continue
-
-        # Wait for any running schedule to finish before starting ours.
-        while True:
-            with _sched_lock:
-                if not _sched_state["running"]:
-                    break
-            time.sleep(1)
-
-        logger.info("Interrupt dispatcher: running %d interrupt observation(s)", len(items))
-        _run_schedule_bg(items, source="interrupt", wait_for_dark=True)
+        try:
+            _dispatch_interrupt_batch(items)
+        except Exception:
+            logger.exception("Interrupt dispatcher: batch failed")
 
 
 # ── Safety manager ─────────────────────────────────────────────────────────────
@@ -4633,6 +4800,8 @@ def _on_cloud_tonight(intent: dict) -> None:
 
     if intent.get("observing"):
         _clear_stand_down_latch(reason=f"tonight observing ({intent.get('status', '')})")
+        # A fresh accept is an explicit go for tonight (issue #259).
+        _clear_sched_abort_latch(f"tonight observing ({intent.get('status', '')})")
         logger.info("Tonight: observing (%s)", intent.get("status", ""))
         return
 
@@ -10290,6 +10459,7 @@ def api_standdown_rearm():
     """Clear the local stand-down latch so observing can resume (issue #135)."""
     data = request.get_json(force=True) or {}
     _clear_stand_down_latch(reason=str(data.get("reason") or "re-arm")[:200])
+    _clear_sched_abort_latch("stand-down re-armed")
     enable_auto = data.get("enable_auto_run")
     if enable_auto is not None:
         try:
@@ -10356,6 +10526,7 @@ def api_schedule_run():
     if err is not None:
         return jsonify({"error": err}), 400
 
+    _clear_sched_abort_latch("schedule run by an operator")
     threading.Thread(
         target=_run_schedule_bg, args=(valid,),
         daemon=True, name="sched-runner",
@@ -10461,16 +10632,40 @@ def api_schedule_status():
         ]
         if blocking:
             snapshot["blocked_by"] = blocking
+    # Issue #259: say whether unattended plans/interrupts are being held.
+    snapshot["abort_latched"] = _sched_abort_latched()
+    if snapshot["abort_latched"]:
+        with _sched_abort_lock:
+            until = _sched_abort_until
+        snapshot["abort_held_until"] = (
+            datetime.fromtimestamp(until, timezone.utc).isoformat() if until else None)
+    snapshot["interrupts_queued"] = _interrupt_queue.qsize()
     return jsonify(snapshot)
 
 
 @app.route("/api/schedule/abort", methods=["DELETE"])
 def api_schedule_abort():
     with _sched_lock:
-        if _sched_state["running"]:
+        was_running = bool(_sched_state["running"])
+        if was_running:
             _sched_state["cancelled"] = True
     logger.info("Schedule abort requested")
-    return jsonify({"ok": True})
+    # Issue #259: keep it aborted. Without this a cloud interrupt batch
+    # restarted the runner 17 minutes later and took the mount mid-stack.
+    _set_sched_abort_latch("schedule aborted")
+    with _sched_abort_lock:
+        until = _sched_abort_until
+    return jsonify({
+        "ok": True,
+        "schedule_was_running": was_running,
+        "held_until": (datetime.fromtimestamp(until, timezone.utc).isoformat()
+                       if until else None),
+        "message": ("Schedule aborted. Cloud plans and interrupts will not "
+                    "start again until you run the schedule "
+                    "(node_schedule_run or node_schedule_resync), re-arm after "
+                    "a stand-down, or accept tonight again; the hold ends by "
+                    "itself at local noon."),
+    })
 
 
 @app.route("/api/history", methods=["GET"])

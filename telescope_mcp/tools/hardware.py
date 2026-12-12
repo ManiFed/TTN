@@ -642,10 +642,20 @@ def register(server, agent: AgentClient) -> None:
 
     @server.tool()
     def node_schedule_status() -> dict:
-        """Progress through tonight's schedule."""
+        """Progress through tonight's schedule.
+
+        ``abort_latched`` is true while an abort holds unattended plans and
+        interrupts; ``interrupts_queued`` counts interrupts waiting to run.
+        """
         return agent.get("/api/schedule/status")
 
     @server.tool()
     def node_schedule_abort() -> dict:
-        """Abort the running schedule. Always allowed — this stops activity."""
+        """Abort the running schedule. Always allowed — this stops activity.
+
+        The abort holds: cloud plans and cloud interrupts will not start again
+        until node_schedule_run or node_schedule_resync, a re-arm after a
+        stand-down, a fresh tonight accept, or local noon. Queued interrupts
+        are dropped. node_schedule_status shows ``abort_latched``.
+        """
         return agent.delete("/api/schedule/abort")
