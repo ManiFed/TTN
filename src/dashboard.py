@@ -4289,18 +4289,32 @@ def _run_imaging_block(target: Optional[dict] = None) -> None:
             # slew_to_coordinates takes RA in HOURS, which is how the catalogue
             # stores it. _run_centering_bg takes DEGREES. Getting that wrong
             # points the telescope fifteen times too far round the sky.
+            from alpaca.platesolve import angular_separation_arcmin
+            center_tol = _num(centering, "tolerance_arcmin", 3.0, float)
+            # If the mount already reports the target before the command, a
+            # "success" may be a quiet at-target return with no movement:
+            # treat it as provisional so the field must be confirmed.
+            try:
+                pre_error = angular_separation_arcmin(
+                    float(_tel.ra()) * 15.0, float(_tel.dec()), ra * 15.0, dec)
+            except Exception:
+                pre_error = None
             slew_started = _tel.slew_to_coordinates(ra, dec)
+            if (slew_started is True and isinstance(pre_error, (int, float))
+                    and pre_error <= center_tol):
+                logger.info(
+                    "Imaging: mount already reported %.2f' from %s before the "
+                    "slew -- field must be confirmed by plate solve", pre_error, name)
+                provisional_slew = True
             quiet_error = None
             if slew_started is False:
                 # This slew's own endpoint, read under the same device lock.
                 try:
-                    from alpaca.platesolve import angular_separation_arcmin
                     quiet_error = angular_separation_arcmin(
                         float(_tel.ra()) * 15.0, float(_tel.dec()),
                         ra * 15.0, dec)
                 except Exception:
                     quiet_error = None
-            center_tol = _num(centering, "tolerance_arcmin", 3.0, float)
             if (slew_started is False and isinstance(quiet_error, (int, float))
                     and quiet_error <= center_tol):
                 # The mount made no observable adjustment but already reports
