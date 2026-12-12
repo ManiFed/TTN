@@ -2184,7 +2184,31 @@ def _maybe_aavso_submit(result: dict, cfg: dict) -> dict:
     post the same observation.
     """
     with _aavso_submit_lock:
-        return _maybe_aavso_submit_locked(result, cfg)
+        return _maybe_aavso_submit_locked(result, _refresh_aavso_policy(cfg))
+
+
+def _refresh_aavso_policy(cfg: dict) -> dict:
+    """Reload the AAVSO settings once the submit lock is held.
+
+    The caller may have loaded config.yaml before waiting behind another
+    submission. If the operator saved aavso.dry_run: true (or changed the
+    observer code) during that wait, the newer settings win. A rehearsal
+    frame's forced dry_run=True on the passed config is kept.
+    """
+    try:
+        fresh = _load_config()
+    except Exception as exc:
+        logger.warning("Could not reload config before AAVSO submission: %s", exc)
+        return cfg
+    if not isinstance(fresh, dict):
+        return cfg
+    passed = dict(cfg.get("aavso") or {})
+    merged = dict(fresh)
+    aavso = dict(fresh.get("aavso") or {})
+    if passed.get("dry_run"):
+        aavso["dry_run"] = True
+    merged["aavso"] = aavso
+    return merged
 
 
 def _maybe_aavso_submit_locked(result: dict, cfg: dict) -> dict:
@@ -7757,7 +7781,11 @@ def api_aavso_submit():
       aavso.submit_poor_quality is on, and a target already accepted inside
       aavso.min_submit_interval_hours is not sent twice.
     """
-    data = request.get_json(force=True, silent=True) or {}
+    data = request.get_json(force=True, silent=True)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "error": "request body must be a JSON object"}), 400
     target = str(data.get("target_name") or "").strip()
     bjd_raw = data.get("bjd")
     try:
@@ -7832,7 +7860,14 @@ def api_aavso_submit():
     # automatic submission still wins.
     with _aavso_submit_lock:
         cfg = _load_config()
+        observer_code = str((cfg.get("aavso") or {}).get("observer_code") or "").upper().strip()
         pf = _aavso_preflight(cfg, cloud_connected=_cloud is not None)
+        if not observer_code:
+            return jsonify({
+                "ok": False, "submitted": False,
+                "error": "aavso.observer_code is not set in config.yaml",
+                "problems": ["aavso.observer_code"],
+            }), 400
         if not pf.get("ok") or pf.get("dry_run"):
             return jsonify({
                 "ok": False, "submitted": False, "observer_code": observer_code,

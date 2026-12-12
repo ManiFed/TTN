@@ -350,6 +350,84 @@ class EndpointTest(_Base):
         self.assertEqual(len(calls), 1)
         self.assertEqual(out["r"].get_json()["submission"]["status"], "skipped")
 
+
+    def test_non_object_json_body_is_a_400(self):
+        self._add(_measurement())
+        r = self.client.post("/api/aavso/submit", json=[1])
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("JSON object", r.get_json()["error"])
+        self.assertEqual(self.client.post("/api/aavso/submit", json={}).status_code, 200)
+
+    def test_automatic_submit_rereads_dry_run_after_the_lock_wait(self):
+        import threading
+        started, release = threading.Event(), threading.Event()
+        posts = []
+
+        def slow(text, *args):
+            posts.append("W And" if "W And" in text else "SS Cyg")
+            started.set()
+            release.wait(5)
+            return {"status": "accepted", "accepted": 1, "rejected": 0, "file_path": "f",
+                    "response_path": None, "record_path": None, "message": "ok"}
+
+        with patch("src.aavso_submission._post_to_webobs", side_effect=slow):
+            self._add(_measurement("SS Cyg", bjd=2461385.60))
+            manual_done = threading.Event()
+            def manual():
+                self._post(target_name="SS Cyg", dry_run=False, confirm=True)
+                manual_done.set()
+            th = threading.Thread(target=manual)
+            th.start()
+            self.assertTrue(started.wait(5))
+            out = {}
+            stale_cfg = copy.deepcopy(self.cfg)          # loaded before the wait
+            auto = threading.Thread(target=lambda: out.update(
+                s=dash._maybe_aavso_submit(_measurement("W And"), stale_cfg)))
+            auto.start()
+            auto.join(0.3)
+            self.cfg["aavso"]["dry_run"] = True           # operator flips it mid-wait
+            release.set()
+            th.join(5)
+            auto.join(5)
+        self.assertEqual(posts, ["SS Cyg"])               # W And never posted live
+        self.assertEqual(out["s"]["status"], "dry_run")
+
+    def test_rehearsal_forced_dry_run_survives_the_policy_refresh(self):
+        rehearsal_cfg = copy.deepcopy(self.cfg)
+        rehearsal_cfg["aavso"]["dry_run"] = True
+        self.cfg["aavso"]["dry_run"] = False              # live config on disk
+        with patch("src.aavso_submission._post_to_webobs") as post:
+            sub = dash._maybe_aavso_submit(_measurement(), rehearsal_cfg)
+        post.assert_not_called()
+        self.assertEqual(sub["status"], "dry_run")
+
+    def test_live_response_reports_the_observer_code_used(self):
+        import threading
+        self._add(_measurement("SS Cyg", bjd=2461385.60), _measurement())
+        started, release = threading.Event(), threading.Event()
+
+        def slow(m, cfg):
+            started.set()
+            release.wait(5)
+            return {"status": "accepted", "accepted": 1, "rejected": 0, "file_path": "f",
+                    "response_path": None, "record_path": None, "message": "ok"}
+
+        out = {}
+        with patch.object(dash, "_aavso_submit", side_effect=slow):
+            auto = threading.Thread(target=dash._maybe_aavso_submit,
+                                    args=(_measurement("SS Cyg", bjd=2461385.60), self.cfg))
+            auto.start()
+            self.assertTrue(started.wait(5))
+            manual = threading.Thread(target=lambda: out.update(
+                r=self._post(target_name="W And", dry_run=False, confirm=True)))
+            manual.start()
+            manual.join(0.3)
+            self.cfg["aavso"]["observer_code"] = "ZZZZ"
+            release.set()
+            auto.join(5)
+            manual.join(5)
+        self.assertEqual(out["r"].get_json()["observer_code"], "ZZZZ")
+
     def test_recent_results_are_a_bounded_ring(self):
         ring = dash._state["photometry"]["recent_results"]
         for i in range(dash._RECENT_RESULTS_MAX + 5):
