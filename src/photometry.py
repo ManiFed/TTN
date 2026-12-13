@@ -2146,10 +2146,90 @@ def _median_star_elongation(fits_path: str) -> Optional[float]:
                 continue
             ratios.append(math.sqrt(lmax / lmin))
         if len(ratios) < 3:
-            return None
+            # A trail longer than the window never isolates, so a frame of
+            # long trails lands here with no reading at all (#149, #261).
+            return _autocorr_elongation(data)
         return float(np.median(ratios))
     except Exception as exc:
         logger.debug("Star elongation for solve diagnostics failed: %s", exc)
+        return None
+
+
+#: Half-width in pixels of the autocorrelation window read by
+#: _autocorr_elongation. A 90 px trail still shows as a long ridge inside it.
+_AUTOCORR_WINDOW_PX = 40
+#: The ridge is the part of the autocorrelation above this fraction of its
+#: zero-lag value. Lower keeps a long faint trail joined to the centre.
+_AUTOCORR_RIDGE_FRACTION = 0.1
+
+
+def _autocorr_elongation(data: np.ndarray) -> Optional[float]:
+    """Long over short axis of the frame's light as a whole, or None.
+
+    For frames where no star stands alone: a mount that does not track at
+    all draws trails of 40-90 px in 10 s (#149, #261), longer than the
+    per-star window, and their light is too thin for a 10-sigma peak. The
+    autocorrelation of all the light adds every trail together, so its
+    central ridge is as long as one trail. Still frames read about 1.0, a
+    20 px trail about 4.5 and a 90 px trail 12 or more.
+    """
+    try:
+        from scipy import ndimage
+
+        data = np.asarray(data, dtype=np.float32)
+        half = _AUTOCORR_WINDOW_PX
+        if data.ndim != 2 or min(data.shape) < 4 * half:
+            return None
+        # A 3x3 median drops hot pixels and cosmic rays and keeps stars.
+        data = ndimage.median_filter(data, size=3)
+        # Coarse background (sky glow, gradients) from an 8x subsample.
+        bg = ndimage.median_filter(data[::8, ::8], size=9, mode="nearest")
+        bg = ndimage.zoom(bg, 8, order=1)
+        bg = np.pad(bg, ((0, max(0, data.shape[0] - bg.shape[0])),
+                         (0, max(0, data.shape[1] - bg.shape[1]))), mode="edge")
+        sub = data - bg[:data.shape[0], :data.shape[1]]
+        std = 1.4826 * float(np.median(np.abs(sub - np.median(sub))))
+        if not std > 0:
+            return None
+        # Light comes in groups of pixels that rise well above the noise;
+        # noise specks don't, and on a frame with no light they are all
+        # there is.
+        labels, n = ndimage.label(sub > 3.0 * std, structure=np.ones((3, 3)))
+        if n == 0:
+            return None
+        sizes = np.bincount(labels.ravel())
+        peaks = np.zeros(n + 1)
+        peaks[1:] = ndimage.maximum(sub, labels, index=np.arange(1, n + 1))
+        keep = (sizes >= 4) & (peaks > 5.0 * std)
+        keep[0] = False
+        lit = keep[labels]
+        if np.count_nonzero(lit) < 50:
+            return None
+        # One bright star must not stand in for the whole field.
+        light = np.clip(np.where(lit, sub, 0.0), 0.0, 50.0 * std)
+        spec = np.fft.rfft2(light)
+        ac = np.fft.fftshift(np.fft.irfft2(spec * np.conj(spec), s=light.shape))
+        cy, cx = ac.shape[0] // 2, ac.shape[1] // 2
+        win = ac[cy - half:cy + half + 1, cx - half:cx + half + 1]
+        win = win - float(np.median(win[[0, -1], :]))
+        centre = float(win[half, half])
+        if not centre > 0:
+            return None
+        ridge_labels, _ = ndimage.label(win > _AUTOCORR_RIDGE_FRACTION * centre)
+        ridge = np.where(ridge_labels == ridge_labels[half, half], win, 0.0)
+        tot = float(ridge.sum())
+        yy, xx = np.mgrid[-half:half + 1, -half:half + 1]
+        sxx = float((ridge * xx ** 2).sum() / tot)
+        syy = float((ridge * yy ** 2).sum() / tot)
+        sxy = float((ridge * xx * yy).sum() / tot)
+        half_tr = (sxx + syy) / 2.0
+        root = math.sqrt(max(((sxx - syy) / 2.0) ** 2 + sxy ** 2, 0.0))
+        lmax, lmin = half_tr + root, half_tr - root
+        if lmin <= 0:
+            return None
+        return float(math.sqrt(lmax / lmin))
+    except Exception as exc:
+        logger.debug("Autocorrelation elongation failed: %s", exc)
         return None
 
 
