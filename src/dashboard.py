@@ -4411,6 +4411,40 @@ def _acquire_device_for_stack(cancelled, budget_s: Optional[float]) -> bool:
                 _stack_state["waiting_on"] = None
 
 
+# How long a live stack holds for a lost telescope/camera link (issue #266).
+_STACK_LINK_WAIT_S = 600.0
+
+
+def _stack_wait_for_link(cancelled) -> bool:
+    """Hold a live stack while the telescope or camera link is down (#266).
+
+    Returns True once the link is back (or was never lost), False if it
+    stayed down for _STACK_LINK_WAIT_S or the stack was cancelled. While it
+    waits the stack's status says so, instead of capturing blind frames that
+    time out and count as failures.
+    """
+    if not _link_lost or _manual_disconnect:
+        return True
+    lost = ", ".join(sorted(_link_lost))
+    logger.warning("Live stacking: %s unreachable — pausing up to %.0f s",
+                   lost, _STACK_LINK_WAIT_S)
+    with _stack_lock:
+        _stack_state["status"] = "waiting_for_link"
+        _stack_state["waiting_on"] = f"{lost} link"
+    deadline = time.monotonic() + _STACK_LINK_WAIT_S
+    while (_link_lost and not _manual_disconnect and not cancelled()
+           and time.monotonic() < deadline):
+        time.sleep(1.0)
+    restored = not _link_lost or _manual_disconnect
+    with _stack_lock:
+        _stack_state["waiting_on"] = None
+        if restored and not cancelled():
+            _stack_state["status"] = "running"
+    if restored and not cancelled():
+        logger.info("Live stacking: link restored — resuming")
+    return restored and not cancelled()
+
+
 def _commanded_slew_start_record() -> tuple:
     """One read of the command record for a stack start (#260).
 
@@ -4548,6 +4582,22 @@ def _stack_left_target(start_goto: Optional[tuple],
     return None
 
 
+def _stack_hold_for_link(cancelled, is_science_capture: bool) -> bool:
+    """_stack_wait_for_link, but an unattended science capture keeps waiting.
+
+    _run_imaging_block holds "imaging running" until dawn, a stand-down or
+    unsafe conditions and never checks whether its stacking worker has ended,
+    so a worker that gave up after one wait would leave a night that reports
+    capturing and takes no frames, even once the link is back (#266 review).
+    The controller ends the wait by setting the cancel flag; a preview stack
+    still gives up after one wait.
+    """
+    ok = _stack_wait_for_link(cancelled)
+    while not ok and is_science_capture and not cancelled():
+        ok = _stack_wait_for_link(cancelled)
+    return ok
+
+
 def _run_stacking_bg(
     n_frames: int,
     exposure_s: float,
@@ -4638,6 +4688,19 @@ def _run_stacking_bg(
                         "stopped: science capture active (issue #116)"
                     )
                 break
+            if not _stack_hold_for_link(_cancelled, is_science_capture):
+                if _cancelled():
+                    logger.info("Live stacking cancelled while waiting for the link")
+                    break
+                msg = (f"stopped: no contact with the "
+                       f"{', '.join(sorted(_link_lost)) or 'telescope'} for "
+                       f"{_STACK_LINK_WAIT_S:.0f} s; no frame {i + 1} "
+                       f"captured (issue #266)")
+                logger.error("Live stacking: %s", msg)
+                with _stack_lock:
+                    _stack_state["error"] = msg
+                    _stack_state["last_reason"] = msg
+                break
             if not _acquire_device_for_stack(_cancelled, device_wait_s):
                 if _cancelled():
                     logger.info("Live stacking cancelled while waiting for the camera")
@@ -4700,7 +4763,10 @@ def _run_stacking_bg(
                 break
             except Exception as exc:
                 logger.error("Live stacking: frame %d capture failed: %s", i + 1, exc)
-                consecutive_failures += 1
+                # A frame lost to a dropped link is the link's fault, not the
+                # camera's: the next pass waits for the link instead (#266).
+                if not _link_lost:
+                    consecutive_failures += 1
                 reason = f"frame {i + 1} capture failed: {exc}"[:300]
                 with _stack_lock:
                     _stack_state["frames_failed"] = int(
@@ -6034,7 +6100,7 @@ def _poll_loop() -> None:
                         slewing=slewing, parked=parked, tracking=tracking,
                         arm_state=arm_state, updated_at=_utc_now_iso(),
                     )
-                _link_lost.discard("telescope")
+                _mark_link_ok("telescope")
                 if _tel_connected_prev is False:
                     logger.info("Telescope connection restored")
                 _tel_connected_prev = True
@@ -6053,7 +6119,7 @@ def _poll_loop() -> None:
                         _state["telescope"]["connected"] = False
                         _state["telescope"]["error"] = _friendly_conn_error(
                             "telescope", _tel_host, _tel_port, exc)
-                    _link_lost.add("telescope")
+                    _mark_link_lost("telescope")
                     if _tel_connected_prev is True:
                         logger.warning("Telescope connection lost: %s", exc)
                     _tel_connected_prev = False
@@ -6074,7 +6140,7 @@ def _poll_loop() -> None:
                     # callers need to observe after exposing goes false.
                     if not was_connected:
                         _state["camera"]["error"] = None
-                _link_lost.discard("camera")
+                _mark_link_ok("camera")
                 if _cam_connected_prev is False:
                     logger.info("Camera connection restored")
                 _cam_connected_prev = True
@@ -6085,7 +6151,7 @@ def _poll_loop() -> None:
                     _state["camera"]["connected"] = False
                     _state["camera"]["error"] = _friendly_conn_error(
                         "camera", _cam_host, _cam_port, exc)
-                _link_lost.add("camera")
+                _mark_link_lost("camera")
                 if _cam_connected_prev is True:
                     logger.warning("Camera connection lost: %s", exc)
                 _cam_connected_prev = False
@@ -6383,6 +6449,7 @@ def api_status():
     from src.app_version import info as _agent_info
     snapshot.update(_agent_info())
     snapshot["data_dir"] = str(pathlib.Path.cwd().resolve())
+    snapshot["link"] = _link_status()
     # Issue #256: say so when the installed app this node restarts from is
     # gone, while this process can still answer.
     if _self_updater is not None:
@@ -6720,7 +6787,7 @@ def _do_connect(host: str, port: int, set_as_default: bool = False) -> tuple[dic
             _tel = Telescope(host, port, num, api_ver)
             _tel.connect()
             tel_ok = True
-            _link_lost.discard("telescope")
+            _mark_link_ok("telescope")
             tel_device_name = ""
             tel_serial = ""
             try:
@@ -6768,7 +6835,7 @@ def _do_connect(host: str, port: int, set_as_default: bool = False) -> tuple[dic
             _cam = Camera(host, port, num, api_ver)
             _cam.connect()
             cam_ok = True
-            _link_lost.discard("camera")
+            _mark_link_ok("camera")
             with _state_lock:
                 _state["camera"].update(enabled=True, connected=True, error=None)
         except Exception as exc:
@@ -6864,6 +6931,70 @@ _manual_disconnect = False
 
 # Devices the poller saw working and then lose contact.
 _link_lost: set = set()
+# Wall-clock time each device in _link_lost was first seen unreachable.
+_link_lost_since: dict = {}
+
+
+def _mark_link_lost(device: str) -> None:
+    """Record that the poller lost contact with ``device`` (issue #266).
+
+    One warning event per outage, not one per poll, so a read-timeout burst
+    shows up as a single "link lost" in node events and /api/status rather
+    than only as log lines.
+    """
+    first = device not in _link_lost
+    _link_lost.add(device)
+    if first:
+        _link_lost_since[device] = time.time()
+        try:
+            _telemetry.event("link_lost", severity="warning", target=device,
+                             detail={"device": device})
+        except Exception:
+            pass
+
+
+def _mark_link_ok(device: str) -> None:
+    """Record that ``device`` answers again (issue #266)."""
+    if device not in _link_lost:
+        return
+    _link_lost.discard(device)
+    since = _link_lost_since.pop(device, None)
+    down_s = round(time.time() - since, 1) if since else None
+    try:
+        _telemetry.event("link_restored", severity="info", target=device,
+                         detail={"device": device, "down_s": down_s})
+    except Exception:
+        pass
+
+
+def _link_status() -> dict:
+    """One answer to "is the node in contact with the telescope?" (#266).
+
+    ``ok`` is false while the status poller cannot reach the telescope or
+    camera. ``lost`` lists them, ``down_s`` says for how long, and
+    ``message`` is a sentence an operator or agent can repeat. During an
+    outage the node holds a schedule or live stack and the supervisor
+    reconnects both devices.
+    """
+    now = time.time()
+    lost = sorted(_link_lost)
+    for dev in list(_link_lost_since):
+        if dev not in _link_lost:
+            _link_lost_since.pop(dev, None)
+    since = {d: _link_lost_since.get(d) for d in lost}
+    known = [t for t in since.values() if t]
+    down_s = round(now - min(known), 1) if known else (0.0 if lost else None)
+    out = {"ok": not lost, "lost": lost, "down_s": down_s,
+           "since": ({d: datetime.fromtimestamp(t, timezone.utc).isoformat()
+                      for d, t in since.items() if t} or None)}
+    if lost:
+        out["message"] = (
+            f"No contact with the {' and '.join(lost)} for "
+            f"{int(down_s or 0)} s; reconnecting. Schedules and live stacks "
+            f"wait for the link.")
+    return out
+
+
 # Monotonic time the telescope was first seen unreachable (None = healthy).
 _link_degraded_since: Optional[float] = None
 # How long the telescope must stay unreachable before the supervisor reconnects,
@@ -8791,33 +8922,134 @@ _fits_header_cache: dict = {}  # path -> (mtime, size, object, date_obs)
 _fits_header_errors: set = set()
 
 
-def _fits_files_on_disk(export_dir: str) -> list:
-    """(mtime, path, date folder, source, stat) for every FITS the node holds."""
+# A network share (the Seestar's "EMMC Images" via the image watcher) can hang
+# for minutes when the scope drops off Wi-Fi; /api/fits/list must not hang
+# with it (issue #266). Local folders are read directly.
+_FITS_SHARE_TIMEOUT_S = 3.0
+_bounded_io_threads: dict = {}
+#: group -> the abandoned read that marks the whole group as stalled
+_bounded_io_stalled: dict = {}
+_bounded_io_lock = threading.Lock()
+
+
+class _BoundedRead:
+    """One in-flight share read and whether a caller already gave up on it."""
+
+    __slots__ = ("thread", "box", "abandoned")
+
+    def __init__(self, thread, box):
+        self.thread = thread
+        self.box = box
+        self.abandoned = False
+
+
+def _bounded_io(key: str, fn, timeout_s: float, group: Optional[str] = None):
+    """Run fn() on a worker thread; (result, None) or (None, reason).
+
+    A read that a caller already gave up on is not started again, so a dead
+    share costs one parked thread, not one per request. A read that is merely
+    in flight for another, overlapping request is waited on (within this
+    caller's timeout_s) and its result shared, not treated as stalled.
+
+    ``key`` must name exactly what ``fn`` reads, because an in-flight read's
+    result is shared with every caller using the same key. ``group`` (for
+    example one share directory) only spreads a stall: while any read in the
+    group that a caller gave up on is still stuck, new reads in the group are
+    refused at once instead of each parking another thread.
+    """
+    with _bounded_io_lock:
+        if group is not None:
+            stalled = _bounded_io_stalled.get(group)
+            if stalled is not None:
+                if stalled.thread.is_alive():
+                    return None, "still waiting on an earlier read"
+                _bounded_io_stalled.pop(group, None)
+        cur = _bounded_io_threads.get(key)
+        if cur is not None and cur.thread.is_alive():
+            if cur.abandoned:
+                return None, "still waiting on an earlier read"
+        else:
+            box: dict = {}
+
+            def _run():
+                try:
+                    box["result"] = fn()
+                except Exception as exc:  # pragma: no cover - reported below
+                    box["error"] = exc
+
+            t = threading.Thread(target=_run, daemon=True,
+                                 name=f"bounded-io:{key[:40]}")
+            cur = _BoundedRead(t, box)
+            _bounded_io_threads[key] = cur
+            t.start()
+    cur.thread.join(timeout_s)
+    if cur.thread.is_alive():
+        with _bounded_io_lock:
+            cur.abandoned = True
+            if group is not None:
+                _bounded_io_stalled[group] = cur
+        return None, f"did not answer within {timeout_s:.0f} s"
+    with _bounded_io_lock:
+        if _bounded_io_threads.get(key) is cur:
+            _bounded_io_threads.pop(key, None)
+    if "error" in cur.box:
+        return None, str(cur.box["error"])[:200]
+    return cur.box.get("result"), None
+
+
+def _walk_fits_root(root: str, source: str, export_dir: str) -> list:
+    found = []
+    if not root or not os.path.isdir(root):
+        return found
+    for folder, _dirs, names in os.walk(root):
+        for name in names:
+            if not name.lower().endswith((".fits", ".fit")):
+                continue
+            path = os.path.join(folder, name)
+            try:
+                stat = os.stat(path)
+            except OSError:
+                continue
+            parent = os.path.basename(folder)
+            if source != "fits_export" or folder == root:
+                parent = datetime.fromtimestamp(
+                    stat.st_mtime, timezone.utc).strftime("%Y-%m-%d")
+            found.append((stat.st_mtime, path, parent, source, stat,
+                          os.path.realpath(path)))
+    return found
+
+
+def _fits_files_on_disk(export_dir: str, skipped: Optional[list] = None) -> list:
+    """(mtime, path, date folder, source, stat) for every FITS the node holds.
+
+    The image-watcher folder is read with a time limit; if it does not
+    answer, it is left out and ``skipped`` (when given) says why.
+    """
     with _state_lock:
         watch = str(_state.get("image_watcher", {}).get("watch_path") or "")
     found, seen = [], set()
     for source, root in (("fits_export", export_dir), ("data_fits", "data/fits"),
                          ("image_watcher", watch)):
-        if not root or not os.path.isdir(root):
+        if not root:
             continue
-        for folder, _dirs, names in os.walk(root):
-            for name in names:
-                if not name.lower().endswith((".fits", ".fit")):
-                    continue
-                path = os.path.join(folder, name)
-                real = os.path.realpath(path)
-                try:
-                    stat = os.stat(path)
-                except OSError:
-                    continue
-                if real in seen:
-                    continue
-                seen.add(real)
-                parent = os.path.basename(folder)
-                if source != "fits_export" or folder == root:
-                    parent = datetime.fromtimestamp(
-                        stat.st_mtime, timezone.utc).strftime("%Y-%m-%d")
-                found.append((stat.st_mtime, path, parent, source, stat))
+        if source == "image_watcher":
+            entries, why = _bounded_io(
+                f"walk:{root}",
+                lambda r=root, src=source: _walk_fits_root(r, src, export_dir),
+                _FITS_SHARE_TIMEOUT_S)
+            if why is not None:
+                logger.warning("FITS list: skipped %s (%s): %s", source, root, why)
+                if skipped is not None:
+                    skipped.append({"source": source, "path": root,
+                                    "reason": why})
+                continue
+        else:
+            entries = _walk_fits_root(root, source, export_dir)
+        for mtime, path, parent, src, stat, real in entries or []:
+            if real in seen:
+                continue
+            seen.add(real)
+            found.append((mtime, path, parent, src, stat))
     found.sort(key=lambda item: item[:2], reverse=True)
     return found
 
@@ -8867,11 +9099,39 @@ def api_fits_list():
     export_dir = cfg.get("photometry", {}).get("fits_export", {}).get("export_dir", "fits_export")
     files = []
     truncated = False
+    skipped: list = []
+    share_header_why: Optional[str] = None
     for _mtime, path, date, source, stat in (
-            _fits_files_on_disk(export_dir) if limit > 0 else []):
+            _fits_files_on_disk(export_dir, skipped) if limit > 0 else []):
         if date_filter and date != date_filter:
             continue
-        obj, date_obs = _fits_header_info(path, stat)
+        header_skipped = False
+        if source == "image_watcher":
+            # A share that answered the listing can still stall on a read.
+            # One failed header read ends share header work for this request,
+            # so an outage costs one wait, not one per directory.
+            if share_header_why is not None:
+                got, why = None, share_header_why
+            else:
+                # Keyed by the file (and its version): an overlapping request
+                # may share this read's result, so it must be the same file.
+                # The directory only groups stalls.
+                got, why = _bounded_io(
+                    f"header:{path}:{stat.st_mtime_ns}:{stat.st_size}",
+                    lambda p=path, st=stat: _fits_header_info(p, st),
+                    _FITS_SHARE_TIMEOUT_S,
+                    group=f"header-dir:{os.path.dirname(path)}")
+            if why is not None:
+                if share_header_why is None:
+                    share_header_why = why
+                    skipped.append({"source": source,
+                                    "path": os.path.dirname(path),
+                                    "reason": "header reads stopped: " + why})
+                obj, date_obs, header_skipped = "", "", True
+            else:
+                obj, date_obs = got
+        else:
+            obj, date_obs = _fits_header_info(path, stat)
         unreadable = path in _fits_header_errors
         if obj_filter and obj_filter not in obj.lower():
             continue
@@ -8889,8 +9149,13 @@ def api_fits_list():
         }
         if unreadable:
             entry["header_error"] = True
+        if header_skipped:
+            entry["header_skipped"] = True
         files.append(entry)
-    return jsonify({"files": files, "count": len(files), "truncated": truncated})
+    out = {"files": files, "count": len(files), "truncated": truncated}
+    if skipped:
+        out["skipped"] = skipped
+    return jsonify(out)
 
 
 @app.route("/api/fits/download/<path:filename>")

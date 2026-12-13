@@ -57,3 +57,19 @@ def _stop_leftover_poller():
         dash._poller_stop.set()
         # A hung device call can take its full HTTP timeout, as in _start_poller.
         thread.join(timeout=15)
+
+
+@pytest.fixture(autouse=True)
+def _clear_lost_links():
+    """Start every test with no device marked unreachable.
+
+    ``_link_lost`` is process-global and a live stack or schedule now waits
+    for a lost link (issue #266), so a device marked lost by an earlier
+    test's poller would make a later stack sit for minutes. Only touches the
+    module if a test already imported it.
+    """
+    dash = sys.modules.get("src.dashboard")
+    if dash is not None and hasattr(dash, "_link_lost"):
+        dash._link_lost.clear()
+        getattr(dash, "_link_lost_since", {}).clear()
+    yield
