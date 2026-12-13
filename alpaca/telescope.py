@@ -118,6 +118,11 @@ def clock_offset_seconds(device_utc: Any, node_now: Optional[datetime] = None) -
     return round((dev - node_now).total_seconds(), 3)
 
 
+#: Mount clock error, in seconds, still counted as correct after a sync.
+#: Two ALPACA round trips sit between the node's clock and the device's.
+CLOCK_TOLERANCE_S = 2.0
+
+
 class Telescope:
     def __init__(self, host: str, port: int, device_number: int = 0, api_version: int = 1):
         self._c = AlpacaClient(host, port, "telescope", device_number, api_version)
@@ -232,10 +237,30 @@ class Telescope:
         _put("utcdate", "UTCDate", format_utc_iso(now))
 
         readback = self.read_site_and_time()
+        offset = readback.get("clock_offset_s")
+        if ("utcdate" not in errors and isinstance(offset, (int, float))
+                and abs(offset) > CLOCK_TOLERANCE_S):
+            # Issue #261: the mount took the time without error and its clock
+            # did not move. Try once more with a fresh time before saying so.
+            logger.warning("Mount clock still %+.3f s off after UTCDate sync; "
+                           "retrying once", offset)
+            _put("utcdate", "UTCDate", format_utc_iso())
+            readback = self.read_site_and_time()
+            offset = readback.get("clock_offset_s")
         readback["sent"] = sent
         readback["put_errors"] = errors
         critical = [a for a in ("sitelatitude", "sitelongitude", "utcdate") if a in errors]
         readback["ok"] = not critical
+        if isinstance(offset, (int, float)):
+            readback["clock_corrected"] = abs(offset) <= CLOCK_TOLERANCE_S
+            if not readback["clock_corrected"] and "utcdate" not in errors:
+                readback["warning"] = (
+                    f"The mount accepted the time but its clock is still "
+                    f"{offset:+.1f} s off, so it ignored the update. An alt-az "
+                    "mount with a wrong clock tracks at the wrong rate while "
+                    "reporting tracking: true. Setting the time from the "
+                    "Seestar app, or power-cycling the mount and syncing "
+                    "again, may be needed.")
         logger.info(
             "Mount site/time sync: lat=%.4f lon=%.4f elev=%s utc=%s -> device utc=%s "
             "offset=%ss%s",

@@ -130,7 +130,8 @@ class ClockOffsetTest(unittest.TestCase):
 
 class SyncPayloadTest(unittest.TestCase):
     def test_put_payloads(self):
-        tel, client = _telescope_with_mock_client()
+        # A device whose clock is right after the sync (no retry, #261).
+        tel, client = _telescope_with_mock_client({"utcdate": format_utc_iso()})
         now = datetime(2026, 11, 13, 3, 4, 5, 678000, tzinfo=timezone.utc)
         out = tel.sync_site_and_time(31.3614, -99.4431, 525, now=now)
         calls = [(c.args[0], c.kwargs) for c in client._put.call_args_list]
