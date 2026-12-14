@@ -150,7 +150,22 @@ class Telescope:
         raw = self._c._get("slewing")
         return raw if isinstance(raw, bool) else None
 
+    def set_native_mount(self, native) -> None:
+        """Attach a native-control parker (Seestar scope_park, issue #203).
+
+        Used only when the ALPACA driver answers Park/Unpark with 1024.
+        """
+        self._native = native
+        self._native_parked = False
+
+    def _forget_native_park(self) -> None:
+        self._native_parked = False
+
     def is_parked(self) -> bool:
+        # A native park closed the arm, but an ALPACA driver without Park
+        # never reports AtPark; remember it until the mount is moved (#203).
+        if getattr(self, "_native_parked", False):
+            return True
         return bool(self._c._get("atpark"))
 
     def is_tracking(self) -> bool:
@@ -279,6 +294,8 @@ class Telescope:
     # --- commands ------------------------------------------------------------
 
     def set_tracking(self, enabled: bool) -> None:
+        if enabled:
+            self._forget_native_park()
         self._c._put("tracking", Tracking=enabled)
         logger.info("Tracking set to %s", enabled)
 
@@ -289,11 +306,13 @@ class Telescope:
 
     def begin_slew(self, ra: float, dec: float) -> None:
         """Issue the async slew command and return immediately without polling."""
+        self._forget_native_park()
         self._c._put("slewtocoordinatesasync", timeout=30, RightAscension=ra, Declination=dec)
         logger.info("Slew commanded: RA=%.4f h  Dec=%.4f °", ra, dec)
 
     def begin_slew_altaz(self, alt: float, az: float) -> None:
         """Slew to alt-az coordinates asynchronously (alt-az mounts or fixed-point goto)."""
+        self._forget_native_park()
         self._c._put("slewtoaltazasync", timeout=30, Altitude=alt, Azimuth=az)
         logger.info("Alt-Az slew commanded: Alt=%.4f °  Az=%.4f °", alt, az)
 
@@ -327,6 +346,7 @@ class Telescope:
         logger.info("Current position  RA=%.4f h  Dec=%.4f °", start_ra, start_dec)
         logger.info("Slewing to        RA=%.4f h  Dec=%.4f °", ra, dec)
 
+        self._forget_native_park()
         self._c._put("slewtocoordinatesasync", timeout=120, RightAscension=ra, Declination=dec)
 
         # Some drivers return from the async PUT before the mount has begun
@@ -438,6 +458,8 @@ class Telescope:
 
     def move_axis(self, axis: int, rate: float) -> None:
         """Move the specified axis at rate (deg/s). rate=0 stops movement."""
+        if rate:
+            self._forget_native_park()
         self._c._put("moveaxis", Axis=axis, Rate=rate)
         logger.debug("MoveAxis axis=%d rate=%.4f deg/s", axis, rate)
 
@@ -483,27 +505,33 @@ class Telescope:
         raise TimeoutError("Timed out waiting for: tracking stop")
 
     def park(self) -> str:
-        """Park the mount, falling back to stopping tracking where unsupported.
+        """Park the mount; on a driver without Park, stop tracking and fold
+        the arm through the Seestar's native control when one is attached.
 
-        Some drivers (the Seestar's Alpaca driver) answer Park with ALPACA
-        error 1024 "not implemented". Leaving such a mount tracking through
-        dawn is the worst outcome, so the closest safe equivalent is applied
-        here, for every caller: tracking is stopped.
+        Some drivers (the Seestar's ALPACA driver before v1.1.2-1) answer
+        Park with ALPACA error 1024 "not implemented". Leaving such a mount
+        tracking through dawn is the worst outcome, so tracking is always
+        stopped first and confirmed by a device read. Then, when a native
+        parker is attached (:meth:``set_native_mount``), its real park runs
+        (Seestar ``scope_park``, polled until ``mount.close`` is true).
 
-        Returns ``"parked"`` when the mount really parked, or
-        ``"tracking_stopped"`` when Park is unsupported and a follow-up
-        device read confirms tracking stopped. Raises if Park fails for any
-        other reason, if the fallback itself fails, or if the mount continues
-        reporting tracking after the fallback command.
+        Returns ``"parked"`` when the mount really parked (ALPACA Park, or
+        the native park confirmed closed), or ``"tracking_stopped"`` when only
+        tracking could be stopped; ``last_park_detail`` then says why the
+        real park was not possible (no native parker, firmware without
+        scope_park, authentication required, timeout, ...). Raises if Park
+        fails for any other reason, if the tracking fallback fails, or if
+        the mount continues reporting tracking after the fallback command.
         """
         logger.info("Parking telescope…")
+        self.last_park_detail = None
         try:
             self._c._put("park", timeout=180)
         except AlpacaError as exc:
             if getattr(exc, "code", None) != NOT_IMPLEMENTED:
                 raise
             logger.warning(
-                "Park unsupported by this driver — stopping tracking instead"
+                "Park unsupported by this driver — stopping tracking first"
             )
             self.set_tracking(False)
             # Some drivers acknowledge the command before applying it, and
@@ -512,11 +540,37 @@ class Telescope:
             # confirms the state change.
             self._confirm_tracking_stopped()
             logger.info("Tracking stop confirmed by mount")
-            return PARK_TRACKING_STOPPED
+            native = getattr(self, "_native", None)
+            if native is None:
+                self.last_park_detail = (
+                    "ALPACA Park is not implemented by this driver and no "
+                    "native parker is attached; tracking stopped instead")
+                return PARK_TRACKING_STOPPED
+            try:
+                native.park()
+            except Exception as nexc:  # noqa: BLE001 -- reported, not hidden
+                self.last_park_detail = (
+                    f"native Seestar park failed: {nexc}; tracking stopped instead")
+                logger.warning("Native Seestar park failed: %s", nexc)
+                return PARK_TRACKING_STOPPED
+            self._native_parked = True
+            self.last_park_detail = (
+                "parked through the Seestar's native control (scope_park); "
+                "the mount reports its arm closed")
+            logger.info("Telescope parked (native Seestar scope_park)")
+            return PARK_PARKED
         self._c.wait_for(self.is_parked, timeout=180, label="park complete")
         logger.info("Telescope parked")
         return PARK_PARKED
 
     def unpark(self) -> None:
-        self._c._put("unpark")
+        """Unpark; a driver without Unpark uses the native horizon move."""
+        try:
+            self._c._put("unpark")
+        except AlpacaError as exc:
+            native = getattr(self, "_native", None)
+            if getattr(exc, "code", None) != NOT_IMPLEMENTED or native is None:
+                raise
+            native.unpark()
+        self._forget_native_park()
         logger.info("Telescope unparked")
