@@ -29,8 +29,14 @@ from src.atomic_write import atomic_write_text  # noqa: E402
 
 logger = logging.getLogger("main_service")
 
-# Foreground desktop app installed alongside the headless node service.
+# Foreground desktop app installed alongside the headless node service, in
+# the member's own Applications folder (current installs) or /Applications.
 _MACOS_DESKTOP_APP = pathlib.Path("/Applications/TelescopeNet.app")
+
+
+def _macos_desktop_app() -> pathlib.Path:
+    user = pathlib.Path.home() / "Applications" / _MACOS_DESKTOP_APP.name
+    return user if user.is_dir() else _MACOS_DESKTOP_APP
 
 
 def _default_data_dir() -> pathlib.Path:
@@ -104,10 +110,11 @@ def _port_open(port: int, host: str = "127.0.0.1") -> bool:
 def _open_desktop_ui() -> bool:
     """Open the native Telescope Net app window (never the browser)."""
     if sys.platform == "darwin":
-        if _MACOS_DESKTOP_APP.is_dir():
+        desktop_app = _macos_desktop_app()
+        if desktop_app.is_dir():
             try:
                 subprocess.Popen(
-                    ["/usr/bin/open", "-a", str(_MACOS_DESKTOP_APP)],
+                    ["/usr/bin/open", "-a", str(desktop_app)],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -120,7 +127,7 @@ def _open_desktop_ui() -> bool:
                 return False
         logger.error(
             "Desktop app missing at %s — install TelescopeNet.app",
-            _MACOS_DESKTOP_APP,
+            desktop_app,
         )
         return False
     # Non-macOS packaged launches: no browser fallback. The desktop app is
@@ -220,8 +227,10 @@ def main() -> None:
         return
 
     if args.install_star_catalog:
-        # Before any data-dir setup: this runs as root and must not leave
-        # root-owned files in a member's folder.
+        # Before any data-dir setup. Run by the installer as the member
+        # (current per-user installs) or as root (older system installs, so
+        # it must not leave root-owned files in a member's data folder). The
+        # catalog goes to the member's own Library folder: no password.
         from telescope_mcp.tools.star_catalog import (catalog_installed,
                                                       install_catalog)
         if catalog_installed():

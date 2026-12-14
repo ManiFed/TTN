@@ -1,74 +1,124 @@
 #!/bin/bash
 # The Telescope Net Node Agent — macOS postinstall script
 #
-# Called by the macOS .pkg installer after the payload is copied.
-# Runs as root.  (pkgbuild requires this file to be staged as "postinstall"
-# with no extension — see build_dmg.sh.)
+# Called by the macOS .pkg installer after the payload is copied. (pkgbuild
+# requires this file to be staged as "postinstall" with no extension — see
+# build_dmg.sh.)
+#
+# NO ADMINISTRATOR PASSWORD. The package installs only into the member's own
+# home folder (distribution.xml: <domains enable_currentUserHome="true"
+# enable_localSystem="false"/>), so Installer runs this script as the member,
+# not root, and never asks for an admin name and password. The app lands in
+# ~/Applications/TelescopeNetNode.app. Everything below therefore works as an
+# ordinary user. It still copes with being run as root (an older system-wide
+# package, or a hand-run "sudo installer"), in which case it acts for the
+# console user and never leaves root-owned files in their home.
 #
 # This script:
-#   1. Determines the console (logged-in) user -- the agent runs as THEM,
-#      not root: a root LaunchDaemon has no GUI session and so can never
-#      reach the login keychain, which silently broke API key persistence
-#      across every restart (see com.boundlessskies.nodeagent.plist).
-#   2. Creates that user's data directory
-#   3. Writes config.yaml from the template
-#   4. Migrates an old root-daemon install's state, if one exists
-#   5. Installs the LaunchAgent (in the user's gui/<uid> domain) and starts it
-#   6. Configures system power settings to prevent sleep
-#   7. Installs the star catalog and opens the one-time setup assistant
+#   1. Works out whose install this is and where the app landed
+#   2. Creates that user's data directory and config.yaml
+#   3. Retires an old /Applications copy when that needs no password
+#   4. Registers the MCP server with Claude Desktop (and repoints Claude Code)
+#   5. Installs the star catalog into the member's own Library
+#   6. Installs and starts the LaunchAgent in the user's gui/<uid> domain
+#   7. Opens the one-time setup assistant
 
 set -e
 
-APP_DIR="/Applications/TelescopeNetNode.app"
-DESKTOP_APP="/Applications/TelescopeNet.app"
 echo "=== The Telescope Net Node Agent — postinstall ==="
 
-# ── Identify the console user -- the agent runs as them, not root ─────────────
-CONSOLE_USER="$(stat -f %Su /dev/console 2>/dev/null || true)"
-if [ -z "${CONSOLE_USER}" ] || [ "${CONSOLE_USER}" = "root" ] || [ "${CONSOLE_USER}" = "loginwindow" ]; then
-    echo "ERROR: no console user logged in -- cannot install a per-user LaunchAgent."
-    echo "Log in to the Mac's desktop session and re-run this installer."
+# ── Whose install, and where did the app land? ────────────────────────────────
+if [ "$(id -u)" -eq 0 ]; then
+    AS_ROOT=1
+    INSTALL_USER="$(stat -f %Su /dev/console 2>/dev/null || true)"
+    if [ -z "${INSTALL_USER}" ] || [ "${INSTALL_USER}" = "root" ] || [ "${INSTALL_USER}" = "loginwindow" ]; then
+        echo "ERROR: no console user logged in -- cannot install a per-user LaunchAgent."
+        echo "Log in to the Mac's desktop session and re-run this installer."
+        exit 1
+    fi
+else
+    AS_ROOT=0
+    INSTALL_USER="$(id -un)"
+fi
+INSTALL_UID="$(id -u "${INSTALL_USER}")"
+USER_HOME="$(dscl . -read /Users/"${INSTALL_USER}" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
+if [ -z "${USER_HOME}" ]; then
+    USER_HOME="${HOME}"
+fi
+
+# Run a command as the member: directly when we already are them, otherwise
+# with their own HOME (-H). Without -H, sudo keeps root's HOME, and anything
+# touching the keychain or ~/Library would act on root's -- which is how the
+# node once ended up asking for the *System* keychain (#257).
+as_user() {
+    if [ "${AS_ROOT}" -eq 1 ]; then
+        sudo -u "${INSTALL_USER}" -H "$@"
+    else
+        "$@"
+    fi
+}
+# launchctl in the member's GUI session.
+user_launchctl() {
+    if [ "${AS_ROOT}" -eq 1 ]; then
+        launchctl asuser "${INSTALL_UID}" launchctl "$@"
+    else
+        launchctl "$@"
+    fi
+}
+
+# $2 is the install destination: the home folder for a per-user install, "/"
+# for an old system-wide one. Find the app wherever the payload actually went.
+APP_ROOT=""
+for candidate in "${2%/}/Applications" "${USER_HOME}/Applications" "/Applications"; do
+    if [ -x "${candidate}/TelescopeNetNode.app/Contents/MacOS/TelescopeNetNode" ]; then
+        APP_ROOT="${candidate}"
+        break
+    fi
+done
+if [ -z "${APP_ROOT}" ]; then
+    echo "ERROR: TelescopeNetNode.app was not found after the copy step."
     exit 1
 fi
-CONSOLE_UID="$(id -u "${CONSOLE_USER}")"
-USER_HOME="$(dscl . -read /Users/"${CONSOLE_USER}" NFSHomeDirectory | awk '{print $2}')"
-echo "Installing for console user: ${CONSOLE_USER} (uid ${CONSOLE_UID}, home ${USER_HOME})"
+APP_DIR="${APP_ROOT}/TelescopeNetNode.app"
+DESKTOP_APP="${APP_ROOT}/TelescopeNet.app"
+echo "Installing for ${INSTALL_USER} (uid ${INSTALL_UID}, home ${USER_HOME})"
+echo "App: ${APP_DIR}"
 
 DATA_DIR="${USER_HOME}/Library/Application Support/TelescopeNet/NodeAgent"
 LOG_DIR="${USER_HOME}/Library/Logs/TelescopeNet"
 PLIST_SRC="${APP_DIR}/Contents/Resources/com.telescopenet.nodeagent.plist"
 PLIST_DEST="${USER_HOME}/Library/LaunchAgents/com.telescopenet.nodeagent.plist"
 
-# ── Retire an old root-LaunchDaemon install, migrating its state ──────────────
+# ── Retire an old root-LaunchDaemon install (needs root; legacy only) ────────
 OLD_PLIST="/Library/LaunchDaemons/com.telescopenet.nodeagent.plist"
 OLD_DATA_DIR="/Library/Application Support/TelescopeNet/NodeAgent"
 if [ -f "${OLD_PLIST}" ]; then
-    echo "Retiring previous system-daemon install..."
-    launchctl bootout system "${OLD_PLIST}" 2>/dev/null || true
-    launchctl unload "${OLD_PLIST}" 2>/dev/null || true
-    rm -f "${OLD_PLIST}"
-    # Carry over node_id/pair_token/config so this doesn't register as a new
-    # node yet again -- the API key itself never persisted under the old
-    # daemon (that was the bug), so one more re-registration is unavoidable,
-    # but it'll be the last one: the new LaunchAgent can actually save it.
-    if [ -d "${OLD_DATA_DIR}" ] && [ ! -d "${DATA_DIR}" ]; then
-        mkdir -p "$(dirname "${DATA_DIR}")"
-        cp -R "${OLD_DATA_DIR}" "${DATA_DIR}"
-        # cp -R preserves the old root ownership; the agent now runs as the
-        # console user and needs to write these files (e.g. cloud_state.json).
-        chown -R "${CONSOLE_USER}:staff" "${DATA_DIR}"
-        echo "Migrated previous config/state from ${OLD_DATA_DIR}"
+    if [ "${AS_ROOT}" -eq 1 ]; then
+        echo "Retiring previous system-daemon install..."
+        launchctl bootout system "${OLD_PLIST}" 2>/dev/null || true
+        launchctl unload "${OLD_PLIST}" 2>/dev/null || true
+        rm -f "${OLD_PLIST}"
+    else
+        echo "NOTE: an old system-wide service (${OLD_PLIST}) from 2026-07 or"
+        echo "      earlier is still present. It is not used; an administrator"
+        echo "      can remove it with: sudo bash uninstall.sh"
     fi
 fi
+# Carry over node_id/pair_token/config from that install (readable by all).
+if [ -d "${OLD_DATA_DIR}" ] && [ ! -d "${DATA_DIR}" ]; then
+    as_user mkdir -p "$(dirname "${DATA_DIR}")"
+    as_user cp -R "${OLD_DATA_DIR}" "${DATA_DIR}" 2>/dev/null || true
+    echo "Migrated previous config/state from ${OLD_DATA_DIR}"
+fi
 
-# ── Create directories, owned by the console user ─────────────────────────────
-install -d -o "${CONSOLE_USER}" -g staff -m 755 "${DATA_DIR}"
-install -d -o "${CONSOLE_USER}" -g staff -m 755 "${DATA_DIR}/data"
-install -d -o "${CONSOLE_USER}" -g staff -m 755 "${DATA_DIR}/logs"
-install -d -o "${CONSOLE_USER}" -g staff -m 755 "${DATA_DIR}/fits_export"
-install -d -o "${CONSOLE_USER}" -g staff -m 755 "${DATA_DIR}/aavso_submissions"
-install -d -o "${CONSOLE_USER}" -g staff -m 755 "${LOG_DIR}"
-install -d -o "${CONSOLE_USER}" -g staff -m 755 "${USER_HOME}/Library/LaunchAgents"
+# ── Create directories, owned by the member ───────────────────────────────────
+for dir in "${DATA_DIR}" "${DATA_DIR}/data" "${DATA_DIR}/logs" \
+        "${DATA_DIR}/fits_export" "${DATA_DIR}/aavso_submissions" \
+        "${LOG_DIR}" "${USER_HOME}/Library/LaunchAgents"; do
+    as_user mkdir -p "${dir}"
+done
+# Credentials live in data/ (src/credential_store.py): private to the member.
+as_user chmod 700 "${DATA_DIR}/data"
 
 # ── Write config.yaml ──────────────────────────────────────────────────────────
 CONFIG="${DATA_DIR}/config.yaml"
@@ -82,115 +132,123 @@ fi
 if [ ! -f "${CONFIG}" ]; then
     if [ ! -f "${TEMPLATE}" ]; then
         echo "WARNING: config template missing — writing minimal config"
-        cat > "${CONFIG}" <<'YAML'
-cloud:
-  enabled: true
-  url: 'https://api.thetelescope.net'
-YAML
+        printf "cloud:\n  enabled: true\n  url: 'https://api.thetelescope.net'\n" \
+            | as_user tee "${CONFIG}" >/dev/null
     else
-        cp "${TEMPLATE}" "${CONFIG}"
+        as_user cp "${TEMPLATE}" "${CONFIG}"
         # Strip any leftover legacy activation-code placeholders.
-        sed -i '' "s/ACTIVATION_CODE_PLACEHOLDER//g" "${CONFIG}" 2>/dev/null || true
+        as_user sed -i '' "s/ACTIVATION_CODE_PLACEHOLDER//g" "${CONFIG}" 2>/dev/null || true
         echo "Config seeded — link from The Telescope Net app → Connect telescope"
     fi
 fi
-chown "${CONSOLE_USER}:staff" "${CONFIG}"
-chmod 600 "${CONFIG}"
+as_user chmod 600 "${CONFIG}"
 
 # ── Let the agent update itself ───────────────────────────────────────────────
-# The agent runs as the console user and swaps its own bundle's Contents when
-# a new release is out (src/self_update.py), so a fix reaches every node
-# without the member reinstalling or typing an admin password. That needs the
-# bundle owned by them. The new build is only accepted if its checksum matches
-# the release and, on a signed install, it carries the same signing team.
-chown -R "${CONSOLE_USER}:staff" "${APP_DIR}"
+# The agent swaps its own bundle's Contents when a new release is out
+# (src/self_update.py), so a fix reaches every node without the member
+# reinstalling or typing a password. In ~/Applications the bundle is already
+# theirs; a root-run install has to hand it over.
+if [ "${AS_ROOT}" -eq 1 ]; then
+    chown -R "${INSTALL_USER}:staff" "${APP_DIR}"
+fi
+
+# ── Stop whatever copy is running, wherever it lives ──────────────────────────
+if [ -f "${PLIST_DEST}" ]; then
+    user_launchctl bootout "gui/${INSTALL_UID}" "${PLIST_DEST}" 2>/dev/null || true
+fi
+as_user killall TelescopeNetNode 2>/dev/null || true
+
+# ── Retire an old /Applications copy, when that needs no password ─────────────
+# Earlier packages installed system-wide. Nothing points at that copy any
+# more (the LaunchAgent and the Claude configs are rewritten below to use
+# this one), so it is removed when this account may do so without an admin
+# password: /Applications is writable (an admin account, or root) and every
+# file in the old bundle is the member's. Otherwise it is left alone --
+# harmless, and the member can drag it to the Trash when convenient.
+SYSTEM_APP="/Applications/TelescopeNetNode.app"
+if [ "${APP_DIR}" != "${SYSTEM_APP}" ] && [ -d "${SYSTEM_APP}" ]; then
+    if as_user test -w /Applications && \
+            [ -z "$(find "${SYSTEM_APP}" ! -user "${INSTALL_USER}" -print -quit 2>/dev/null)" ]; then
+        as_user rm -rf "${SYSTEM_APP}" && \
+            echo "Removed the old copy at ${SYSTEM_APP}; using ${APP_DIR}."
+    else
+        echo "NOTE: an older copy is still at ${SYSTEM_APP}. It is no longer"
+        echo "      used. Drag it to the Trash whenever convenient."
+    fi
+fi
+for old in "/Applications/Telescope Net Setup.app" "/Applications/TelescopeNet.app"; do
+    if [ "${APP_ROOT}" != "/Applications" ] && [ -d "${old}" ] && as_user test -w /Applications && \
+            [ -z "$(find "${old}" ! -user "${INSTALL_USER}" -print -quit 2>/dev/null)" ]; then
+        as_user rm -rf "${old}" || true
+    fi
+done
 
 # ── Register the MCP server with Claude Desktop ───────────────────────────────
 # So members never hand-edit claude_desktop_config.json. That step is invisible
 # in an installer, easy to get subtly wrong, and fails silently -- the tools
 # simply never appear, with nothing to search for.
 #
-# The script merges one key and refuses to touch a config it cannot parse, so a
-# member's other MCP servers are never disturbed. Run as the console user: the
-# config lives in their home, and a root-owned file there would break Claude.
-# Never fatal -- Claude Desktop not being installed is a normal outcome.
+# The agent registers its own real path (wherever this app is), merges one key
+# and refuses to touch a config it cannot parse, so a member's other MCP
+# servers are never disturbed. A Claude Code entry the member made by hand is
+# repointed here too. Never fatal -- Claude not being installed is normal.
 AGENT_BIN="${APP_DIR}/Contents/MacOS/TelescopeNetNode"
-if [ -x "${AGENT_BIN}" ]; then
-    if sudo -u "${CONSOLE_USER}" "${AGENT_BIN}" --register-mcp \
-            --data-dir "${DATA_DIR}"; then
-# Whether this member already has an assistant that can drive the telescope.
-# Decided once so the open, the closing message and the registration note
-# cannot disagree with each other.
 HAS_ASSISTANT=0
-# Written as an `if` for legibility. (`[ -d x ] && VAR=1` also works here --
-# `set -e` does not fire on a failing AND-list in a loop body -- but a reader
-# has to know that to be sure, and this script is one people edit rarely.)
-if [ -d "/Applications/Claude.app" ]; then
+if [ -d "/Applications/Claude.app" ] || [ -d "${USER_HOME}/Applications/Claude.app" ]; then
     HAS_ASSISTANT=1
 fi
-
-        MCP_REGISTERED=1
-    else
-        echo "NOTE: could not register the MCP server automatically."
-        echo "      The telescope still works; AI control needs manual setup."
-    fi
+MCP_REGISTERED=0
+if as_user "${AGENT_BIN}" --register-mcp --data-dir "${DATA_DIR}"; then
+    MCP_REGISTERED=1
 else
-    echo "NOTE: node agent binary missing; skipping MCP registration."
+    echo "NOTE: could not register the MCP server automatically."
+    echo "      The telescope still works; AI control needs manual setup."
 fi
 
 # ── Star catalog ─────────────────────────────────────────────────────────────
-# Copied here, while we already have admin rights, so nobody is asked for their
-# password a second time. Never fatal: connect_my_telescope retries it.
-if [ -x "${AGENT_BIN}" ]; then
-    "${AGENT_BIN}" --install-star-catalog || \
-        echo "NOTE: the star catalog was not installed; it will be offered later."
-fi
+# Into ~/Library/Application Support/TelescopeNet/astap: no password. Never
+# fatal: connect_my_telescope retries it.
+as_user "${AGENT_BIN}" --install-star-catalog || \
+    echo "NOTE: the star catalog was not installed; it will be offered later."
 
 # ── Prevent idle sleep ─────────────────────────────────────────────────────────
-# Disable idle sleep on AC power (does not affect battery sleep)
-pmset -c sleep 0 2>/dev/null || true
-pmset -c disksleep 0 2>/dev/null || true
-echo "Power management configured: AC idle sleep disabled"
+# The agent keeps the Mac awake itself while it runs (caffeinate, see
+# sleep_prevention.py), so this is only a belt-and-braces extra when the
+# installer happens to run as root.
+if [ "${AS_ROOT}" -eq 1 ]; then
+    pmset -c sleep 0 2>/dev/null || true
+    pmset -c disksleep 0 2>/dev/null || true
+fi
 
 # ── Install and start the LaunchAgent, in the user's GUI session ──────────────
-# Unload any existing copy first
-if [ -f "${PLIST_DEST}" ]; then
-    launchctl bootout "gui/${CONSOLE_UID}" "${PLIST_DEST}" 2>/dev/null || true
-    sudo -u "${CONSOLE_USER}" launchctl unload "${PLIST_DEST}" 2>/dev/null || true
-fi
-# Also stop any already-running copy so the new one can bind :5173
-sudo -u "${CONSOLE_USER}" killall TelescopeNetNode 2>/dev/null || true
-
 if [ ! -f "${PLIST_SRC}" ]; then
     echo "ERROR: launchd plist missing at ${PLIST_SRC}"
     exit 1
 fi
 
-# Substitute the real home directory into the plist template, then install
-# it owned by the console user (launchd requires this for a user LaunchAgent).
-HOME_ESCAPED=$(printf '%s' "${USER_HOME}" | sed 's/[&/\]/\\&/g')
-sed "s|__HOME__|${HOME_ESCAPED}|g" "${PLIST_SRC}" > "${PLIST_DEST}"
-chown "${CONSOLE_USER}:staff" "${PLIST_DEST}"
-chmod 644 "${PLIST_DEST}"
+# Substitute the real home directory and app location into the plist template,
+# then install it owned by the member (launchd requires this for a LaunchAgent).
+sed_escape() { printf '%s' "$1" | sed 's/[&|\]/\\&/g'; }
+HOME_ESCAPED="$(sed_escape "${USER_HOME}")"
+APP_ESCAPED="$(sed_escape "${APP_DIR}")"
+sed -e "s|__HOME__|${HOME_ESCAPED}|g" -e "s|__APP__|${APP_ESCAPED}|g" "${PLIST_SRC}" \
+    | as_user tee "${PLIST_DEST}" >/dev/null
+as_user chmod 644 "${PLIST_DEST}"
 
-# Load and start as the console user (prefer modern bootstrap; fall back to load)
-if launchctl asuser "${CONSOLE_UID}" launchctl bootstrap "gui/${CONSOLE_UID}" "${PLIST_DEST}" 2>/dev/null; then
-    launchctl asuser "${CONSOLE_UID}" launchctl enable "gui/${CONSOLE_UID}/com.telescopenet.nodeagent" 2>/dev/null || true
-    launchctl asuser "${CONSOLE_UID}" launchctl kickstart -k "gui/${CONSOLE_UID}/com.telescopenet.nodeagent" 2>/dev/null || true
+# Load and start as the member (prefer modern bootstrap; fall back to load)
+if user_launchctl bootstrap "gui/${INSTALL_UID}" "${PLIST_DEST}" 2>/dev/null; then
+    user_launchctl enable "gui/${INSTALL_UID}/com.telescopenet.nodeagent" 2>/dev/null || true
+    user_launchctl kickstart -k "gui/${INSTALL_UID}/com.telescopenet.nodeagent" 2>/dev/null || true
 else
-    sudo -u "${CONSOLE_USER}" launchctl load -w "${PLIST_DEST}"
+    as_user launchctl load -w "${PLIST_DEST}"
 fi
-echo "Service installed and started: com.telescopenet.nodeagent (as ${CONSOLE_USER})"
+echo "Service installed and started: com.telescopenet.nodeagent (as ${INSTALL_USER})"
 
 # ── Open the UI for the logged-in desktop user ────────────────────────────────
 DASHBOARD_URL="http://localhost:5173"
-# Wait for the agent to bind its port, and remember whether it ever did.
-#
-# The old loop gave up after ten seconds and carried on regardless, so a first
-# run that took longer ended with a browser pointed at a refused connection.
-# Ten seconds is not enough on a first run: a freshly installed, unsigned
-# PyInstaller bundle pays Gatekeeper verification and a one-off unpack before
-# any of our code executes.
+# Wait for the agent to bind its port, and remember whether it ever did. A
+# first run pays Gatekeeper verification and a one-off unpack before any of
+# our code executes, so ten seconds is not enough.
 AGENT_READY=0
 for _ in $(seq 1 60); do
     if /usr/bin/curl -fsS "${DASHBOARD_URL}/api/status" >/dev/null 2>&1; then
@@ -206,16 +264,20 @@ fi
 
 # ── Setup assistant ──────────────────────────────────────────────────────────
 # Opened only on a computer that is not set up yet; an update has nothing to
-# ask. Owned by the member so it can move itself to the Trash when finished.
-SETUP_APP="/Applications/Telescope Net Setup.app"
+# ask. It moves itself to the Trash when finished.
+SETUP_APP="${APP_ROOT}/Telescope Net Setup.app"
 SETUP_OPENED=0
 if [ -d "${SETUP_APP}" ]; then
     if [ -f "${USER_HOME}/.telescopenet/mcp_session" ]; then
         rm -rf "${SETUP_APP}"
     else
-        chown -R "${CONSOLE_USER}:staff" "${SETUP_APP}"
-        if launchctl asuser "${CONSOLE_UID}" sudo -u "${CONSOLE_USER}" \
-                /usr/bin/open "${SETUP_APP}"; then
+        if [ "${AS_ROOT}" -eq 1 ]; then
+            chown -R "${INSTALL_USER}:staff" "${SETUP_APP}"
+            if launchctl asuser "${INSTALL_UID}" sudo -u "${INSTALL_USER}" -H \
+                    /usr/bin/open "${SETUP_APP}"; then
+                SETUP_OPENED=1
+            fi
+        elif /usr/bin/open "${SETUP_APP}"; then
             SETUP_OPENED=1
         fi
     fi
@@ -225,14 +287,9 @@ if [ "${SETUP_OPENED}" -eq 1 ]; then
 fi
 
 # ── Unwrap a Gatekeeper ".localized" quarantine rename ─────────────────────────
-# Kept for upgrades from installs that shipped the desktop app: the rename
-# leaves a stray folder in /Applications that confuses Finder whether or not
-# anything opens the bundle.
-# Because this .pkg (and the app inside it) aren't signed/notarized, macOS
-# Installer sometimes can't validate the payload during copy and defensively
-# renames the destination folder by appending ".localized", leaving the real
-# app nested one level inside it instead of at DESKTOP_APP. Self-heal that
-# here so members never have to do this by hand.
+# Kept for upgrades from installs that shipped the desktop app: an unsigned
+# payload could be renamed to "<name>.localized" with the real app nested one
+# level inside. Self-heal that so members never have to do it by hand.
 LOCALIZED_WRAPPER="${DESKTOP_APP%.app}.localized"
 if [ ! -d "${DESKTOP_APP}" ] && [ -d "${LOCALIZED_WRAPPER}/$(basename "${DESKTOP_APP}")" ]; then
     echo "Found Gatekeeper-renamed app at ${LOCALIZED_WRAPPER}; unwrapping..."
@@ -245,7 +302,7 @@ echo "Installation complete!"
 echo ""
 # Nothing else in the product mentions this, so if it is not said here a member
 # has no way of discovering that their telescope can be driven by asking.
-if [ "${MCP_REGISTERED:-0}" = "1" ]; then
+if [ "${MCP_REGISTERED}" = "1" ]; then
     if [ "${HAS_ASSISTANT}" -eq 1 ]; then
         echo "Quit and reopen Claude Desktop, then say: connect my telescope"
         echo "(It only notices new tools when it starts.)"
@@ -262,11 +319,12 @@ if [ "${MCP_REGISTERED:-0}" = "1" ]; then
 fi
 echo "Say to Claude Desktop or ChatGPT:  connect my telescope"
 echo "Dashboard:   ${DASHBOARD_URL}"
-echo "Service:     com.telescopenet.nodeagent (gui/${CONSOLE_UID})"
+echo "App:         ${APP_DIR}"
+echo "Service:     com.telescopenet.nodeagent (gui/${INSTALL_UID})"
 echo "Logs:        ${LOG_DIR}/node_agent.log"
 echo ""
-echo "To stop / uninstall later:"
-echo "  launchctl bootout gui/${CONSOLE_UID} ${PLIST_DEST}"
+echo "To stop / uninstall later (no password needed):"
+echo "  launchctl bootout gui/${INSTALL_UID} ${PLIST_DEST}"
 echo "  rm -f ${PLIST_DEST}"
-echo "  sudo rm -rf ${APP_DIR} ${DESKTOP_APP}"
+echo "  rm -rf \"${APP_DIR}\" \"${DESKTOP_APP}\""
 echo ""

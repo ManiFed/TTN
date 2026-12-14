@@ -23,24 +23,29 @@ class KeychainReadDeniedTest(TempCwdTestCase):
         cs.reset_for_tests()
         super().tearDown()
 
-    def test_denied_read_uses_the_encrypted_copy(self):
-        with patch.object(keyring, "set_password", return_value=None):
-            self.assertEqual(cs.set_password("cloud-api-key", "sekret"), "keyring")
-        with patch.object(keyring, "get_password", side_effect=DENIED):
+    def test_saved_key_is_read_from_the_file_without_asking_the_keychain(self):
+        with patch.object(keyring, "set_password") as put:
+            self.assertEqual(cs.set_password("cloud-api-key", "sekret"), "encrypted_file")
+        put.assert_not_called()
+        with patch.object(keyring, "get_password", side_effect=DENIED) as get:
             self.assertEqual(cs.get_password("cloud-api-key"), "sekret")
+        get.assert_not_called()
         snap = cs.status_snapshot()
-        self.assertTrue(snap["credential_store_read_denied"])
+        self.assertFalse(snap["credential_store_read_denied"])
         self.assertEqual(snap["credential_store_backend"], "encrypted_file")
-        self.assertIn("encrypted copy", snap["credential_store_problem"])
+        self.assertIsNone(snap["credential_store_problem"])
 
-    def test_a_keychain_only_key_is_mirrored_when_read(self):
-        # Installs from before the mirror existed held the key only in the
-        # keychain; the first successful read now keeps a copy.
-        with patch.object(keyring, "get_password", return_value="old-install-key"):
+    def test_a_keychain_only_key_is_moved_to_the_file(self):
+        # Installs from before the file store held the key only in the
+        # keychain; the first read moves it and removes the keychain copy.
+        with patch.object(keyring, "get_password", return_value="old-install-key"), \
+                patch.object(keyring, "delete_password") as delete:
             self.assertEqual(cs.get_password("cloud-api-key"), "old-install-key")
+        delete.assert_called_once_with("the-telescope-node", "cloud-api-key")
         cs.reset_for_tests()
-        with patch.object(keyring, "get_password", side_effect=DENIED):
+        with patch.object(keyring, "get_password", side_effect=DENIED) as get:
             self.assertEqual(cs.get_password("cloud-api-key"), "old-install-key")
+        get.assert_not_called()
 
     def test_denied_with_no_copy_says_why(self):
         with patch.object(keyring, "get_password", side_effect=DENIED):
@@ -48,12 +53,20 @@ class KeychainReadDeniedTest(TempCwdTestCase):
         problem = cs.status_snapshot()["credential_store_problem"]
         self.assertIn("keychain access was denied", problem)
         self.assertIn("not signed in to the cloud", problem)
+        self.assertIn("never shows", problem)
+
+    def test_interaction_not_allowed_counts_as_denied(self):
+        # What a read returns once keychain dialogs are switched off.
+        silent = keyring.errors.KeyringError(
+            "Can't fetch password from system (-25308, 'User interaction is not allowed.')")
+        with patch.object(keyring, "get_password", side_effect=silent):
+            self.assertIsNone(cs.get_password("cloud-api-key"))
+        self.assertTrue(cs.status_snapshot()["credential_store_read_denied"])
 
     def test_valid_api_key_with_missing_recovery_token_is_still_signed_in(self):
         # install_credentials() accepts credentials without a recovery token,
         # so a denied read of that optional account must not read as signed out.
-        with patch.object(keyring, "set_password", return_value=None):
-            cs.set_password("cloud-api-key", "sekret")
+        cs.set_password("cloud-api-key", "sekret")
         with patch.object(keyring, "get_password", side_effect=DENIED):
             self.assertEqual(cs.get_password("cloud-api-key"), "sekret")
             self.assertIsNone(cs.get_password("cloud-recovery-token"))
@@ -66,16 +79,14 @@ class KeychainReadDeniedTest(TempCwdTestCase):
         self.assertIn("recovery token", problem)
 
     def test_recovery_token_read_order_does_not_matter(self):
-        with patch.object(keyring, "set_password", return_value=None):
-            cs.set_password("cloud-api-key", "sekret")
+        cs.set_password("cloud-api-key", "sekret")
         with patch.object(keyring, "get_password", side_effect=DENIED):
             self.assertIsNone(cs.get_password("cloud-recovery-token"))
             self.assertEqual(cs.get_password("cloud-api-key"), "sekret")
         self.assertNotIn("not signed in", cs.status_snapshot()["credential_store_problem"])
 
     def test_missing_api_key_is_signed_out_even_with_a_recovery_token(self):
-        with patch.object(keyring, "set_password", return_value=None):
-            cs.set_password("cloud-recovery-token", "recover")
+        cs.set_password("cloud-recovery-token", "recover")
         with patch.object(keyring, "get_password", side_effect=DENIED):
             self.assertIsNone(cs.get_password("cloud-api-key"))
             self.assertEqual(cs.get_password("cloud-recovery-token"), "recover")
@@ -86,6 +97,7 @@ class KeychainReadDeniedTest(TempCwdTestCase):
         with patch.object(keyring, "get_password", side_effect=DENIED) as get:
             cs.get_password("cloud-api-key")
             cs.get_password("cloud-recovery-token")
+            cs.get_password("cloud-api-key")
         self.assertEqual(get.call_count, 1)
         with patch.object(keyring, "set_password") as put:
             self.assertEqual(cs.set_password("cloud-api-key", "fresh"), "encrypted_file")
@@ -93,6 +105,12 @@ class KeychainReadDeniedTest(TempCwdTestCase):
         put.assert_not_called()
         self.assertEqual(cs.get_password("cloud-api-key"), "fresh")
         self.assertNotIn("not signed in", cs.status_snapshot()["credential_store_problem"])
+
+    def test_an_empty_keychain_is_looked_at_once(self):
+        with patch.object(keyring, "get_password", return_value=None) as get:
+            for _ in range(5):
+                self.assertIsNone(cs.get_password("cloud-api-key"))
+        self.assertEqual(get.call_count, 1)
 
     def test_other_read_errors_still_try_the_keychain_next_time(self):
         glitch = keyring.errors.KeyringError("temporary glitch")
@@ -104,7 +122,8 @@ class KeychainReadDeniedTest(TempCwdTestCase):
 
     def test_read_denial_patterns(self):
         for text in ("Keychain Access Denied", "(-128, 'errSecUserCanceled')",
-                     "User canceled the operation", "errSecAuthFailed -25293"):
+                     "User canceled the operation", "errSecAuthFailed -25293",
+                     "(-25308, 'User interaction is not allowed.')"):
             self.assertTrue(cs.is_keychain_read_denied(keyring.errors.KeyringError(text)), text)
         self.assertFalse(cs.is_keychain_read_denied(keyring.errors.KeyringError("item not found")))
 

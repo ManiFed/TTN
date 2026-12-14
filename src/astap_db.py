@@ -6,9 +6,16 @@ import re
 from pathlib import Path
 from typing import Optional
 
-#: Where ASTAP's installers put the databases, in search order, per platform.
+#: The member's own catalog folder on macOS. The node installs databases here,
+#: so no administrator password is ever needed; ASTAP is always given the
+#: folder explicitly (-d), so it does not have to be a system location.
+USER_CATALOG_DIR = (Path.home() / "Library" / "Application Support"
+                    / "TelescopeNet" / "astap")
+
+#: Where databases are looked for, in search order, per platform: the
+#: member's own folder first, then where ASTAP's own installers put them.
 CATALOG_DIRS: dict[str, list[Path]] = {
-    "Darwin": [Path("/usr/local/opt/astap"), Path("/opt/astap")],
+    "Darwin": [USER_CATALOG_DIR, Path("/usr/local/opt/astap"), Path("/opt/astap")],
     "Linux": [Path("/opt/astap"), Path("/usr/share/astap/data")],
 }
 

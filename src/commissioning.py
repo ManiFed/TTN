@@ -178,10 +178,11 @@ class CommissioningManager:
             ),
             "credential_store": self._check(
                 bool(runtime.get("credential_store_ok", True)),
-                "System keychain rejected cloud credentials this session — "
-                "a restart will orphan this node's history instead of "
-                "self-healing" if not runtime.get("credential_store_ok", True)
-                else "Cloud credentials persisted to system keychain",
+                "Cloud credentials could not be saved to the node's data "
+                "folder this session — a restart will orphan this node's "
+                "history instead of self-healing"
+                if not runtime.get("credential_store_ok", True)
+                else "Cloud credentials saved in the node's data folder",
                 blocking=False,
             ),
             "science_frame": self._science_frame_check(),

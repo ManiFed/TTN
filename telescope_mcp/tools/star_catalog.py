@@ -18,20 +18,18 @@ running that installer — which is hnsky.org's own executable, not notarized
 under this app's developer ID, and would fail Gatekeeper if it ever picked
 up a quarantine flag — this expands the .pkg with `pkgutil --expand-full`
 (pure extraction, no code execution, no Gatekeeper involvement) and copies
-the resulting payload into place itself. The destination is a system
-location (/usr/local/opt/astap), so that copy still needs admin approval,
-obtained through macOS's own `osascript ... with administrator privileges`,
-which pops the normal authentication dialog itself; the password never
-passes through this process or the assistant. Other platforms get the
-download link and manual instructions instead of a guessed, unverified
-silent-install path.
+the resulting payload into the member's own catalog folder
+(~/Library/Application Support/TelescopeNet/astap), which needs no
+administrator password: the plate solver always passes that folder to ASTAP
+with -d, so it does not have to be ASTAP's system location
+(/usr/local/opt/astap), which an earlier release copied into behind an admin
+prompt. Other platforms get the download link and manual instructions instead
+of a guessed, unverified silent-install path.
 """
 
 from __future__ import annotations
 
-import os
 import platform
-import shlex
 import shutil
 import ssl
 import subprocess
@@ -44,6 +42,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from src.astap_db import CATALOG_DIRS as _CATALOG_DIRS
+from src.astap_db import USER_CATALOG_DIR as _USER_CATALOG_DIR
 from src.astap_db import MIN_FOV_DEG, coverage_warning, find_databases, has_databases
 
 try:
@@ -154,46 +153,18 @@ def _expand_pkg_payload(pkg_path: Path, expand_dir: Path) -> tuple[Path, str] | 
     return payload_dir, install_location
 
 
-def _copy_payload_as_admin(payload_dir: Path, dest: str) -> dict | None:
-    """Copy an already-extracted payload into a system path, admin-approved.
+def _copy_payload(payload_dir: Path, dest: Path) -> dict | None:
+    """Copy an already-extracted catalog payload into the member's folder.
 
-    Returns None on success, or an error dict on failure. `dest` must already
-    be one of the known catalog directories -- checked by the caller, since
-    this runs with elevated privileges.
+    Returns None on success, or an error dict on failure. No administrator
+    rights are involved: `dest` is under the member's own Library.
     """
-    if getattr(os, "geteuid", lambda: -1)() == 0:
-        # The installer already has the rights; asking again would be a second
-        # password prompt for nothing.
-        try:
-            shutil.copytree(payload_dir, dest, dirs_exist_ok=True)
-        except OSError as exc:
-            return {"installed": False,
-                    "detail": f"Could not copy the catalog into place: {exc}"}
-        return None
-
-    script = (
-        'do shell script "mkdir -p ' + shlex.quote(dest) +
-        ' && cp -R ' + shlex.quote(str(payload_dir)) + '/. ' +
-        shlex.quote(dest) + '/" with administrator privileges'
-    )
     try:
-        result = subprocess.run(
-            ["osascript", "-e", script],
-            capture_output=True, text=True, timeout=600,
-        )
-    except Exception as exc:
+        dest.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(payload_dir, dest, dirs_exist_ok=True)
+    except OSError as exc:
         return {"installed": False,
-                "detail": f"Could not copy the catalog into place: {exc}"}
-
-    if result.returncode != 0:
-        return {
-            "installed": False,
-            "detail": (
-                "Install did not complete — either the admin prompt "
-                "was cancelled, or it failed:\n"
-                f"{(result.stderr or result.stdout).strip()[:500]}"
-            ),
-        }
+                "detail": f"Could not copy the catalog into {dest}: {exc}"}
     return None
 
 
@@ -219,7 +190,7 @@ def install_catalog(size: str = "d20") -> dict:
     if system == "Darwin" and size == _BUNDLED_CATALOG_SIZE:
         bundled = _bundled_catalog_payload()
         if bundled is not None:
-            error = _copy_payload_as_admin(bundled, str(_CATALOG_DIRS["Darwin"][0]))
+            error = _copy_payload(bundled, _USER_CATALOG_DIR)
             if error is not None:
                 return error
             installed = catalog_installed()
@@ -295,7 +266,9 @@ def install_catalog(size: str = "d20") -> dict:
                           f"reported by the downloaded package.",
             }
 
-        error = _copy_payload_as_admin(payload_dir, dest)
+        # The package names ASTAP's system folder; it goes into the member's
+        # own folder instead, which needs no password and is searched first.
+        error = _copy_payload(payload_dir, _USER_CATALOG_DIR)
         if error is not None:
             return error
 
@@ -329,10 +302,9 @@ def register(server) -> None:
         this to upgrade to a denser catalog, or if that auto-install was
         skipped for some reason. On macOS this downloads the official .pkg
         from hnsky.org's distribution (D20/D50/D80) and copies its contents
-        into place directly (no installer executable runs), which pops
-        macOS's own admin authentication dialog for the copy — approve it
-        there, not here. On other platforms this only returns the download
-        link; install it by hand.
+        into the member's own catalog folder directly (no installer
+        executable runs and no password is asked for). On other platforms
+        this only returns the download link; install it by hand.
         """
         return install_catalog(size)
 

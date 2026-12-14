@@ -146,7 +146,9 @@ if [ -n "${SIGN_ID}" ]; then
 fi
 
 # Not relocatable: the installer must not "upgrade" a copy it finds in the
-# Trash instead of putting a fresh one in Applications.
+# Trash instead of putting a fresh one in Applications. The payload root is
+# "Applications/..." with install-location "/", which in the per-user domain
+# (see distribution.xml below) means ~/Applications.
 COMPONENT_PLIST="${DIST_DIR}/components.plist"
 pkgbuild --analyze --root "${PKG_STAGING}" "${COMPONENT_PLIST}"
 i=0
@@ -206,7 +208,10 @@ cat > "${DIST_DIR}/distribution.xml" <<EOF
     <title>The Telescope Net ${VERSION}</title>
     <welcome file="welcome.html" mime-type="text/html"/>
     <conclusion file="conclusion.html" mime-type="text/html"/>
-    <options customize="never" require-scripts="true" rootVolumeOnly="true"/>
+    <options customize="never" require-scripts="true"/>
+    <!-- Per-user install only: the app goes to ~/Applications and Installer
+         never asks for an administrator password (no localSystem domain). -->
+    <domains enable_anywhere="false" enable_currentUserHome="true" enable_localSystem="false"/>
     <choices-outline>
         <line choice="default">
             <line choice="org.telescopenet.nodeagent"/>
@@ -245,6 +250,13 @@ for elem in root.iter():
         continue
     if not (resources / path).is_file():
         errors.append(f"<{tag} file={path!r}> missing under {resources}")
+# The package must stay per-user: a localSystem domain brings back the admin
+# password prompt that a standard account cannot get past.
+domains = [e for e in root.iter() if e.tag.split("}")[-1] == "domains"]
+if (len(domains) != 1 or domains[0].get("enable_currentUserHome") != "true"
+        or domains[0].get("enable_localSystem") != "false"
+        or domains[0].get("enable_anywhere") != "false"):
+    errors.append('<domains> must enable only currentUserHome (no admin prompt)')
 if errors:
     print("ERROR: distribution.xml resource check failed:")
     for e in errors:

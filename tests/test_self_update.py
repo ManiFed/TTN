@@ -351,6 +351,98 @@ class BundleSafetyTest(_UpdaterBase):
         self.assertNotIn("app_bundle_broken", self.names())
 
 
+class StagingAndLockTest(_UpdaterBase):
+    """#256: staging is per-attempt, and one process updates at a time."""
+
+    def test_each_attempt_stages_in_its_own_folder_and_cleans_up(self):
+        seen = []
+        upd = self.updater()
+        real_download = upd._download
+
+        def download(url, dest):
+            seen.append(dest.parent)
+            real_download(url, dest)
+
+        upd._download = download
+        self.assertEqual(self.run_check(upd), "installed")
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0].name.startswith(self_update.STAGING_PREFIX))
+        self.assertEqual(seen[0].parent, self.app)
+        self.assertEqual(list(self.app.glob(".update-staging*")), [])
+
+    def test_leftover_staging_from_a_crash_is_removed(self):
+        (self.app / (self_update.STAGING_PREFIX + "old") / "junk").mkdir(parents=True)
+        (self.app / ".update-staging").mkdir()
+        self.assertEqual(self.run_check(self.updater()), "installed")
+        self.assertEqual(list(self.app.glob(".update-staging*")), [])
+
+    def test_another_process_updating_means_busy_not_broken(self):
+        upd = self.updater()
+        other = self.updater()
+        with other._exclusive():
+            self.assertEqual(self.run_check(upd), "busy")
+        self.assertEqual(self.installed(), "1.2.0")
+        self.assertNotIn("update_failed", [n for n, _ in self.events])
+
+    def test_app_removed_mid_check_fails_before_changing_anything(self):
+        upd = self.updater()
+        real = upd._preflight
+
+        def preflight():
+            real()
+            shutil.rmtree(self.app)      # something else deletes the app
+
+        upd._preflight = preflight
+        self.assertEqual(self.run_check(upd), "failed")
+        self.assertIn("app_bundle_broken", [n for n, _ in self.events])
+
+
+class RepairTest(_UpdaterBase):
+    """#256: a missing user-level app is put back at the same path."""
+
+    def test_missing_app_is_restored_from_the_release(self):
+        shutil.rmtree(self.app)
+        upd = self.updater(current="1.2.0")
+        with patch.object(self_update.telemetry, "event",
+                          side_effect=lambda n, **k: self.events.append((n, k))):
+            self.assertIsNotNone(upd.check_bundle())
+            self.assertEqual(upd.repair(), "repaired")
+        self.assertEqual(self.installed(), "1.3.0")
+        self.assertTrue((self.app / "Contents" / "MacOS" / "TelescopeNetNode").is_file())
+        self.assertIsNone(upd.bundle_problem())
+        self.assertIn("app_repaired", [n for n, _ in self.events])
+        self.assertEqual(list(self.app.parent.glob(".*repair-*")), [])
+        self.assertEqual(self.restarts, 0, "repair never restarts the node")
+
+    def test_app_without_executable_is_replaced(self):
+        (self.app / "Contents" / "MacOS" / "TelescopeNetNode").unlink()
+        upd = self.updater()
+        with patch.object(self_update.telemetry, "event"):
+            self.assertEqual(upd.repair(), "repaired")
+        self.assertTrue((self.app / "Contents" / "MacOS" / "TelescopeNetNode").is_file())
+        self.assertFalse((self.app.parent / ".TelescopeNetNode.app.broken").exists())
+
+    def test_healthy_app_is_left_alone(self):
+        self.assertEqual(self.updater().repair(), "ok")
+
+    def test_folder_that_needs_admin_is_not_touched(self):
+        shutil.rmtree(self.app)
+        upd = self.updater(current="1.2.0")
+        with patch.object(self_update.os, "access", return_value=False):
+            self.assertEqual(upd.repair(), "cannot_repair")
+        self.assertFalse(self.app.exists())
+
+    def test_bad_checksum_leaves_nothing_behind(self):
+        shutil.rmtree(self.app)
+        upd = self.updater(sha="0" * 64, current="1.2.0")
+        with patch.object(self_update.telemetry, "event",
+                          side_effect=lambda n, **k: self.events.append((n, k))):
+            self.assertEqual(upd.repair(), "failed")
+        self.assertFalse(self.app.exists())
+        self.assertEqual(list(self.app.parent.iterdir()), [])
+        self.assertIn("app_repair_failed", [n for n, _ in self.events])
+
+
 class VersionTest(unittest.TestCase):
     def test_compare(self):
         self.assertTrue(app_version.is_newer("1.10.0", "1.9.9"))

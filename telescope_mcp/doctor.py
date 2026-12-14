@@ -74,6 +74,15 @@ def _registered(base: str = "") -> dict:
                    f"Listed in {path.name}.")
 
 
+def _installed_executable():
+    """The packaged agent on this Mac, wherever it is installed, or None."""
+    try:
+        from src.install_location import installed_executable
+        return installed_executable()
+    except Exception:
+        return None
+
+
 def _command_starts(base: str = "") -> dict:
     path = register_client.config_path()
     data, error = register_client.load(path)
@@ -85,11 +94,21 @@ def _command_starts(base: str = "") -> dict:
 
     command = entry.get("command", "")
     if not os.path.exists(command):
+        installed = _installed_executable()
+        if installed and str(installed) != command:
+            return _result(
+                "the telescope answers Claude", False,
+                f"Claude is told to run {command}, which is not there. The "
+                f"node software is installed at {installed}.",
+                f"Run '{installed}' --register-mcp to point Claude at it "
+                "(the running node also does this by itself within five "
+                "minutes), then quit and reopen Claude.")
         return _result(
             "the telescope answers Claude", False,
             f"Claude is told to run {command}, which is not there.",
             "Reinstall from thetelescope.net -- the entry points at software "
-            "that has moved or been deleted.")
+            "that has moved or been deleted. No administrator password is "
+            "needed; it installs into your own Applications folder.")
 
     request = json.dumps({
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -113,10 +132,10 @@ def _command_starts(base: str = "") -> dict:
         # PYTHONPATH the process dies before answering (server disconnected).
         if "No module named 'src'" in err or 'No module named "src"' in err:
             if platform.system() == "Darwin":
-                register_cmd = (
-                    "/Applications/TelescopeNetNode.app/Contents/MacOS/"
-                    "TelescopeNetNode --register-mcp"
-                )
+                exe = _installed_executable() or (
+                    "~/Applications/TelescopeNetNode.app/Contents/MacOS/"
+                    "TelescopeNetNode")
+                register_cmd = f"{exe} --register-mcp"
                 quit_hint = "fully quit Claude (Cmd-Q) and reopen it"
             else:
                 register_cmd = "the installed TelescopeNetNode --register-mcp"

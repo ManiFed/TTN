@@ -16,8 +16,8 @@ Reads config["cloud"]:
 Behaviour:
     • registers automatically when no credentials exist; the node ID and
       pairing token live in data/cloud_state.json, while the API key lives in
-      the OS credential store (with encrypted-file fallback for headless Mac
-      keychain -61 failures — see src/credential_store.py)
+      the node's own 0600 encrypted file under data/ -- never the macOS
+      keychain, so no password dialog can appear (see src/credential_store.py)
     • sends heartbeats with optional local conditions from a callback
     • polls for the current observation plan; when the plan_id changes,
       invokes on_plan(items, contingencies) with node-schedule-format items
@@ -158,7 +158,7 @@ class CloudCommunicator:
         # initialize those fields (and a dict) before loading persisted state.
         self.status: dict = {
             "credential_store_ok": True,
-            "credential_store_backend": "keyring",
+            "credential_store_backend": "encrypted_file",
             "credential_store_error": None,
         }
         self._load_state()
@@ -549,20 +549,13 @@ class CloudCommunicator:
 
     def _save_state(self) -> None:
         # API keys must never be written plaintext to cloud_state.json.
-        # Prefer the OS keyring; on headless Mac -61 (and similar) fall back
-        # to an encrypted file under data/ so restart keeps the same node id.
+        # They go to the node's own encrypted file under data/ (never the
+        # keychain, so no dialog), which keeps the same node id across restarts.
         if self._api_key:
             try:
                 backend = credential_store.set_password(
                     _KEYRING_ACCOUNT, self._api_key)
-                if backend != "keyring":
-                    logger.warning(
-                        "Cloud API key persisted via fallback after keyring "
-                        "failure — node identity will survive restart, but fix "
-                        "keychain access for this LaunchAgent/user if possible "
-                        "(%s)",
-                        credential_store.last_error() or "keyring unavailable",
-                    )
+                logger.debug("Cloud API key saved (%s)", backend)
             except keyring.errors.KeyringError as exc:
                 logger.error(
                     "Could not persist cloud API key to keyring or encrypted "
