@@ -144,6 +144,28 @@ class SeestarRpcParkTests(unittest.TestCase):
                 c.park()
         self.assertIn("motor stall", str(cm.exception))
 
+    def test_event_coalesced_with_the_reply_is_not_lost(self):
+        """Review #321: a ScopeHome failure in the same read as the ack."""
+        sock = FakeSeestarSocket({
+            "get_verify_str": no_auth,
+            "scope_park": lambda m: [ok(m), {"Event": "ScopeHome", "state": "fail",
+                                             "error": "arm blocked"}],
+            "get_device_state": device_state(False)})
+        real_sendall = sock.sendall
+
+        def coalescing_sendall(data):
+            real_sendall(data)
+            if sock.outbox:
+                sock.outbox[:] = [b"".join(sock.outbox)]
+        sock.sendall = coalescing_sendall
+        c, _ = client(sock)
+        with c:
+            with self.assertRaises(SeestarRpcError) as cm:
+                c.park(timeout=60)
+        self.assertIn("arm blocked", str(cm.exception))
+        # Failure is seen from the coalesced event before any state poll.
+        self.assertEqual(sock.methods().count("get_device_state"), 0)
+
     def test_park_that_never_closes_times_out(self):
         sock = FakeSeestarSocket({
             "get_verify_str": no_auth, "scope_park": lambda m: [ok(m)],

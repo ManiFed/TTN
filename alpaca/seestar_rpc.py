@@ -197,13 +197,19 @@ class SeestarRpcClient:
             raise SeestarRpcError(f"Seestar control link failed: {exc}") from exc
         deadline = self._clock() + (self._reply_timeout if timeout is None else timeout)
         while True:
+            reply = None
+            # Keep the whole batch: one recv() can carry the reply and the
+            # event that follows it (e.g. a ScopeHome failure after the
+            # scope_park acknowledgement).
             for obj in self._read_lines(deadline):
-                if obj.get("id") == cmd_id:
-                    if check:
-                        self._check(method, obj)
-                    return obj
-                if "Event" in obj:
+                if reply is None and obj.get("id") == cmd_id:
+                    reply = obj
+                elif "Event" in obj:
                     self.events.append(obj)
+            if reply is not None:
+                if check:
+                    self._check(method, reply)
+                return reply
             if self._clock() >= deadline:
                 raise SeestarRpcError(f"Seestar did not answer {method} in time")
 
