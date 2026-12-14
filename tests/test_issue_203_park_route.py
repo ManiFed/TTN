@@ -10,6 +10,8 @@ class ParkRouteReplyTests(unittest.TestCase):
     def setUp(self):
         self.client = dash.app.test_client()
         self.tel = MagicMock()
+        self.tel.last_park_detail = None
+        self.tel.is_parked.return_value = False
         patcher = patch.object(dash, "_tel", self.tel)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -19,16 +21,19 @@ class ParkRouteReplyTests(unittest.TestCase):
 
     def test_parked(self):
         self.tel.park.return_value = "parked"
+        self.tel.is_parked.return_value = True
         reply = self.park()
         self.assertEqual(reply.status_code, 200)
-        self.assertEqual(reply.get_json(), {"ok": True, "result": "parked"})
+        self.assertEqual(reply.get_json(),
+                         {"ok": True, "result": "parked", "parked": True})
 
     def test_tracking_stopped(self):
         self.tel.park.return_value = "tracking_stopped"
         reply = self.park()
         self.assertEqual(reply.status_code, 200)
         self.assertEqual(reply.get_json(),
-                         {"ok": True, "result": "tracking_stopped"})
+                         {"ok": True, "result": "tracking_stopped",
+                          "parked": False})
 
     def test_failure_is_http_500(self):
         self.tel.park.side_effect = RuntimeError("mount jammed")
@@ -46,7 +51,8 @@ class ParkRouteReplyTests(unittest.TestCase):
                 reply = self.park()
             self.assertEqual(reply.status_code, 200)
             self.assertEqual(reply.get_json(),
-                             {"ok": True, "result": "pending"})
+                             {"ok": True, "result": "pending",
+                              "parked": None})
         finally:
             release.set()
             for thread in threading.enumerate():

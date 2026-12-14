@@ -6760,6 +6760,39 @@ def api_connect():
     return jsonify(body), status
 
 
+def _attach_seestar_native_park(tel, host: str, device_name: str, cfg: dict) -> bool:
+    """Give a Seestar a real park through its native control (issue #203).
+
+    Only for a device whose ALPACA name identifies a Seestar, at a LAN
+    address. It is used only if the ALPACA driver answers Park with 1024.
+    Disable with seestar.native_park: false; seestar.rpc_key_path points at
+    an operator-supplied key for firmware 7.18+ (none is shipped).
+    """
+    scfg = cfg.get("seestar") or {}
+    if not scfg.get("native_park", True):
+        return False
+    try:
+        from alpaca.discovery import is_verified_seestar
+        if not is_verified_seestar(device_name):
+            return False
+        from alpaca.seestar_rpc import SeestarNativeMount, SeestarRpcError
+        try:
+            native = SeestarNativeMount(
+                host,
+                key_path=scfg.get("rpc_key_path") or None,
+                timeout=float(scfg.get("native_park_timeout_s", 120)),
+            )
+        except SeestarRpcError as exc:
+            logger.info("Seestar native park unavailable: %s", exc)
+            return False
+        tel.set_native_mount(native)
+        logger.info("Seestar native park enabled (fallback for ALPACA Park 1024)")
+        return True
+    except Exception as exc:  # noqa: BLE001 -- connect must not fail on this
+        logger.warning("Could not enable Seestar native park: %s", exc)
+        return False
+
+
 def _do_connect(host: str, port: int, set_as_default: bool = False) -> tuple[dict, int]:
     """Connect telescope/camera/focuser/filter wheel/cover at *host:port*.
 
@@ -6817,6 +6850,7 @@ def _do_connect(host: str, port: int, set_as_default: bool = False) -> tuple[dic
                                 tel_device_name, tel_serial or "(none)")
                 except Exception as exc:
                     logger.warning("Could not save telescope identity: %s", exc)
+            _attach_seestar_native_park(_tel, host, tel_device_name, cfg)
             if _safety_mgr is not None:
                 _safety_mgr.attach_telescope(_tel)
             # Issue #149: the Seestar forgets its clock/site on power-off.
@@ -7254,13 +7288,28 @@ def api_unpark():
 
 
 # How long the park route waits for an outcome before replying "pending".
+# A caller may ask to wait longer (the MCP node_park waits for a native
+# Seestar park, which folds the arm in ~10-30 s), up to the cap.
 _PARK_REPLY_WAIT_S = 5
+_PARK_REPLY_WAIT_MAX_S = 110
 
 
 @app.route("/api/telescope/park", methods=["POST"])
 def api_park():
-    if _tel is None:
+    tel = _tel
+    if tel is None:
         return jsonify({"error": "Telescope not connected"}), 400
+
+    body = request.get_json(silent=True)
+    wait_s = float(_PARK_REPLY_WAIT_S)
+    if isinstance(body, dict) and body.get("wait_s") is not None:
+        try:
+            wait_s = float(body["wait_s"])
+        except (TypeError, ValueError):
+            return jsonify({"error": "wait_s must be a number"}), 400
+        if not math.isfinite(wait_s):
+            return jsonify({"error": "wait_s must be a number"}), 400
+        wait_s = min(max(wait_s, 0.0), float(_PARK_REPLY_WAIT_MAX_S))
 
     outcome: dict = {}
 
@@ -7269,10 +7318,21 @@ def api_park():
             _state["telescope"]["busy"] = True
         try:
             with _device_lock:
-                result = _tel.park()
+                result = tel.park()
+                detail = getattr(tel, "last_park_detail", None)
+                if isinstance(detail, str) and detail:
+                    outcome["detail"] = detail
+                # Report the mount's own state after the park, not the
+                # command's echo (issue #203).
+                try:
+                    outcome["parked"] = bool(tel.is_parked())
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Park: atpark read failed: %s", exc)
+                    outcome["parked"] = None
             outcome["result"] = result if isinstance(result, str) else "parked"
             if outcome["result"] == "tracking_stopped":
-                logger.info("Park unsupported by driver — tracking stopped instead")
+                logger.info("Park unavailable — tracking stopped instead (%s)",
+                            outcome.get("detail", ""))
             else:
                 logger.info("Park complete — mount stowed")
         except Exception as exc:
@@ -7286,16 +7346,20 @@ def api_park():
     t = threading.Thread(target=_do, daemon=True, name="tel-park")
     t.start()
     logger.info("Park commanded")
-    # Park can take minutes on real hardware; wait briefly so a fast outcome
+    # Park can take minutes on real hardware; wait so a fast outcome
     # (including the tracking-stopped fallback or a failure) is reported
     # truthfully instead of always claiming ok (issue #203).
-    t.join(timeout=_PARK_REPLY_WAIT_S)
+    t.join(timeout=wait_s)
     if "result" not in outcome:
-        return jsonify({"ok": True, "result": "pending"})
+        return jsonify({"ok": True, "result": "pending", "parked": None})
     if outcome["result"] == "failed":
         return jsonify({"ok": False, "result": "failed",
                         "error": outcome.get("error", "")}), 500
-    return jsonify({"ok": True, "result": outcome["result"]})
+    reply = {"ok": True, "result": outcome["result"],
+             "parked": outcome.get("parked")}
+    if "detail" in outcome:
+        reply["detail"] = outcome["detail"]
+    return jsonify(reply)
 
 
 def _command_arm(action: str):

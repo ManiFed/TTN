@@ -359,9 +359,18 @@ def register(server, agent: AgentClient) -> None:
 
     @server.tool()
     def node_park() -> dict:
-        """Park the telescope. The safe resting position."""
+        """Park the telescope (the safe resting position) and report the result.
+
+        Tracking is always stopped. On a Seestar whose ALPACA driver has no
+        Park, the node folds the arm with the Seestar's native scope_park
+        and waits until the mount reports it closed. The reply's ``result``
+        is "parked", "tracking_stopped" (only tracking could be stopped;
+        ``detail`` says why, e.g. the firmware needs authenticated control),
+        "pending" (still running after the wait) or "failed". ``parked`` is
+        the mount's own state after the park.
+        """
         require_non_production("park the telescope")
-        return agent.post("/api/telescope/park", timeout=60.0)
+        return agent.post("/api/telescope/park", {"wait_s": 100}, timeout=115.0)
 
     @server.tool()
     def node_unpark() -> dict:
