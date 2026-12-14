@@ -202,6 +202,9 @@ class SafetyManager:
         # can only stop tracking and the mount never reports atpark true.
         self._parked           : bool            = False
         self._park_latched     : bool            = False
+        # Outcome of this episode's emergency park: "parked", "tracking_stopped"
+        # (driver has no Park), "failed", or None before any park (#273).
+        self._park_result      : Optional[str]   = None
         # Invalidates a mount-state read if a park or telescope swap overtakes it.
         self._park_generation  : int             = 0
         # Safety episode: bumped when a stop is reset, recovered or the
@@ -270,6 +273,7 @@ class SafetyManager:
                 self._safe         = True
                 self._parked       = False
                 self._park_latched = False
+                self._park_result = None
                 self._reason       = ""
                 self._heartbeat_ok = True
                 self._twilight      = False
@@ -345,6 +349,7 @@ class SafetyManager:
             self._safe             = True
             self._parked           = False
             self._park_latched     = False
+            self._park_result     = None
             self._safety_episode  += 1
             self._reason           = ""
             self._heartbeat_ok     = True
@@ -424,6 +429,8 @@ class SafetyManager:
             return {
                 "safe":              self._safe,
                 "parked":            self._parked,
+                "park_attempted":    self._park_latched,
+                "park_state":        self._park_result,
                 "reason":            self._reason,
                 "heartbeat_ok":      self._heartbeat_ok,
                 "last_heartbeat":    self._last_heartbeat,
@@ -538,6 +545,7 @@ class SafetyManager:
                     self._safe = True
                     self._parked = False
                     self._park_latched = False
+                    self._park_result = None
                     self._park_generation += 1  # invalidate stale in-flight park commits
                     self._safety_episode += 1
                     self._reason = ""
@@ -564,6 +572,7 @@ class SafetyManager:
                     self._safe = True
                     self._parked = False
                     self._park_latched = False
+                    self._park_result = None
                     self._park_generation += 1  # invalidate stale in-flight park commits
                     self._safety_episode += 1
                     self._reason = ""
@@ -647,6 +656,7 @@ class SafetyManager:
                     self._safe             = True
                     self._parked           = False
                     self._park_latched     = False
+                    self._park_result     = None
                     self._reason           = ""
                     self._disconnect_since = None
                     self._twilight          = False
@@ -662,6 +672,7 @@ class SafetyManager:
                         self._safe             = True
                         self._parked           = False
                         self._park_latched     = False
+                        self._park_result     = None
                         self._reason           = ""
                         # Reset so the connection check starts a fresh timeout
                         # rather than continuing a stale counter from daytime.
@@ -943,6 +954,12 @@ class SafetyManager:
                 if tel is self._tel and generation == self._park_generation:
                     if park_known:
                         self._parked = parked
+                    if not park_known:
+                        self._park_result = "failed"
+                    elif parked:
+                        self._park_result = "parked"
+                    else:
+                        self._park_result = PARK_TRACKING_STOPPED
                     # Invalidate any refresh that began before completion; a
                     # refresh started after this point captures the new value.
                     self._park_generation += 1

@@ -62,7 +62,7 @@ Be careful:
     to run against production by default. There is a real instrument attached,
     and it can be pointed at the sun.
   - `node_safety` explains why the node is refusing to observe. In daylight,
-    "safety stop: dawn" is correct and expected.
+    a safety stop for "dawn" or "twilight (evening)" is correct and expected.
   - One agent drives the telescope at a time. If a command is refused
     because another client holds the control lock, wait for it: say who holds
     it (`node_control_lock`) and do not force it unless the person asks.
@@ -112,7 +112,8 @@ Be careful:
     and it can be pointed at the sun.
   - `node_safety` explains why the node is refusing to observe. Read it before
     reaching for `node_safety_reset`, which clears the latch rather than the
-    cause. In daylight, "safety stop: dawn" is correct and expected.
+    cause. In daylight, a safety stop for "dawn" or "twilight (evening)"
+    is correct and expected.
   - One agent drives the telescope at a time. If a command is refused
     because another client holds the control lock, wait for it: say who holds
     it (`node_control_lock`) and do not force it unless the person asks.
