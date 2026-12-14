@@ -552,6 +552,62 @@ class ParkStateRaceTest(unittest.TestCase):
     def test_shutdown_wait_covers_park_and_atpark_budgets(self):
         self.assertGreaterEqual(safety_manager._PARK_WAIT_S, 360.0)
 
+class ParkOutcomeStatusTest(unittest.TestCase):
+    """#273/#279: status names the park outcome, not just a latch."""
+
+    def test_status_reports_tracking_stopped_outcome(self):
+        tel = FakeTelescope()
+        tel.park_result = "tracking_stopped"
+        mgr = _mgr(tel)
+        mgr.emergency_park("twilight (evening) — sun -4.2° > threshold -6.0° (civil)")
+        status = mgr.status()
+        self.assertFalse(status["parked"])
+        self.assertTrue(status["park_attempted"])
+        self.assertEqual(status["park_state"], "tracking_stopped")
+
+    def test_status_reports_parked_outcome(self):
+        tel = FakeTelescope()
+        mgr = _mgr(tel)
+        mgr.emergency_park("twilight (evening)")
+        status = mgr.status()
+        self.assertTrue(status["parked"])
+        self.assertEqual(status["park_state"], "parked")
+
+    def test_status_reports_failed_outcome(self):
+        tel = FakeTelescope()
+        tel.park_raises = True
+        mgr = _mgr(tel)
+        mgr.emergency_park("test failure")
+        status = mgr.status()
+        self.assertTrue(status["park_attempted"])
+        self.assertFalse(status["parked"])
+        self.assertEqual(status["park_state"], "failed")
+
+    def test_duplicate_trigger_keeps_the_first_outcome(self):
+        tel = FakeTelescope()
+        tel.park_result = "tracking_stopped"
+        mgr = _mgr(tel)
+        mgr.emergency_park("twilight (evening)")
+        tel.park_result = "parked"
+        mgr.emergency_park("cloud disconnect")
+        self.assertEqual(tel.park_calls, 1)
+        self.assertEqual(mgr.status()["park_state"], "tracking_stopped")
+
+    def test_outcome_clears_with_the_latch(self):
+        tel = FakeTelescope()
+        tel.park_result = "tracking_stopped"
+        mgr = _mgr(tel)
+        mgr.emergency_park("twilight (evening)")
+        with patch("alpaca.safety_manager._solar_elevation", return_value=-25.0):
+            mgr._run_dawn_clear()
+        status = mgr.status()
+        self.assertTrue(status["safe"])
+        self.assertFalse(status["park_attempted"])
+        self.assertIsNone(status["park_state"])
+        mgr.reset()
+        self.assertIsNone(mgr.status()["park_state"])
+
+
 if __name__ == "__main__":
     unittest.main()
 
