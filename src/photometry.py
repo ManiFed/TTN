@@ -356,19 +356,44 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
 
     margin = 20  # pixels — target must be this far from edges for reliable photometry
     target_on_frame = (margin <= tx < w - margin and margin <= ty < h - margin)
+    pointing_offset_deg = None
     if not target_on_frame:
-        logger.warning("Target %s is outside image bounds or too close to edge "
-                       "(x=%.1f y=%.1f in %dx%d image)", target_name, tx, ty, w, h)
+        try:
+            image_center = wcs.pixel_to_world(w / 2.0, h / 2.0)
+            pointing_offset_deg = float(target_sky.separation(image_center).deg)
+        except Exception as exc:
+            logger.debug("Could not compare target with solved image center: %s", exc)
+    # A pointing-derived WCS only reflects the FITS header, not a
+    # measured sky position. Do not diagnose it as a mount-model error.
+    pointing_model_off = (wcs_source in {"solved_astrometry", "solved_astap"}
+                          and pointing_offset_deg is not None
+                          and pointing_offset_deg >= 1.0)
+    if not target_on_frame:
+        if pointing_model_off:
+            logger.error(
+                "Pointing model off: plate-solved frame center is %.2f° from "
+                "target %s; verify the target coordinates and mount pointing model",
+                pointing_offset_deg, target_name)
+        else:
+            logger.warning("Target %s is outside image bounds or too close to edge "
+                           "(x=%.1f y=%.1f in %dx%d image)", target_name, tx, ty, w, h)
         # With an explicit name/AUID override + fallback/pointing WCS (ASTAP
         # often fails on Starfront), still query VSP so comps are attempted
         # before we give up — issue #79. Without an override, abort as before.
         if not has_target_override:
-            return None, _rejection("field", "target_off_frame",
-                                    "target outside frame or within edge margin",
+            reason_code = "pointing_model_off" if pointing_model_off else "target_off_frame"
+            message = (
+                f"Pointing model off: solved frame center is {pointing_offset_deg:.2f}° "
+                "from the requested target; verify target coordinates and mount pointing model"
+                if pointing_model_off else "target outside frame or within edge margin"
+            )
+            return None, _rejection("field", reason_code, message,
                                     fits_path, target_name,
                                     x_px=round(tx, 1), y_px=round(ty, 1),
                                     width=w, height=h, margin=margin,
-                                    wcs_source=wcs_source)
+                                    wcs_source=wcs_source,
+                                    pointing_offset_deg=(round(pointing_offset_deg, 3)
+                                                         if pointing_offset_deg is not None else None))
 
     logger.debug("Target pixel: x=%.1f  y=%.1f", tx, ty)
 
@@ -427,13 +452,21 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
 
     if not target_on_frame:
         # Override path: VSP/comps were attempted; now abort honestly.
-        return None, _rejection(
-            "field", "target_off_frame",
+        reason_code = "pointing_model_off" if pointing_model_off else "target_off_frame"
+        message = (
+            f"Pointing model off: solved frame center is {pointing_offset_deg:.2f}° "
+            "from the requested target; verify target coordinates and mount pointing model"
+            if pointing_model_off else
             "target outside frame or within edge margin "
-            "(VSP/comps queried via target override before abort)",
+            "(VSP/comps queried via target override before abort)"
+        )
+        return None, _rejection(
+            "field", reason_code, message,
             fits_path, target_name,
             x_px=round(tx, 1), y_px=round(ty, 1),
             width=w, height=h, margin=margin,
+            pointing_offset_deg=(round(pointing_offset_deg, 3)
+                                 if pointing_offset_deg is not None else None),
             wcs_source=wcs_source,
             n_comp_candidates=len(comp_stars),
             vsp_id=vsp_id,
@@ -510,6 +543,9 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
 
     raw_positions = [(tx, ty)] + [(cs["x_px"], cs["y_px"]) for cs in comp_in_field]
     refined = []
+    # (dx, dy) each position moved to reach a real source, or None when no
+    # source was found near it -- the evidence a pointing WCS is right (#269).
+    snaps: list = []
     for rx, ry in raw_positions:
         try:
             cx_arr, cy_arr = centroid_sources(
@@ -550,9 +586,30 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
             if local_peak < peak_threshold:
                 raise ValueError(f"no significant source at centroid (peak {local_peak:.1f} < {peak_threshold:.1f})")
             refined.append((float(cx), float(cy)))
+            snaps.append((float(cx) - rx, float(cy) - ry))
         except Exception as exc:
             logger.debug("Centroid refinement failed for (%.1f, %.1f): %s", rx, ry, exc)
             refined.append((rx, ry))  # fall back to WCS position
+            snaps.append(None)
+
+    if wcs_source == "pointing":
+        untrusted = _pointing_wcs_untrusted(snaps, fwhm_px)
+        if untrusted is not None:
+            logger.warning("Pointing-only WCS cannot be trusted on %s: %s",
+                           os.path.basename(fits_path), untrusted["why"])
+            return None, _rejection(
+                "wcs", "pointing_wcs_untrusted",
+                "pointing-only WCS cannot be trusted: the plate solve failed "
+                f"and {untrusted['why']}, so the apertures would measure the "
+                "wrong pixels",
+                fits_path, target_name,
+                wcs_source=wcs_source,
+                target_found=untrusted["target_found"],
+                comps_found=untrusted["comps_found"],
+                comps_in_field=len(snaps) - 1,
+                shift_spread_px=untrusted.get("spread_px"),
+                astap_message=(_LAST_WCS_ENSURE or {}).get("astap_message"),
+                astap_timed_out=bool((_LAST_WCS_ENSURE or {}).get("astap_timed_out")))
 
     tx_r, ty_r = refined[0]
     logger.info(
@@ -620,14 +677,15 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
         return float(data[y0:y1, x0:x1].max())
 
     peaks = [_local_peak(x, y) for (x, y) in refined]
-    blend_flags = [
-        _source_has_bright_neighbour(
+    blend_details = [
+        _bright_neighbour_details(
             data, x, y, fwhm_px, float(bkg_med), float(bkg_std),
             flux_fraction=float(phot_cfg.get("blend_flux_fraction", 0.20)),
             separation_fwhm=float(phot_cfg.get("blend_separation_fwhm", 1.25)),
         )
         for (x, y) in refined
     ]
+    blend_flags = [detail is not None for detail in blend_details]
     target_peak_adu  = peaks[0]
     target_saturated = target_peak_adu >= sat_adu
     target_blended = blend_flags[0]
@@ -658,6 +716,7 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
             "y_px":     round(float(refined[i + 1][1]), 2),
             "peak_adu": round(peaks[i + 1], 1),
             "blended":  blend_flags[i + 1],
+            "blend_neighbour": blend_details[i + 1],
             "flux":     round(float(comp_fluxes[i]), 2),
             "used":     False,
             "reject_reason": None,
@@ -876,13 +935,24 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
         "gain_e_per_adu":    round(gain, 3),
         "read_noise_e":      round(read_noise, 2),
         "saturation_adu":    sat_adu,
+        "target_wcs_xy_px":  [round(float(raw_positions[0][0]), 2),
+                               round(float(raw_positions[0][1]), 2)],
         "target_xy_px":      [round(tx, 2), round(ty, 2)],
+        "target_centroid_shift_px": round(float(math.hypot(
+            tx - raw_positions[0][0], ty - raw_positions[0][1])), 2),
         "target_peak_adu":   round(target_peak_adu, 1),
         "target_saturated":  target_saturated,
         "target_blended":    target_blended,
+        "target_blend_neighbour": blend_details[0],
         "sky_median_adu":    round(float(bkg_med), 2),
         "sky_std_adu":       round(float(bkg_std), 2),
         "catalogs_queried":  [str(c) for c in catalogs],
+        # Make catalog fallback visible from the stored measurement itself;
+        # individual comparison-star entries retain their own source labels.
+        "catalog_sources_used": sorted({
+            str(star.get("source")) for star in comp_audit
+            if star.get("used") and star.get("source")
+        }),
         "comparison_stars":  comp_audit,
         "n_comp_candidates": len(comp_stars),
         "n_comp_in_field":   len(comp_in_field),
@@ -1069,10 +1139,55 @@ def classify_snr_failure(
 # with no retry.
 _LAST_WCS_ENSURE: dict = {}
 
+def _pointing_wcs_untrusted(snaps: list, fwhm_px: float) -> Optional[dict]:
+    """Why a pointing-only WCS should not be measured with, or None (#269).
+
+    ``snaps`` holds, for the target then each comparison star, the (dx, dy)
+    the centroid moved to reach a real source, or None where no source was
+    found. The pointing WCS assumes an orientation the mount never measured
+    (an alt-az Seestar's field rotates through the night), so it is used only
+    when the stars confirm it: the target and at least two comparison stars
+    found, all moved by about the same amount. A wrong rotation or scale
+    sends each star a different way, and those frames are rejected instead
+    of measuring empty sky (Starfront 2026-12-10, SS Cyg: comps ~110 px from
+    where the chart puts them).
+    """
+    if not snaps:
+        return {"why": "no positions to check", "target_found": False,
+                "comps_found": 0}
+    target, comps = snaps[0], snaps[1:]
+    found = [c for c in comps if c is not None]
+    out = {"target_found": target is not None, "comps_found": len(found)}
+    if len(found) < 2:
+        out["why"] = (f"only {len(found)} of {len(comps)} comparison stars "
+                      f"sit at their expected positions")
+        return out
+    if target is None and len(found) < 3:
+        # A faint variable may not stand out on its own, but then the
+        # comparison stars alone must make the case for the orientation.
+        out["why"] = (f"no star sits at the target's expected position and "
+                      f"only {len(found)} comparison stars confirm the field")
+        return out
+    moves = ([target] if target is not None else []) + found
+    mdx = float(np.median([m[0] for m in moves]))
+    mdy = float(np.median([m[1] for m in moves]))
+    spread = max(math.hypot(m[0] - mdx, m[1] - mdy) for m in moves)
+    tol = max(4.0, 2.0 * float(fwhm_px or 0.0))
+    out["spread_px"] = round(spread, 1)
+    if spread > tol:
+        out["why"] = (f"the stars found near the expected positions are "
+                      f"offset in different directions (spread {spread:.0f} px "
+                      f"> {tol:.0f} px), so the assumed field orientation is "
+                      f"wrong")
+        return out
+    return None
+
+
 EMPTY_FIELD_REASON_CODES = frozenset({
     "too_few_comparison_stars",
     "no_comparison_stars",
     "target_off_frame",
+    "pointing_model_off",
     "comparison_stars_undetected",
 })
 
@@ -1211,6 +1326,18 @@ def _pixel_to_skycoord(wcs: WCS, px: float, py: float) -> Optional[SkyCoord]:
 
 # ── Step 1 helpers: WCS / plate solving ───────────────────────────────────────
 
+def _mark_solved_wcs_source(fits_path: str, source: str) -> None:
+    """Persist that this WCS came from an independent plate solve."""
+    try:
+        with fits.open(fits_path, mode="update", memmap=False,
+                       ignore_missing_simple=True) as hdul:
+            hdul[0].header["BS_WCS"] = (source, "Independent plate-solve provenance")
+            hdul.flush()
+    except Exception as exc:
+        logger.warning("Could not persist solved WCS provenance in %s: %s",
+                       os.path.basename(fits_path), exc)
+
+
 def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
                 *,
                 solver: str = "astap",
@@ -1250,6 +1377,9 @@ def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
                     # fall through so _inject_pointing_wcs corrects CRVAL
                 elif _header_has_celestial_wcs(hdr) and _wcs_from_header(hdr) is not None:
                     logger.info("Celestial WCS already in FITS header — skipping plate solve")
+                    provenance = str(hdr.get("BS_WCS") or "")
+                    if provenance in {"solved_astrometry", "solved_astap"}:
+                        return provenance
                     return "header"
                 elif "CRVAL1" in hdr and "CRVAL2" in hdr and (
                     "CD1_1" in hdr or "CDELT1" in hdr
@@ -1272,6 +1402,7 @@ def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
                                solve_field_path, search_radius, pixel_scale):
             if _fits_celestial_wcs_ok(fits_path):
                 _LAST_WCS_ENSURE["source"] = "solved_astrometry"
+                _mark_solved_wcs_source(fits_path, "solved_astrometry")
                 return "solved_astrometry"
             logger.warning(
                 "Astrometry.net reported success but WCS is non-celestial — "
@@ -1282,6 +1413,7 @@ def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
                                 fov_deg=astap_fov)
         if astap_res and _fits_celestial_wcs_ok(fits_path):
             _LAST_WCS_ENSURE["source"] = "solved_astap"
+            _mark_solved_wcs_source(fits_path, "solved_astap")
             return "solved_astap"
         if astap_res:
             logger.warning(
@@ -1295,6 +1427,7 @@ def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
                                 fov_deg=astap_fov)
         if astap_res and _fits_celestial_wcs_ok(fits_path):
             _LAST_WCS_ENSURE["source"] = "solved_astap"
+            _mark_solved_wcs_source(fits_path, "solved_astap")
             return "solved_astap"
         if astap_res:
             logger.warning(
@@ -1710,9 +1843,133 @@ def _count_stars(fits_path: str) -> Optional[int]:
         return None
 
 
+def _replace_hot_pixels(data: np.ndarray) -> np.ndarray:
+    """Raw mosaic with isolated hot/dead-pixel spikes replaced, for solving.
+
+    A hot pixel is one spike; a star covers several same-colour pixels. On the
+    raw mosaic the sim solver (and real ASTAP's star detection) rejects such
+    spikes, but bayer_luminance() spreads each spike over its 2x2 window, where
+    it looks like a star. Those fake stars filled the solver's brightest-star
+    list and every luminance solve failed (CI: simulated centering tests).
+    A pixel is replaced by the median of its four same-colour neighbours (2 px
+    away) only when it stands more than 8 sigma above all four of them and its
+    brightest direct neighbour (one pixel away) is below a fifth of the spike's
+    height above the local level. Even a one-pixel-wide star raises the pixels
+    beside its peak well above that, so compact stars keep their peaks.
+    """
+    a = np.asarray(data, dtype=np.float32)
+    if a.ndim != 2 or min(a.shape) < 5:
+        return a
+    pad = np.pad(a, 2, mode="edge")
+    h, w = a.shape
+    nb = np.stack([pad[0:h, 2:2 + w], pad[4:4 + h, 2:2 + w],
+                   pad[2:2 + h, 0:w], pad[2:2 + h, 4:4 + w]])
+    med_nb = np.median(nb, axis=0)
+    adjacent = np.stack([pad[1:1 + h, 2:2 + w], pad[3:3 + h, 2:2 + w],
+                         pad[2:2 + h, 1:1 + w], pad[2:2 + h, 3:3 + w]])
+    sigma = float(np.median(np.abs(a - np.median(a)))) * 1.4826
+    margin = 8.0 * max(sigma, 1.0)
+    level = med_nb  # same-colour neighbours 2 px away: local level, not the star
+    spike = a - level
+    bad = (((a - nb.max(axis=0)) > margin)
+           & ((adjacent.max(axis=0) - level) < 0.2 * spike))
+    out = a.copy()
+    out[bad] = med_nb[bad]
+    return out
+
+
+def _bayer_luminance_copy(fits_path: str) -> Optional[str]:
+    """Write a luminance copy of a Bayer-mosaic frame for ASTAP, or None.
+
+    NodeAgent saves Seestar frames as the raw colour mosaic (BAYERPAT). ASTAP
+    detects stars on that checkerboard as if it were a mono image, so frames
+    with hundreds of real stars came back "No solution found!" (Starfront
+    2026-12-10/11, issues #262/#269). Photometry already measures
+    bayer_luminance() of the mosaic, so solving that same image also keeps the
+    WCS in the pixel frame the apertures are placed in.
+    """
+    tmp_path = None
+    try:
+        with fits.open(fits_path, memmap=False, ignore_missing_simple=True) as hdul:
+            hdr = hdul[0].header
+            if not hdr.get("BAYERPAT"):
+                return None
+            data = hdul[0].data
+            if data is None or np.ndim(data) != 2:
+                return None
+            from src.telescope_specs import bayer_luminance
+            lum = bayer_luminance(_replace_hot_pixels(data), hdr.get("SATURATE"))
+            out_hdr = hdr.copy()
+        for key in ("BAYERPAT", "XBAYROFF", "YBAYROFF", "BSCALE", "BZERO"):
+            out_hdr.remove(key, ignore_missing=True, remove_all=True)
+        _strip_wcs(out_hdr)
+        # System temp dir, never beside the frame: the image watcher would
+        # ingest a scratch .fits in fits_export/ as a new exposure.
+        fd, tmp_path = tempfile.mkstemp(suffix=".fits", prefix="bs_lum_")
+        os.close(fd)
+        fits.PrimaryHDU(data=np.asarray(lum, dtype=np.float32),
+                        header=out_hdr).writeto(tmp_path, overwrite=True)
+        return tmp_path
+    except Exception as exc:
+        _remove_solve_files(tmp_path)
+        logger.warning("Could not build a luminance copy for the plate solve "
+                       "(%s); solving the raw mosaic", exc)
+        return None
+
+
+def _remove_solve_files(path: Optional[str]) -> None:
+    """Delete a temporary solve input and the .ini/.wcs files ASTAP leaves."""
+    if not path:
+        return
+    stem = os.path.splitext(path)[0]
+    for p in (path, stem + ".ini", stem + ".wcs"):
+        try:
+            if os.path.exists(p):
+                os.remove(p)
+        except OSError:
+            pass
+
+
 def _run_astap_unlocked(fits_path: str, ra_deg: float, dec_deg: float,
                         astap_path: str, search_radius: float,
                         fov_deg: Optional[float] = None) -> AstapResult:
+    """ASTAP solve; a Bayer mosaic is solved from its luminance (#262)."""
+    lum_path = _bayer_luminance_copy(fits_path)
+    if lum_path is None:
+        return _run_astap_on(fits_path, ra_deg, dec_deg, astap_path,
+                             search_radius, fov_deg)
+    try:
+        logger.info("ASTAP: solving the luminance of Bayer mosaic %s",
+                    os.path.basename(fits_path))
+        result = _run_astap_on(lum_path, ra_deg, dec_deg, astap_path,
+                               search_radius, fov_deg)
+        if not result:
+            return AstapResult(False, f"{result.message} (solved the luminance "
+                                      "of the Bayer mosaic)")
+        if not _fits_celestial_wcs_ok(lum_path):
+            return AstapResult(False, "ASTAP reported success but wrote no "
+                                      "celestial WCS to the luminance copy")
+        if not _inject_wcs(fits_path, lum_path):
+            return AstapResult(False, "ASTAP solved the luminance copy but its "
+                                      "WCS could not be written to the frame")
+        try:
+            with fits.open(fits_path, mode="update", memmap=False,
+                           ignore_missing_simple=True) as hdul:
+                hdr = hdul[0].header
+                hdr["PLTSOLVD"] = (True, "ASTAP (Bayer luminance)")
+                # A solved WCS replaces any earlier pointing fallback.
+                hdr.remove("BS_WCS", ignore_missing=True, remove_all=True)
+                hdul.flush()
+        except Exception as exc:
+            logger.debug("Could not mark PLTSOLVD: %s", exc)
+        return result
+    finally:
+        _remove_solve_files(lum_path)
+
+
+def _run_astap_on(fits_path: str, ra_deg: float, dec_deg: float,
+                  astap_path: str, search_radius: float,
+                  fov_deg: Optional[float] = None) -> AstapResult:
     """ASTAP solve with one retry and a diagnosable failure message."""
     if fov_deg is not None and not 0.05 <= float(fov_deg) <= 30.0:
         fov_deg = None
@@ -1737,20 +1994,285 @@ def _run_astap_unlocked(fits_path: str, ra_deg: float, dec_deg: float,
         if len(tried) > 1:
             logger.warning("ASTAP found no solution — retrying with -r %g -fov %s",
                            tried[1][0], "auto" if tried[1][1] == 0.0 else "default")
-            result, _ = attempt(*tried[1])
+            result, no_solution = attempt(*tried[1])
     if result.ok:
         return result
 
     stars = _count_stars(fits_path)
+    elongation = _median_star_elongation(fits_path) if stars else None
+    # Issue #262: a mount several degrees off (wrong clock or site, #261)
+    # puts the true field outside a 10-30 degree hint, and the frame fails
+    # however many stars it has. When ASTAP ran, found nothing, and the frame
+    # has plenty of round stars, search the whole sky once before giving up.
+    blind_tried = False
+    if (no_solution and stars is not None and stars >= _BLIND_SOLVE_MIN_STARS
+            and (elongation is None or elongation < _TRAILED_ELONGATION)
+            and max(r for r, _f in tried) < _BLIND_SOLVE_RADIUS):
+        blind_tried = True
+        tried.append((_BLIND_SOLVE_RADIUS, fov_deg))
+        logger.warning("ASTAP found no solution near the pointing hint with %d "
+                       "stars — trying a blind solve (-r %g)",
+                       stars, _BLIND_SOLVE_RADIUS)
+        result, _ = attempt(*tried[-1])
+        if result.ok:
+            off = _solved_offset_from_hint(fits_path, ra_deg, dec_deg)
+            note = ("solved without the pointing hint"
+                    + (f": the field is {off:.1f}° from where the mount said "
+                       "it was pointing" if off is not None else ""))
+            logger.warning("ASTAP: %s", note)
+            return AstapResult(True, note)
     attempts = ", ".join(
         f"-r {r:g} -fov {'default' if f is None else 'auto' if f == 0 else f'{f:.3f}'}"
         for r, f in tried)
     context = (f"stars={'unknown' if stars is None else stars}, "
                f"db={'+'.join(f.upper() for f in families) or 'not detected'}, "
                f"tried {attempts}")
-    message = f"{result.message} [{context}]" + (f" {warning}" if warning else "")
+    if elongation is not None:
+        context += f", elongation={elongation:.2f}"
+    cause = _likely_solve_failure_cause(
+        result.message, stars, elongation, bool(warning), blind_tried)
+    message = (f"{result.message} [{context}]"
+               + (f" {warning}" if warning else "")
+               + (f" Likely cause: {cause}." if cause else ""))
     logger.error("Plate solve failed: %s", message)
     return AstapResult(False, message)
+
+
+# A whole-sky search, tried once when the hinted solve finds nothing (#262).
+_BLIND_SOLVE_RADIUS = 180.0
+# Fewer stars than this and a blind search is unlikely to find the field.
+_BLIND_SOLVE_MIN_STARS = 30
+# Median star elongation (major/minor axis) above which stars are trailed.
+_TRAILED_ELONGATION = 1.6
+
+
+def _isolate_peak_component(cut: np.ndarray, floor: float,
+                            r: int) -> Optional[np.ndarray]:
+    """The star at the centre of a square cutout, with neighbours masked out.
+
+    Pixels count when they are above floor and above a fifth of the peak,
+    so the wings of a bright star do not join it to a neighbour. Only the
+    component connected to the centre peak is kept. None when that
+    component reaches the cutout edge: it is blended with something and
+    its shape says nothing about tracking (#262).
+    """
+    keep = cut > max(floor, 0.2 * float(cut[r, r]))
+    if not keep[r, r]:
+        return None
+    comp = np.zeros_like(keep)
+    comp[r, r] = True
+    while True:
+        grown = comp.copy()
+        grown[1:, :] |= comp[:-1, :]
+        grown[:-1, :] |= comp[1:, :]
+        grown[:, 1:] |= comp[:, :-1]
+        grown[:, :-1] |= comp[:, 1:]
+        grown &= keep
+        if np.array_equal(grown, comp):
+            break
+        comp = grown
+    if comp[0, :].any() or comp[-1, :].any() or comp[:, 0].any() or comp[:, -1].any():
+        return None
+    return np.where(comp, cut, 0.0)
+
+
+def _median_star_elongation(fits_path: str) -> Optional[float]:
+    """Median major/minor axis ratio of the brightest stars, or None.
+
+    Round stars give about 1.0; a mount that is not tracking smears them
+    into lines that ASTAP's star matching cannot use (#262, #261).
+    """
+    try:
+        data = np.asarray(fits.getdata(fits_path, ignore_missing_simple=True),
+                          dtype=float)
+        while data.ndim > 2:
+            data = data[0]
+        if data.ndim != 2 or min(data.shape) < 40:
+            return None
+        median = float(np.median(data))
+        # Robust noise from the median absolute deviation: trails would
+        # inflate a plain standard deviation.
+        std = 1.4826 * float(np.median(np.abs(data - median)))
+        if not std > 0:
+            return None
+        sub = data - median
+        # Local maxima well above the noise. A peak detector, not a PSF
+        # fitter: a star finder tuned for round stars rejects the trailed
+        # ones this is meant to catch.
+        r = 10
+        core = sub[1:-1, 1:-1]
+        peak = core > 10.0 * std
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dy or dx:
+                    peak &= core >= sub[1 + dy:sub.shape[0] - 1 + dy,
+                                        1 + dx:sub.shape[1] - 1 + dx]
+        ys, xs = np.nonzero(peak)
+        ys, xs = ys + 1, xs + 1
+        order = np.argsort(sub[ys, xs])[::-1]
+        h, w = sub.shape
+        taken = []
+        ratios = []
+        yy, xx = np.mgrid[-r:r + 1, -r:r + 1]
+        for k in order:
+            if len(ratios) >= 25:
+                break
+            iy, ix = int(ys[k]), int(xs[k])
+            if not (r <= ix < w - r and r <= iy < h - r):
+                continue
+            if any(abs(iy - ty) <= 2 * r and abs(ix - tx) <= 2 * r
+                   for ty, tx in taken):
+                continue
+            taken.append((iy, ix))
+            cut = sub[iy - r:iy + r + 1, ix - r:ix + r + 1]
+            # Keep only this star: the pixels connected to its peak above a
+            # cut that rises with its brightness, so a neighbour inside the
+            # window (or its wings bridging the gap) is not averaged in.
+            cut = _isolate_peak_component(cut, 3.0 * std, r)
+            if cut is None:
+                continue
+            tot = float(cut.sum())
+            if tot <= 0:
+                continue
+            mx = float((cut * xx).sum() / tot)
+            my = float((cut * yy).sum() / tot)
+            sxx = float((cut * (xx - mx) ** 2).sum() / tot)
+            syy = float((cut * (yy - my) ** 2).sum() / tot)
+            sxy = float((cut * (xx - mx) * (yy - my)).sum() / tot)
+            half_tr = (sxx + syy) / 2.0
+            root = math.sqrt(max(((sxx - syy) / 2.0) ** 2 + sxy ** 2, 0.0))
+            lmax, lmin = half_tr + root, half_tr - root
+            if lmin <= 0:
+                continue
+            ratios.append(math.sqrt(lmax / lmin))
+        if len(ratios) < 3:
+            # A trail longer than the window never isolates, so a frame of
+            # long trails lands here with no reading at all (#149, #261).
+            return _autocorr_elongation(data)
+        return float(np.median(ratios))
+    except Exception as exc:
+        logger.debug("Star elongation for solve diagnostics failed: %s", exc)
+        return None
+
+
+#: Half-width in pixels of the autocorrelation window read by
+#: _autocorr_elongation. A 90 px trail still shows as a long ridge inside it.
+_AUTOCORR_WINDOW_PX = 40
+#: The ridge is the part of the autocorrelation above this fraction of its
+#: zero-lag value. Lower keeps a long faint trail joined to the centre.
+_AUTOCORR_RIDGE_FRACTION = 0.1
+
+
+def _autocorr_elongation(data: np.ndarray) -> Optional[float]:
+    """Long over short axis of the frame's light as a whole, or None.
+
+    For frames where no star stands alone: a mount that does not track at
+    all draws trails of 40-90 px in 10 s (#149, #261), longer than the
+    per-star window, and their light is too thin for a 10-sigma peak. The
+    autocorrelation of all the light adds every trail together, so its
+    central ridge is as long as one trail. Still frames read about 1.0, a
+    20 px trail about 4.5 and a 90 px trail 12 or more.
+    """
+    try:
+        from scipy import ndimage
+
+        data = np.asarray(data, dtype=np.float32)
+        half = _AUTOCORR_WINDOW_PX
+        if data.ndim != 2 or min(data.shape) < 4 * half:
+            return None
+        # A 3x3 median drops hot pixels and cosmic rays and keeps stars.
+        data = ndimage.median_filter(data, size=3)
+        # Coarse background (sky glow, gradients) from an 8x subsample.
+        bg = ndimage.median_filter(data[::8, ::8], size=9, mode="nearest")
+        bg = ndimage.zoom(bg, 8, order=1)
+        bg = np.pad(bg, ((0, max(0, data.shape[0] - bg.shape[0])),
+                         (0, max(0, data.shape[1] - bg.shape[1]))), mode="edge")
+        sub = data - bg[:data.shape[0], :data.shape[1]]
+        std = 1.4826 * float(np.median(np.abs(sub - np.median(sub))))
+        if not std > 0:
+            return None
+        # Light comes in groups of pixels that rise well above the noise;
+        # noise specks don't, and on a frame with no light they are all
+        # there is.
+        labels, n = ndimage.label(sub > 3.0 * std, structure=np.ones((3, 3)))
+        if n == 0:
+            return None
+        sizes = np.bincount(labels.ravel())
+        peaks = np.zeros(n + 1)
+        peaks[1:] = ndimage.maximum(sub, labels, index=np.arange(1, n + 1))
+        keep = (sizes >= 4) & (peaks > 5.0 * std)
+        keep[0] = False
+        lit = keep[labels]
+        if np.count_nonzero(lit) < 50:
+            return None
+        # One bright star must not stand in for the whole field.
+        light = np.clip(np.where(lit, sub, 0.0), 0.0, 50.0 * std)
+        spec = np.fft.rfft2(light)
+        ac = np.fft.fftshift(np.fft.irfft2(spec * np.conj(spec), s=light.shape))
+        cy, cx = ac.shape[0] // 2, ac.shape[1] // 2
+        win = ac[cy - half:cy + half + 1, cx - half:cx + half + 1]
+        win = win - float(np.median(win[[0, -1], :]))
+        centre = float(win[half, half])
+        if not centre > 0:
+            return None
+        ridge_labels, _ = ndimage.label(win > _AUTOCORR_RIDGE_FRACTION * centre)
+        ridge = np.where(ridge_labels == ridge_labels[half, half], win, 0.0)
+        tot = float(ridge.sum())
+        yy, xx = np.mgrid[-half:half + 1, -half:half + 1]
+        sxx = float((ridge * xx ** 2).sum() / tot)
+        syy = float((ridge * yy ** 2).sum() / tot)
+        sxy = float((ridge * xx * yy).sum() / tot)
+        half_tr = (sxx + syy) / 2.0
+        root = math.sqrt(max(((sxx - syy) / 2.0) ** 2 + sxy ** 2, 0.0))
+        lmax, lmin = half_tr + root, half_tr - root
+        if lmin <= 0:
+            return None
+        return float(math.sqrt(lmax / lmin))
+    except Exception as exc:
+        logger.debug("Autocorrelation elongation failed: %s", exc)
+        return None
+
+
+def _solved_offset_from_hint(fits_path: str, ra_deg: float,
+                             dec_deg: float) -> Optional[float]:
+    """Degrees between the solved field centre and the pointing hint."""
+    try:
+        with fits.open(fits_path, memmap=False, ignore_missing_simple=True) as hdul:
+            hdr = hdul[0].header
+            ra0, dec0 = float(hdr["CRVAL1"]), float(hdr["CRVAL2"])
+        r1, d1, r2, d2 = map(math.radians, (ra0, dec0, ra_deg, dec_deg))
+        cos_sep = (math.sin(d1) * math.sin(d2)
+                   + math.cos(d1) * math.cos(d2) * math.cos(r1 - r2))
+        return math.degrees(math.acos(max(-1.0, min(1.0, cos_sep))))
+    except Exception:
+        return None
+
+
+def _likely_solve_failure_cause(message: Optional[str], stars: Optional[int],
+                                elongation: Optional[float],
+                                coverage_warned: bool,
+                                blind_tried: bool) -> Optional[str]:
+    """One plain reason a solve failed, from what the frame shows (#262)."""
+    text = str(message or "").lower()
+    if "timed out" in text or "access violation" in text or "not found at" in text:
+        return None  # the message already says what happened
+    if stars is not None and stars < 15:
+        return (f"only {stars} stars were detected, so the frame is too empty "
+                "to match: check for cloud, dew, a closed cover or focus")
+    if elongation is not None and elongation >= _TRAILED_ELONGATION:
+        return (f"the stars are trailed (median elongation {elongation:.1f}), "
+                "so the mount was not tracking: check tracking and the mount's "
+                "clock and site")
+    if coverage_warned:
+        return "the installed star database does not cover this field size"
+    if blind_tried:
+        return ("the frame has enough round stars but did not solve even "
+                "without the pointing hint, so the plate scale is likely "
+                "wrong: check photometry.pixel_scale for this camera")
+    if stars is not None and stars >= _BLIND_SOLVE_MIN_STARS:
+        return ("the frame has enough stars, so the pointing hint (the "
+                "mount's reported position) is likely wrong")
+    return None
 
 
 def _invoke_astap(fits_path: str, ra_deg: float, dec_deg: float,
@@ -1856,7 +2378,8 @@ def _target_field_sources(
         return None, None
 
 
-def _estimate_fwhm(data: np.ndarray, fallback_px: float = 4.0) -> float:
+def _estimate_fwhm(data: np.ndarray, fallback_px: float = 4.0, *,
+                   min_sources: int = 1) -> float:
     """
     Estimate image FWHM in pixels using DAOStarFinder on bright, non-saturated
     stars, then Gaussian PSF fits (photutils.psf.fit_fwhm) on each star, with
@@ -1872,6 +2395,10 @@ def _estimate_fwhm(data: np.ndarray, fallback_px: float = 4.0) -> float:
     measured.  It is derived per-telescope from the pixel scale (see
     ``telescope_specs.derive_params``); the default 4.0 px matches the Seestar
     S50 (f/5) at typical seeing.
+
+    ``min_sources`` is the fewest detected stars worth measuring; with fewer,
+    ``fallback_px`` is returned.  Autofocus raises it so a frame with one or
+    two stray detections does not count as a measurement.
     """
     try:
         from photutils.detection import DAOStarFinder
@@ -1883,8 +2410,9 @@ def _estimate_fwhm(data: np.ndarray, fallback_px: float = 4.0) -> float:
 
         daofind = DAOStarFinder(fwhm=5.0, threshold=7.0 * std, exclude_border=True)
         sources = daofind(data - median)
-        if sources is None or len(sources) == 0:
-            logger.debug("DAOStarFinder found no sources — using fallback FWHM %.1f px", fallback_px)
+        if sources is None or len(sources) < max(1, min_sources):
+            logger.debug("DAOStarFinder found %d source(s) — using fallback FWHM %.1f px",
+                         0 if sources is None else len(sources), fallback_px)
             return fallback_px
 
         # Sort by peak flux; skip top 10% (possibly saturated) and bottom 50%
@@ -2173,9 +2701,13 @@ def _get_comparison_stars_aavso(
             if resp.status_code == 200:
                 payload = resp.json()
                 break
-            logger.warning("AAVSO VSP returned HTTP %d for params=%s",
-                           resp.status_code,
-                           {k: params[k] for k in params if k != "format"})
+            logger.warning(
+                "AAVSO VSP request failed: HTTP %s url=%s params=%s body=%r",
+                resp.status_code,
+                getattr(resp, "url", None) or url,
+                {k: params[k] for k in params if k != "format"},
+                str(getattr(resp, "text", "") or "")[:1200],
+            )
         except Exception as exc:
             # requests.Timeout / ConnectionError / etc. — try next attempt.
             logger.warning(
@@ -2361,7 +2893,23 @@ def _get_comparison_stars_apass(
         result = viz.query_region(coord, radius=field_radius_deg * u.deg,
                                   catalog=["II/336/apass9"])
     except Exception as exc:
-        logger.warning("APASS Vizier query failed: %s", exc)
+        # Astroquery may wrap the HTTP response; preserve its details when
+        # available, and always identify the VizieR endpoint being queried.
+        response = getattr(exc, "response", None)
+        if response is None:
+            for cause in (getattr(exc, "__cause__", None),
+                          getattr(exc, "__context__", None)):
+                response = getattr(cause, "response", None) if cause else None
+                if response is not None:
+                    break
+        logger.warning(
+            "APASS Vizier query failed: url=%s status=%s body=%r error=%s",
+            getattr(response, "url", None) or
+            "https://vizier.cds.unistra.fr/viz-bin/votable",
+            getattr(response, "status_code", None),
+            str(getattr(response, "text", "") or "")[:1200],
+            exc,
+        )
         return []
 
     if not result or len(result) == 0:
@@ -2433,11 +2981,55 @@ def _get_comparison_stars_atlas(
         pass
     coord = SkyCoord(ra=ra_deg * u.deg, dec=dec_deg * u.deg)
 
-    try:
-        result = viz.query_region(coord, radius=field_radius_deg * u.deg,
-                                  catalog=["J/ApJ/867/105/refcat2"])
-    except Exception as exc:
-        logger.warning("ATLAS-REFCAT2 Vizier query failed: %s", exc)
+    # CDS can return 404 for its VOTable endpoint while the catalog itself
+    # remains available. Retry that endpoint failure against the Harvard mirror
+    # before treating this catalog as unavailable.
+    result = None
+    query_error = None
+    mirrors = [viz.VIZIER_SERVER, "vizier.cfa.harvard.edu"]
+    for mirror in dict.fromkeys(mirrors):
+        viz.VIZIER_SERVER = mirror
+        try:
+            query_kwargs = {
+                "radius": field_radius_deg * u.deg,
+                "catalog": ["J/ApJ/867/105/refcat2"],
+            }
+            query_async = getattr(viz, "query_region_async", None)
+            if query_async is not None:
+                # The async API exposes the raw HTTP response. Check status
+                # before parsing, since older astroquery can return None for
+                # HTTP failures without raising.
+                response = query_async(coord, **query_kwargs)
+                status = getattr(response, "status_code", None)
+                if status is not None and not 200 <= status < 300:
+                    response.raise_for_status()
+                result = viz._parse_result(response)
+                if result is None or isinstance(result, str):
+                    error = RuntimeError(
+                        f"Could not parse VizieR response from {mirror}")
+                    error.response = response
+                    raise error
+            else:
+                # Compatibility with simple clients that only expose the
+                # synchronous query method.
+                result = viz.query_region(coord, **query_kwargs)
+                if result is None:
+                    raise RuntimeError(
+                        f"VizieR returned no response from {mirror}")
+            query_error = None
+            break
+        except Exception as exc:
+            query_error = exc
+            response = getattr(exc, "response", None)
+            if getattr(response, "status_code", None) != 404:
+                break
+
+    if query_error is not None:
+        response = getattr(query_error, "response", None)
+        body = getattr(response, "text", "") or ""
+        logger.warning(
+            "ATLAS-REFCAT2 Vizier query failed: %s; response body: %s",
+            query_error, body[:2000])
         return []
 
     if not result or len(result) == 0:
@@ -2762,12 +3354,25 @@ def _source_has_bright_neighbour(
     flux_fraction: float = 0.20,
     separation_fwhm: float = 1.25,
 ) -> bool:
-    """Detect a second bright peak close enough to contaminate an aperture.
+    """Compatibility boolean wrapper for the diagnostic blend detector."""
+    return _bright_neighbour_details(
+        data, x, y, fwhm_px, sky_median, sky_std,
+        flux_fraction=flux_fraction, separation_fwhm=separation_fwhm,
+    ) is not None
 
-    The central PSF core is masked, then the brightest pixel in the surrounding
-    aperture is tested against both the central peak and the sky noise.  This
-    deliberately catches uncatalogued neighbours as well as catalogued stars.
-    """
+
+def _bright_neighbour_details(
+    data: np.ndarray,
+    x: float,
+    y: float,
+    fwhm_px: float,
+    sky_median: float,
+    sky_std: float,
+    *,
+    flux_fraction: float = 0.20,
+    separation_fwhm: float = 1.25,
+) -> dict | None:
+    """Return the brightest contaminating peak's pixel and distance."""
     h, w = data.shape
     radius = max(5, int(math.ceil(3.0 * fwhm_px)))
     ix, iy = int(round(x)), int(round(y))
@@ -2775,17 +3380,35 @@ def _source_has_bright_neighbour(
     y0, y1 = max(0, iy - radius), min(h, iy + radius + 1)
     stamp = np.asarray(data[y0:y1, x0:x1], dtype=float) - sky_median
     if stamp.size == 0:
-        return False
+        return None
 
     yy, xx = np.mgrid[y0:y1, x0:x1]
     distance = np.hypot(xx - x, yy - y)
     core_radius = max(2.0, separation_fwhm * fwhm_px)
-    central = float(np.max(stamp[distance <= max(1.0, 0.6 * fwhm_px)]))
-    outer = stamp[distance >= core_radius]
+    core_pixels = stamp[distance <= max(1.0, 0.6 * fwhm_px)]
+    finite_core = core_pixels[np.isfinite(core_pixels)]
+    if finite_core.size == 0:
+        return None
+    central = float(np.max(finite_core))
+    outer_mask = distance >= core_radius
+    outer = stamp[outer_mask]
     if central <= 0 or outer.size == 0:
-        return False
-    neighbour = float(np.max(outer))
-    return neighbour >= max(8.0 * max(sky_std, 1e-6), flux_fraction * central)
+        return None
+    valid_outer = outer_mask & np.isfinite(stamp)
+    if not np.any(valid_outer):
+        return None
+    flat_idx = int(np.argmax(np.where(valid_outer, stamp, -np.inf)))
+    ny, nx = np.unravel_index(flat_idx, stamp.shape)
+    neighbour = float(stamp[ny, nx])
+    if not (neighbour >= max(8.0 * max(sky_std, 1e-6), flux_fraction * central)):
+        return None
+    neighbour_x, neighbour_y = float(x0 + nx), float(y0 + ny)
+    return {
+        "x_px": round(neighbour_x, 2),
+        "y_px": round(neighbour_y, 2),
+        "offset_px": round(float(math.hypot(neighbour_x - x, neighbour_y - y)), 2),
+        "peak_adu": round(float(neighbour + sky_median), 1),
+    }
 
 
 # ── Helper: airmass ────────────────────────────────────────────────────────────

@@ -6,7 +6,8 @@ Responsibilities
 * Periodic heartbeat to verify the telescope is still reachable.
 * Retry / reconnect logic for transient connection dropouts.
 * Auto-park when the telescope is unreachable beyond a configurable timeout.
-* Auto-park at astronomical (or nautical / civil) dawn.
+* Auto-park at dawn and at evening twilight, labelled for the sun's trend.
+* Report ``parked`` from the mount's own ``atpark`` state.
 * Between astronomical and civil twilight, stays open but restricts targets
   to bright ones only (see is_target_safe()) rather than parking outright.
 * Graceful shutdown on SIGTERM and SIGINT — parks before exiting.
@@ -31,6 +32,7 @@ import time
 from typing import Callable, Optional
 
 from alpaca.client import NOT_IMPLEMENTED
+from alpaca.telescope import PARK_TRACKING_STOPPED
 
 logger = logging.getLogger(__name__)
 
@@ -40,11 +42,33 @@ _DAWN_ELEVATIONS = {
     "civil":         -6.0,
 }
 
-# Prefixes of the reasons that mean "the sun parked us": a morning dawn stop
-# or an evening twilight stop.  Both are routine and both auto-clear once the
-# sun drops below the park threshold, so latch checks must accept either
-# (issue #273).
-_SUN_STOP_REASON_PREFIXES = ("dawn", "twilight")
+# Reasons written by the sun watchdog. Both forms must keep the latch-clearing
+# paths working, whichever one was recorded when the stop hit (issue #273).
+_TWILIGHT_STOP_PREFIXES = ("dawn", "twilight")
+
+
+def is_twilight_stop_reason(reason: str) -> bool:
+    """True when a safety-stop reason came from the sun/twilight watchdog.
+
+    The morning form is ``"dawn — sun …"``; the evening form is
+    ``"twilight (evening) — sun …"`` (issue #273).
+    """
+    return str(reason or "").startswith(_TWILIGHT_STOP_PREFIXES)
+
+
+def _sun_is_setting(lat_deg: float, lon_deg: float, utc_unix: float,
+                    lookahead_s: float = 900.0) -> bool:
+    """True when the sun will be lower in ``lookahead_s`` seconds (evening).
+
+    A 15-minute lookahead keeps a noisy sample from flipping the label; near
+    the poles, where 15 minutes barely moves the sun, a one-hour comparison
+    is used instead.
+    """
+    now_el   = _solar_elevation(lat_deg, lon_deg, utc_unix)
+    later_el = _solar_elevation(lat_deg, lon_deg, utc_unix + lookahead_s)
+    if abs(later_el - now_el) < 0.01:
+        later_el = _solar_elevation(lat_deg, lon_deg, utc_unix + 3600.0)
+    return later_el < now_el
 
 
 # ── Solar-position math ────────────────────────────────────────────────────────
@@ -82,25 +106,12 @@ def _solar_elevation(lat_deg: float, lon_deg: float, utc_unix: float) -> float:
     return math.degrees(math.asin(max(-1.0, min(1.0, sin_alt))))
 
 
-def sun_is_rising(lat_deg: float, lon_deg: float,
-                  utc_unix: Optional[float] = None,
-                  span_s: float = 600.0) -> bool:
-    """True if the sun's elevation climbs over the next ``span_s`` seconds.
-
-    Tells evening twilight from a morning dawn stop, so the safety reason
-    names the one that is actually happening (issue #273).
-    """
-    t = time.time() if utc_unix is None else utc_unix
-    return (_solar_elevation(lat_deg, lon_deg, t + span_s)
-            > _solar_elevation(lat_deg, lon_deg, t))
-
-
-def is_sun_stop_reason(reason: object) -> bool:
-    """True for a dawn or evening-twilight stop — the self-clearing latches."""
-    return str(reason).startswith(_SUN_STOP_REASON_PREFIXES)
-
-
 # ── SafetyManager ─────────────────────────────────────────────────────────────
+
+# A shutdown signal waits for an in-flight park to finish. Telescope.park()
+# can spend up to 180 s on the Park request and another 180 s polling atpark,
+# plus a disconnect, so the wait must cover the whole operation.
+_PARK_WAIT_S = 180.0 + 180.0 + 30.0
 
 class SafetyManager:
     """
@@ -166,7 +177,9 @@ class SafetyManager:
         self._lock           = threading.Lock()
         self._park_condition = threading.Condition(self._lock)
         self._park_in_flight_count = 0
-        self._park_generation = 0
+        self._park_owner_threads: frozenset = frozenset()  # idents running _emergency_park
+        self._exit_after_park = False  # a nested signal deferred to the park
+        self._park_refresh_pending = None
         self._stop_event     = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -183,13 +196,20 @@ class SafetyManager:
 
         # Mutable safety state — always access under self._lock
         self._safe             : bool            = True
-        # _parked is what the mount reports after a park; _park_attempted is
-        # the latch that stops us retrying a park we already sent.  They differ
-        # when a driver has no Park (Seestar: tracking stopped instead), and
-        # the safety status must not claim a park the mount never did (#273).
+        # ``_parked`` mirrors the mount's own ``atpark`` (last known state).
+        # ``_park_latched`` remembers that an emergency park was already
+        # commanded, so repeated triggers stay idempotent even when the driver
+        # can only stop tracking and the mount never reports atpark true.
         self._parked           : bool            = False
-        self._park_attempted   : bool            = False
+        self._park_latched     : bool            = False
+        # Outcome of this episode's emergency park: "parked", "tracking_stopped"
+        # (driver has no Park), "failed", or None before any park (#273).
         self._park_result      : Optional[str]   = None
+        # Invalidates a mount-state read if a park or telescope swap overtakes it.
+        self._park_generation  : int             = 0
+        # Safety episode: bumped when a stop is reset, recovered or the
+        # telescope is re-attached, but NOT by normal park completion.
+        self._safety_episode   : int             = 0
         self._reason           : str             = ""
         self._twilight          : bool            = False
         self._heartbeat_ok     : bool            = True
@@ -245,13 +265,15 @@ class SafetyManager:
         """
         with self._lock:
             self._tel              = telescope
+            self._park_generation += 1
+            self._safety_episode += 1
             self._disconnect_since = None
             self._telescope_attached_at = time.monotonic() if telescope is not None else None
             if telescope is not None:
                 self._safe         = True
                 self._parked       = False
-                self._park_attempted = False
-                self._park_result  = None
+                self._park_latched = False
+                self._park_result = None
                 self._reason       = ""
                 self._heartbeat_ok = True
                 self._twilight      = False
@@ -326,8 +348,9 @@ class SafetyManager:
             prev = self._reason if not self._safe else ""
             self._safe             = True
             self._parked           = False
-            self._park_attempted   = False
-            self._park_result      = None
+            self._park_latched     = False
+            self._park_result     = None
+            self._safety_episode  += 1
             self._reason           = ""
             self._heartbeat_ok     = True
             self._disconnect_since = None
@@ -406,7 +429,7 @@ class SafetyManager:
             return {
                 "safe":              self._safe,
                 "parked":            self._parked,
-                "park_attempted":    self._park_attempted,
+                "park_attempted":    self._park_latched,
                 "park_state":        self._park_result,
                 "reason":            self._reason,
                 "heartbeat_ok":      self._heartbeat_ok,
@@ -432,7 +455,18 @@ class SafetyManager:
                 "SafetyManager: cannot install signal handlers (not main thread)"
             )
 
+    def _signal_interrupts_own_park(self) -> bool:
+        """True when this signal arrived on a thread mid-way through its own
+        emergency park; the interrupted handler must finish park+disconnect."""
+        # No lock: the interrupted frame may hold _lock. The frozenset is
+        # replaced atomically, so a plain membership read is safe.
+        return threading.get_ident() in self._park_owner_threads
+
     def _handle_sigint(self, signum, frame) -> None:
+        if self._signal_interrupts_own_park():
+            logger.warning("SafetyManager: SIGINT during park — finishing the park first")
+            self._exit_after_park = True
+            return
         logger.warning("SafetyManager: SIGINT received — parking before exit")
         self._emergency_park("SIGINT (Ctrl+C)", wait_if_inflight=True)
         orig = self._orig_sigint
@@ -442,6 +476,11 @@ class SafetyManager:
             signal.default_int_handler(signum, frame)
 
     def _handle_sigterm(self, signum, frame) -> None:
+        if self._signal_interrupts_own_park():
+            # Returning resumes the interrupted park; its own handler exits.
+            logger.warning("SafetyManager: SIGTERM during park — finishing the park first")
+            self._exit_after_park = True
+            return
         logger.warning("SafetyManager: SIGTERM received — parking before exit")
         self._emergency_park("SIGTERM", wait_if_inflight=True)
         sys.exit(0)
@@ -464,7 +503,8 @@ class SafetyManager:
 
             if safe and self._park_at_dawn:
                 self._run_dawn_check()
-            elif not safe and self._park_at_dawn and is_sun_stop_reason(reason):
+            elif (not safe and self._park_at_dawn
+                    and is_twilight_stop_reason(reason)):
                 self._run_dawn_clear()
 
             self._stop_event.wait(timeout=5.0)
@@ -484,6 +524,8 @@ class SafetyManager:
                 with self._lock:
                     self._heartbeat_ok = alive
                     self._last_heartbeat = time.time()
+                if alive:
+                    self._sync_parked_from_mount()
                 return
 
         alive = self._heartbeat()
@@ -502,9 +544,12 @@ class SafetyManager:
                 if stale_latch:
                     self._safe = True
                     self._parked = False
-                    self._park_attempted = False
+                    self._park_latched = False
                     self._park_result = None
+                    self._park_generation += 1  # invalidate stale in-flight park commits
+                    self._safety_episode += 1
                     self._reason = ""
+            self._sync_parked_from_mount()
             if was_lost:
                 logger.info("SafetyManager: telescope connection restored")
             if stale_latch:
@@ -526,9 +571,12 @@ class SafetyManager:
                 if stale_latch:
                     self._safe = True
                     self._parked = False
-                    self._park_attempted = False
+                    self._park_latched = False
                     self._park_result = None
+                    self._park_generation += 1  # invalidate stale in-flight park commits
+                    self._safety_episode += 1
                     self._reason = ""
+            self._sync_parked_from_mount()
             if stale_latch:
                 logger.warning(
                     "SafetyManager: cleared stale telescope-unreachable latch "
@@ -569,13 +617,16 @@ class SafetyManager:
         if self._lat == 0.0 and self._lon == 0.0:
             return
         try:
-            elev = _solar_elevation(self._lat, self._lon, time.time())
+            now  = time.time()
+            elev = _solar_elevation(self._lat, self._lon, now)
             logger.debug("SafetyManager: sun elevation %.2f°", elev)
             if elev > self._twilight_park_elevation:
-                # Name the stop after what the sun is doing: it parks at dusk
-                # in the evening and at dawn in the morning (issue #273).
-                label = ("dawn" if sun_is_rising(self._lat, self._lon)
-                         else "twilight (evening)")
+                # Name the stop for what the sun is doing: a night that starts
+                # mid-twilight parks on a setting sun, not at dawn (#273).
+                if _sun_is_setting(self._lat, self._lon, now):
+                    label = "twilight (evening)"
+                else:
+                    label = "dawn"
                 self._emergency_park(
                     f"{label} — sun {elev:.1f}° > threshold "
                     f"{self._twilight_park_elevation:.1f}° ({self._twilight_park_type})"
@@ -601,11 +652,11 @@ class SafetyManager:
         """
         if self._dry_run:
             with self._lock:
-                if not self._safe and is_sun_stop_reason(self._reason):
+                if not self._safe and is_twilight_stop_reason(self._reason):
                     self._safe             = True
                     self._parked           = False
-                    self._park_attempted   = False
-                    self._park_result      = None
+                    self._park_latched     = False
+                    self._park_result     = None
                     self._reason           = ""
                     self._disconnect_since = None
                     self._twilight          = False
@@ -617,11 +668,11 @@ class SafetyManager:
             if elev <= self._twilight_park_elevation:
                 cleared = False
                 with self._lock:
-                    if not self._safe and is_sun_stop_reason(self._reason):
+                    if not self._safe and is_twilight_stop_reason(self._reason):
                         self._safe             = True
                         self._parked           = False
-                        self._park_attempted   = False
-                        self._park_result      = None
+                        self._park_latched     = False
+                        self._park_result     = None
                         self._reason           = ""
                         # Reset so the connection check starts a fresh timeout
                         # rather than continuing a stale counter from daytime.
@@ -630,7 +681,7 @@ class SafetyManager:
                         cleared = True
                 if cleared:
                     logger.info(
-                        "SafetyManager: dawn latch auto-cleared — sun %.1f° ≤ threshold %.1f° (%s)",
+                        "SafetyManager: twilight stop latch auto-cleared — sun %.1f° ≤ threshold %.1f° (%s)",
                         elev, self._twilight_park_elevation, self._twilight_park_type,
                     )
                     # Reconnect immediately rather than waiting for the next
@@ -640,6 +691,50 @@ class SafetyManager:
             logger.debug("SafetyManager: dawn clear check error: %s", exc)
 
     # ── Heartbeat & reconnect ──────────────────────────────────────────────────
+
+    def _sync_parked_from_mount(self) -> Optional[bool]:
+        """Refresh parked state asynchronously without delaying safety checks."""
+        with self._lock:
+            tel = self._tel
+            generation = self._park_generation
+            if (tel is None or self._park_refresh_pending is tel
+                    or self._park_in_flight_count > 0):
+                # A read started during a park could sample a pre-park False
+                # and commit after the park confirms; skip it.
+                return None
+            # Scoped to this attachment: an old telescope's pending read must
+            # not block a refresh for its replacement.
+            self._park_refresh_pending = tel
+
+        def refresh() -> None:
+            try:
+                parked = bool(tel.is_parked())
+            except Exception as exc:
+                logger.debug("SafetyManager: atpark read failed: %s", exc)
+            else:
+                with self._lock:
+                    # Only commit if the same telescope/generation is still
+                    # current and no park operation is in flight. A stale
+                    # pre-park False read must not overwrite a completed park.
+                    if (tel is self._tel
+                            and generation == self._park_generation
+                            and self._park_in_flight_count == 0):
+                        self._parked = parked
+            finally:
+                with self._lock:
+                    if self._park_refresh_pending is tel:
+                        self._park_refresh_pending = None
+
+        try:
+            threading.Thread(
+                target=refresh, daemon=True, name="safety-park-refresh"
+            ).start()
+        except Exception as exc:
+            with self._lock:
+                if self._park_refresh_pending is tel:
+                    self._park_refresh_pending = None
+            logger.debug("SafetyManager: could not start atpark refresh: %s", exc)
+        return None
 
     def _heartbeat(self) -> bool:
         """Ping the telescope with a lightweight GET /connected call.
@@ -711,33 +806,103 @@ class SafetyManager:
         """Public entry for external triggers (e.g. prolonged cloud disconnect)."""
         self._emergency_park(reason)
 
+    @staticmethod
+    def _is_auto_clearing_reason(reason: str) -> bool:
+        """Stops the manager clears on its own when the condition passes."""
+        return bool(reason) and (is_twilight_stop_reason(reason)
+                                 or reason.startswith("telescope unreachable"))
+
+    def _wait_for_other_parks(self) -> None:
+        deadline = time.monotonic() + _PARK_WAIT_S
+        with self._park_condition:
+            while self._park_in_flight_count > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._park_condition.wait(timeout=remaining)
+
     def _emergency_park(self, reason: str, *, wait_if_inflight: bool = False) -> None:
-        """Stop once per safety episode, preserving overlapping stop reasons."""
+        """Mark the system unsafe and park once for the current safety episode.
+
+        Duplicate triggers still record a stronger non-solar stop reason. Signal
+        handlers wait for every in-flight park to finish before shutdown.
+        """
+        if (wait_if_inflight
+                and threading.get_ident() not in self._park_owner_threads):
+            # A shutdown signal waits for every park still outstanding, even
+            # when reset() cleared the latch, before it starts its own park.
+            self._wait_for_other_parks()
+
         with self._lock:
-            already_attempted = self._park_attempted
-            if already_attempted:
+            already_latched = self._park_latched
+            if already_latched:
+                # One stop per safety episode: keep the episode's reason, as
+                # the base did once parked. Replacing a completed twilight
+                # stop with a later reason (e.g. a cloud timeout) would leave
+                # a non-solar stop that darkness can never clear, and the
+                # dashboard's error would not follow the change.
                 self._safe = False
-                if (not self._reason or
-                        (is_sun_stop_reason(self._reason)
-                         and not is_sun_stop_reason(reason))):
+                upgraded = False
+                if not self._reason:
                     self._reason = reason
+                elif (self._is_auto_clearing_reason(self._reason)
+                      and not self._is_auto_clearing_reason(reason)
+                      ):
+                    # A stop that clears by itself (twilight, or a mount that
+                    # comes back) must not swallow an independent stop such
+                    # as a cloud timeout: the dashboard does not retry that
+                    # during the same outage.
+                    self._reason = reason
+                    upgraded = True
+                    upgraded_generation = self._safety_episode
+                    upgraded_reason = reason
                 in_flight = self._park_in_flight_count > 0
+                owns_park = threading.get_ident() in self._park_owner_threads
                 tel = self._tel
                 generation = None
             else:
-                self._safe = False
-                self._reason = reason
-                self._park_attempted = True
-                self._parked = False
+                self._park_latched = True
                 self._park_generation += 1
                 generation = self._park_generation
-                self._park_in_flight_count += 1
-                in_flight = True
+                # Keep the last mount observation; the park outcome or the
+                # next atpark read updates it.
+                self._safe = False
+                self._reason = reason
                 tel = self._tel
+                self._park_in_flight_count += 1
+                self._park_owner_threads = self._park_owner_threads | {threading.get_ident()}
+                in_flight = True
 
-        if already_attempted:
-            if wait_if_inflight and in_flight:
-                deadline = time.monotonic() + 180.0
+        if already_latched and upgraded and self._on_unsafe:
+            # Let the dashboard publish the stronger reason; no second park.
+            # Run it off this thread: a signal handler must never block on a
+            # lock the interrupted main thread may hold.
+            def _notify(cb=self._on_unsafe, episode=upgraded_generation,
+                        expected=upgraded_reason) -> None:
+                with self._lock:
+                    # The episode was reset or replaced before this ran: a
+                    # late notice must not cancel a successor schedule.
+                    if (self._safe or not self._park_latched
+                            or self._safety_episode != episode
+                            or self._reason != expected):
+                        logger.info("SafetyManager: skipping stale stop-reason update")
+                        return
+                try:
+                    cb()
+                except Exception as exc:
+                    logger.warning("SafetyManager: on_unsafe callback raised: %s", exc)
+            try:
+                threading.Thread(target=_notify, daemon=True,
+                                 name="safety-reason-update").start()
+            except Exception as exc:
+                logger.warning("SafetyManager: could not publish new stop reason: %s", exc)
+
+        if already_latched:
+            # A nested signal on the thread that already owns the park (it
+            # interrupted that park's frame) must not wait for work only the
+            # interrupted frame can finish; defer to it.
+            if wait_if_inflight and in_flight and not owns_park:
+                deadline = time.monotonic() + _PARK_WAIT_S
                 with self._park_condition:
                     while self._park_in_flight_count:
                         remaining = deadline - time.monotonic()
@@ -753,7 +918,8 @@ class SafetyManager:
             except Exception as exc:
                 logger.warning("SafetyManager: on_unsafe callback raised: %s", exc)
 
-        park_result = "failed"
+        parked = False
+        park_known = False  # True once the park command gave a definite answer
         try:
             if tel is None:
                 logger.error("SafetyManager: no telescope attached; park was not issued")
@@ -761,17 +927,24 @@ class SafetyManager:
                 try:
                     logger.info("SafetyManager: sending park command to telescope…")
                     result = tel.park()
-                    if result == "tracking_stopped":
-                        park_result = "tracking_stopped"
+                    park_known = True
+                    if result == PARK_TRACKING_STOPPED:
                         logger.warning(
                             "SafetyManager: Park unsupported by this driver — "
-                            "tracking stopped instead"
+                            "tracking stopped instead (mount not parked)"
                         )
                     else:
-                        park_result = "parked"
+                        parked = True
                         logger.info("SafetyManager: telescope parked successfully")
                 except Exception as exc:
+                    # The mount may still have parked; leave parked state to
+                    # the next atpark read instead of asserting False.
                     logger.error("SafetyManager: park command failed: %s", exc)
+                # Publish a confirmed outcome before the disconnect request.
+                with self._lock:
+                    if (park_known and tel is self._tel
+                            and generation == self._park_generation):
+                        self._parked = parked
                 try:
                     tel.disconnect()
                 except Exception:
@@ -779,8 +952,23 @@ class SafetyManager:
         finally:
             with self._park_condition:
                 if tel is self._tel and generation == self._park_generation:
-                    self._parked = park_result == "parked"
-                    self._park_result = park_result
+                    if park_known:
+                        self._parked = parked
+                    if not park_known:
+                        self._park_result = "failed"
+                    elif parked:
+                        self._park_result = "parked"
+                    else:
+                        self._park_result = PARK_TRACKING_STOPPED
+                    # Invalidate any refresh that began before completion; a
+                    # refresh started after this point captures the new value.
                     self._park_generation += 1
                 self._park_in_flight_count = max(0, self._park_in_flight_count - 1)
+                self._park_owner_threads = self._park_owner_threads - {threading.get_ident()}
                 self._park_condition.notify_all()
+        if (self._exit_after_park
+                and threading.current_thread() is threading.main_thread()):
+            # A shutdown signal arrived during this park and deferred to it.
+            self._exit_after_park = False
+            logger.warning("SafetyManager: park finished — exiting for deferred signal")
+            sys.exit(0)

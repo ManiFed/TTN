@@ -12,10 +12,12 @@ import sys
 sys.path.insert(0, str(__import__('pathlib').Path(__file__).parent.parent))
 
 import base64
+import collections
 import copy
 import io
 import json
 import logging
+import math
 import os
 import pathlib
 import platform
@@ -27,7 +29,7 @@ import threading
 import time
 import uuid
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
 import yaml
@@ -38,7 +40,7 @@ from pyongc.ongc import listObjects as _ongc_list
 from alpaca.client import AlpacaError, NOT_IMPLEMENTED
 from alpaca.discovery import discover_servers
 import src.science_preload  # noqa: F401  (must precede any thread; #238)
-from alpaca.safety_manager import SafetyManager, is_sun_stop_reason
+from alpaca.safety_manager import SafetyManager, is_twilight_stop_reason
 from alpaca.telescope import Telescope
 from alpaca.camera import Camera, ExposureCancelled
 from alpaca.focuser import Focuser
@@ -201,6 +203,9 @@ _state: dict[str, Any] = {
         "arm_state": None,
         "arm_busy":  False,
         "site_time": None,      # last mount site/UTC sync + read-back (issue #149)
+        # Star shape of the last frame checked while the mount said it was
+        # tracking (issue #261): trailed stars mean it is not, whatever it says.
+        "trailing":  None,
         # ISO-8601 UTC time of the last successful device read (issue #208);
         # /api/status adds age_s computed from it at request time.
         "updated_at": None,
@@ -278,6 +283,7 @@ _state: dict[str, Any] = {
         "queued":      0,      # FITS paths waiting in the photometry queue
         "queue":       None,   # _PhotometryQueue.summary() (priority mix, purges)
         "history":     [],     # rolling last 20 measurements this session
+        "recent_results": [],  # full measurement dicts (last 10), for manual AAVSO submit (#295)
     },
     "aavso": {
         "last_submission": None,   # most recent submit() result dict
@@ -285,6 +291,12 @@ _state: dict[str, Any] = {
     },
 }
 _state_lock = threading.Lock()
+
+# Full measurement dicts kept for the manual AAVSO submit path (issue #295).
+_RECENT_RESULTS_MAX = 10
+# Serialises the duplicate check, WebObs POST and acceptance record so the
+# automatic worker and a manual submit can never both post the same point.
+_aavso_submit_lock = threading.RLock()
 
 # Bounded queue for photometry jobs.  A single worker thread drains this queue
 # so rapid captures don't race each other and multi-frame sequences don't lose
@@ -715,15 +727,199 @@ def _camera_unreachable_exc(exc: BaseException) -> bool:
     return any(n in text for n in needles)
 
 
-def _remember_commanded_slew(ra_h: float, dec_deg: float, *, label: str = "") -> None:
-    """Persist the last operator/schedule commanded RA/Dec for mid-expose gates."""
+def _remember_commanded_slew(ra_h: float, dec_deg: float, *, label: str = "",
+                             sky_ra_h: Optional[float] = None,
+                             sky_dec_deg: Optional[float] = None,
+                             verified: bool = True) -> None:
+    """Persist the last operator/schedule commanded RA/Dec for mid-expose gates.
+
+    ``ra``/``dec`` are mount coordinates (what the guard compares with).
+    ``sky_ra``/``sky_dec`` are the celestial target when it differs, e.g.
+    after an offset-corrected centering; FITS headers and photometry use it.
+    ``verified=False`` marks a centering goto the plate solver has not yet
+    confirmed: the guard still uses it, but a coadd gets no coordinates from
+    it until _confirm_centered_record() runs.
+    """
+    entry = {
+        "ra": float(ra_h),
+        "dec": float(dec_deg),
+        "label": str(label or ""),
+        "ts": time.time(),
+    }
+    if sky_ra_h is not None and sky_dec_deg is not None:
+        entry["sky_ra"] = float(sky_ra_h)
+        entry["sky_dec"] = float(sky_dec_deg)
+    if not verified:
+        entry["unverified"] = True
+    with _state_lock:
+        _state["last_commanded_slew"] = entry
+
+
+def _confirm_centered_record() -> None:
+    """A centering run succeeded: its last goto's sky target is now trusted."""
+    with _state_lock:
+        last = _state.get("last_commanded_slew")
+        if last and last.get("label") == "center":
+            last.pop("unverified", None)
+
+
+# A commanded slew older than this is not useful for tonight's expose or coadd.
+_COMMANDED_SLEW_MAX_AGE_S = 6 * 3600
+
+
+def _commanded_sky_radec() -> tuple:
+    """Celestial (ra_h, dec_deg) of the last commanded pointing, or (None, None)."""
+    with _state_lock:
+        last = _state.get("last_commanded_slew") or {}
+        ra = last.get("sky_ra", last.get("ra"))
+        dec = last.get("sky_dec", last.get("dec"))
+        ts = last.get("ts") or 0.0
+        unverified = bool(last.get("unverified"))
+    if ra is None or dec is None or unverified:
+        return None, None
+    if time.time() - float(ts) > _COMMANDED_SLEW_MAX_AGE_S:
+        return None, None
+    return float(ra), float(dec)
+
+
+
+# An accepted goto with no RA/Dec of its own (Alt-Az) leaves a "pending"
+# record. The driver can report Slewing a moment after it accepts a goto, so
+# a "not slewing" reading counts only after this long and once the position
+# has stopped changing between reads.
+_PENDING_GOTO_SETTLE_S = 5.0
+_STILL_CHECK_INTERVAL_S = 1.0
+_STILL_TOLERANCE_DEG = 0.02
+
+
+def _mark_pending_goto(label: str) -> None:
+    """Record that a goto with no RA/Dec record was accepted. Call it under
+    _device_lock in the same block that issues the goto."""
     with _state_lock:
         _state["last_commanded_slew"] = {
-            "ra": float(ra_h),
-            "dec": float(dec_deg),
-            "label": str(label or ""),
-            "ts": time.time(),
-        }
+            "pending": True, "label": str(label or ""), "ts": time.time()}
+
+
+def _pending_goto_age_s() -> Optional[float]:
+    """Seconds since the pending goto was accepted, or None if there is none."""
+    with _state_lock:
+        last = _state.get("last_commanded_slew") or {}
+        if not last.get("pending"):
+            return None
+        age = time.time() - float(last.get("ts") or 0.0)
+    return None if age > _COMMANDED_SLEW_MAX_AGE_S else age
+
+
+def _pending_goto_token() -> Optional[float]:
+    """Identity of the pending goto (its accept time), or None."""
+    with _state_lock:
+        last = _state.get("last_commanded_slew") or {}
+        return float(last.get("ts") or 0.0) if last.get("pending") else None
+
+
+def _same_position(a: tuple, b: tuple) -> bool:
+    if None in a or None in b:
+        return False
+    dra = abs(a[0] - b[0]) * 15.0
+    dra = min(dra, 360.0 - dra) * math.cos(math.radians(a[1]))
+    return math.hypot(dra, a[1] - b[1]) <= _STILL_TOLERANCE_DEG
+
+
+def _mount_moving_now(prev_pos: Optional[tuple], *, use_flag: bool) -> tuple:
+    """(moving, position) for one stillness check.
+
+    With a pending goto, "not slewing" counts only once the settle time has
+    passed and the position matches the previous read. Without one, the
+    status flag set by _mark_slew_started counts while ``use_flag`` is set,
+    covering the moment before the driver reports Slewing.
+    """
+    if _tel is None:
+        return False, None
+    try:
+        if _tel.is_slewing():
+            return True, None
+    except Exception:
+        pass
+    age = _pending_goto_age_s()
+    if age is None:
+        if not use_flag:
+            return False, None
+        with _state_lock:
+            return bool(_state["telescope"].get("slewing")), None
+    if age < _PENDING_GOTO_SETTLE_S:
+        return True, None
+    pos = _read_mount_radec()
+    if prev_pos is None or not _same_position(prev_pos, pos):
+        return True, pos
+    return False, pos
+
+
+def _wait_mount_still(timeout_s: float = 180.0,
+                      cancel_check=None) -> tuple:
+    """Wait until the mount is not slewing.
+
+    Returns (still, token): still is False on timeout or cancel; token is
+    the pending goto (see _pending_goto_token) the mount was found still
+    under, so a caller can tell whether a newer goto was accepted since.
+
+    A goto with no RA/Dec record (Alt-Az) leaves a pending record, so an
+    expose started during it would otherwise guard whatever position the
+    mount had reached. The status flag counts for the first few seconds of a
+    wait with no pending goto, before the driver itself reports Slewing.
+    """
+    start = time.monotonic()
+    prev_pos: Optional[tuple] = None
+    prev_token = _pending_goto_token()
+    while True:
+        token = _pending_goto_token()
+        if token != prev_token:
+            prev_pos = None  # a new goto: its position reads start over
+            prev_token = token
+        moving, prev_pos = _mount_moving_now(
+            prev_pos, use_flag=time.monotonic() - start < 3.0)
+        if not moving and _pending_goto_token() == token:
+            return True, token
+        if cancel_check is not None and cancel_check():
+            return False, None
+        if time.monotonic() - start > timeout_s:
+            return False, None
+        time.sleep(_STILL_CHECK_INTERVAL_S if _pending_goto_age_s() is not None else 0.5)
+
+
+def _capture_live_guard(timeout_s: float = 180.0) -> tuple:
+    """(ra_h, dec_deg, error) for a manual expose with no recorded goto.
+
+    Waits for any goto to finish, then reads and records the live position
+    under _device_lock, where no new goto can start. A goto accepted between
+    the wait and the lock (whatever its age by then, since its driver call
+    may have held the lock past the settle time) sends it back to waiting; a
+    goto that recorded its own target meanwhile is used as is.
+    """
+    deadline = time.monotonic() + timeout_s
+    while True:
+        left = deadline - time.monotonic()
+        still, token = (False, None) if left <= 0 else _wait_mount_still(
+            timeout_s=left, cancel_check=_expose_cancel.is_set)
+        if not still:
+            if _expose_cancel.is_set():
+                return None, None, None
+            return None, None, "Mount still slewing — expose once it stops"
+        with _device_lock:
+            ra, dec = _commanded_slew_radec()
+            if ra is not None and dec is not None:
+                return ra, dec, None
+            if _pending_goto_token() != token:
+                continue  # a new goto was accepted after the wait returned
+            ra, dec = _read_mount_radec()
+            if ra is not None and dec is not None:
+                _remember_commanded_slew(ra, dec, label="api_expose")
+            return ra, dec, None
+
+
+def _forget_commanded_slew() -> None:
+    """Drop the recorded goto; the next expose guards the live position."""
+    with _state_lock:
+        _state["last_commanded_slew"] = None
 
 
 def _commanded_slew_radec() -> tuple:
@@ -736,7 +932,7 @@ def _commanded_slew_radec() -> tuple:
     if ra is None or dec is None:
         return None, None
     # Stale commanded slew (>6 h) is not useful for tonight's expose.
-    if time.time() - float(ts) > 6 * 3600:
+    if time.time() - float(ts) > _COMMANDED_SLEW_MAX_AGE_S:
         return None, None
     return float(ra), float(dec)
 
@@ -1065,6 +1261,44 @@ def _clear_photometry_dead_letter(match: str = "") -> int:
     return len(keys)
 
 
+#: Mount tracking flag as sampled when a frame was handed to photometry (issue
+#: #261, Codex P2 on #318). The queue can hold a frame for minutes, so the
+#: trailing diagnosis must use this snapshot, not the mount's state when the
+#: backlog finally reaches the frame. Keyed by realpath; oldest evicted first.
+_FRAME_TRACKING_MAX = 512
+_frame_tracking_at_capture: "collections.OrderedDict[str, Optional[bool]]" = (
+    collections.OrderedDict())
+_frame_tracking_lock = threading.Lock()
+
+
+def _frame_tracking_key(fits_path: str) -> str:
+    try:
+        return os.path.realpath(fits_path)
+    except Exception:
+        return str(fits_path)
+
+
+def _record_frame_tracking(fits_path: str) -> None:
+    """Remember whether the mount was tracking as this frame arrived.
+
+    The first sample wins: a re-enqueue (retry, merge) of the same file must
+    not replace the state at capture with a later one. Never raises.
+    """
+    try:
+        with _state_lock:
+            tracking = _state["telescope"].get("tracking")
+        key = _frame_tracking_key(fits_path)
+        with _frame_tracking_lock:
+            if key in _frame_tracking_at_capture:
+                return
+            _frame_tracking_at_capture[key] = (
+                None if tracking is None else bool(tracking))
+            while len(_frame_tracking_at_capture) > _FRAME_TRACKING_MAX:
+                _frame_tracking_at_capture.popitem(last=False)
+    except Exception as exc:  # noqa: BLE001 - diagnostics must never block photometry
+        logger.debug("Frame tracking snapshot skipped for %s: %s", fits_path, exc)
+
+
 def _enqueue_photometry(fits_path: str, target_name: str | None = None,
                         auid: str | None = None,
                         ra_deg: float | None = None,
@@ -1117,6 +1351,7 @@ def _enqueue_photometry(fits_path: str, target_name: str | None = None,
             int(dead.get("count", 0)), dead.get("reason"),
         )
         return "refused_dead_letter"
+    _record_frame_tracking(fits_path)
     _notify_commissioning_fits(fits_path)
     override = _normalize_target_override(target_name)
     override_auid = _normalize_target_override(auid)
@@ -1653,6 +1888,8 @@ def _capture_image(fits_path: Optional[str] = None,
                     hdr["FILTER"] = filt[:68]
                 if item_id:
                     hdr["BSITEM"] = item_id[:68]
+                if _rehearsal_active():
+                    hdr[REHEARSAL_FITS_KEY] = (True, "rehearsal frame: local files only")
                 hdu = _fits.PrimaryHDU(data=sci.astype(np.float32), header=hdr)
                 pathlib.Path(fits_path).parent.mkdir(parents=True, exist_ok=True)
                 hdu.writeto(fits_path, overwrite=True)
@@ -1985,7 +2222,39 @@ def _maybe_aavso_submit(result: dict, cfg: dict) -> dict:
     Repeated submissions of the same target from the same node within a short
     window provide no additional value to AAVSO's database.  The minimum
     interval is configurable via aavso.min_submit_interval_hours (default 2 h).
+    The whole check -> POST -> record sequence is serialised (issue #295) so
+    the automatic worker and the manual /api/aavso/submit path cannot both
+    post the same observation.
     """
+    with _aavso_submit_lock:
+        return _maybe_aavso_submit_locked(result, _refresh_aavso_policy(cfg))
+
+
+def _refresh_aavso_policy(cfg: dict) -> dict:
+    """Reload the AAVSO settings once the submit lock is held.
+
+    The caller may have loaded config.yaml before waiting behind another
+    submission. If the operator saved aavso.dry_run: true (or changed the
+    observer code) during that wait, the newer settings win. A rehearsal
+    frame's forced dry_run=True on the passed config is kept.
+    """
+    try:
+        fresh = _load_config()
+    except Exception as exc:
+        logger.warning("Could not reload config before AAVSO submission: %s", exc)
+        return cfg
+    if not isinstance(fresh, dict):
+        return cfg
+    passed = dict(cfg.get("aavso") or {})
+    merged = dict(fresh)
+    aavso = dict(fresh.get("aavso") or {})
+    if passed.get("dry_run"):
+        aavso["dry_run"] = True
+    merged["aavso"] = aavso
+    return merged
+
+
+def _maybe_aavso_submit_locked(result: dict, cfg: dict) -> dict:
     target = result.get("target_name", "")
     bjd    = float(result.get("bjd", 0.0))
     min_interval_bjd = float(
@@ -1994,11 +2263,17 @@ def _maybe_aavso_submit(result: dict, cfg: dict) -> dict:
 
     with _state_lock:
         last_bjd = _state["aavso"]["recent_submissions"].get(target)
+        accepted_bjds = list(_state["aavso"].setdefault("accepted_bjds", {}).get(target, []))
+    known = ([last_bjd] if last_bjd is not None else []) + accepted_bjds
 
-    if last_bjd is not None and (bjd - last_bjd) < min_interval_bjd:
-        gap_min = (bjd - last_bjd) * 1440
+    # Spacing is checked in both directions: retrying an older point after a
+    # newer one was accepted must still be suppressed when they are within the
+    # interval, and a retry of an already-accepted older point must not post.
+    nearest = min((abs(bjd - b) for b in known), default=None)
+    if nearest is not None and nearest < min_interval_bjd:
+        gap_min = nearest * 1440
         logger.info(
-            "AAVSO submission skipped: %s already submitted %.0f min ago "
+            "AAVSO submission skipped: %s already submitted %.0f min apart "
             "(min interval %.0f min) — increase aavso.min_submit_interval_hours to override",
             target, gap_min, min_interval_bjd * 1440,
         )
@@ -2014,7 +2289,11 @@ def _maybe_aavso_submit(result: dict, cfg: dict) -> dict:
     # or operators see "duplicate suppressed" while AAVSO never received data.
     if sub.get("status") == "accepted":
         with _state_lock:
-            _state["aavso"]["recent_submissions"][target] = bjd
+            prev = _state["aavso"]["recent_submissions"].get(target)
+            _state["aavso"]["recent_submissions"][target] = (
+                bjd if prev is None else max(prev, bjd))
+            _state["aavso"].setdefault("accepted_bjds", {}).setdefault(
+                target, []).append(bjd)
     return sub
 
 
@@ -2106,11 +2385,33 @@ def _config_target_coords(cfg: dict, target: str) -> tuple:
     return tgt.get("ra_deg"), tgt.get("dec_deg")
 
 
+def _schedule_target_coords(target: str) -> tuple:
+    """(ra_deg, dec_deg) of the running schedule item, only if it is *target*.
+
+    Issues #264/#275: after a schedule was aborted its last item's coordinates
+    (TOI-4137 b) stayed in ``_sched_state`` and every later empty-field
+    recenter for a manually exposed star (RX And, R And, Algol, R Aur, U Ari)
+    slewed the mount to that stale field. Coordinates from the schedule count
+    only while that schedule is running and its current item is this target.
+    """
+    with _sched_lock:
+        running = bool(_sched_state.get("running")) and not _sched_state.get("cancelled")
+        name = str(_sched_state.get("current_target") or "").strip()
+        sra = _sched_state.get("current_ra")
+        sdec = _sched_state.get("current_dec")
+    if not running or sra is None or sdec is None:
+        return None, None
+    if not name or name.casefold() != str(target or "").strip().casefold():
+        return None, None
+    return float(sra) * 15.0, float(sdec)
+
+
 def _handle_empty_field_rejection(rejection: dict, fits_path: str, cfg: dict) -> None:
     """Empty-field reject → same recenter+retry path as SNR collapse (#116).
 
     Photometry can reject *before* SNR/quality scoring with
-    ``too_few_comparison_stars`` / ``no_comparison_stars`` / ``target_off_frame``
+    ``too_few_comparison_stars`` / ``no_comparison_stars`` /
+    ``target_off_frame`` / ``pointing_model_off``
     (the 2026-09-13 T CrB signature: "no target/comparison stars in the field").
     Those never reach ``_handle_poor_quality_result``, so without this hook the
     night ends with ``last_submission`` null and no retry — exactly what #96's
@@ -2143,12 +2444,24 @@ def _handle_empty_field_rejection(rejection: dict, fits_path: str, cfg: dict) ->
     if dec_deg is None:
         dec_deg = cfg_dec
     if ra_deg is None or dec_deg is None:
-        with _sched_lock:
-            sra = _sched_state.get("current_ra")
-            sdec = _sched_state.get("current_dec")
-        if sra is not None and sdec is not None:
-            ra_deg = float(sra) * 15.0
-            dec_deg = float(sdec)
+        sra_deg, sdec = _schedule_target_coords(target)
+        if sra_deg is not None and sdec is not None:
+            ra_deg, dec_deg = sra_deg, sdec
+    if ra_deg is None or dec_deg is None:
+        # Never fall back to whatever the mount or an old plan last pointed
+        # at (#264/#275); without this target's own coordinates there is
+        # nothing safe to recenter on, and the retry budget stays unspent.
+        logger.warning(
+            "Empty-field reject on %s but no coordinates for that target — "
+            "not recentering",
+            target,
+        )
+        _telemetry.event(
+            "empty_field_recenter_skipped", severity="warning", target=target,
+            detail={"reason": "no_target_coordinates",
+                    "file": os.path.basename(fits_path)},
+        )
+        return
 
     with _poor_quality_lock:
         retries_used = _poor_quality_retries.get(target, 0)
@@ -2238,6 +2551,11 @@ def _recenter_and_retry_target(target: str, result: dict, cfg: dict,
         return
 
     phot = cfg.get("photometry") or {}
+    # A cancel sent before this recenter began is not for it. _expose_cancel is
+    # cleared too, as a manual expose does, so an old abort does not eat this
+    # run's retry frame.
+    _recenter_retry_cancel.clear()
+    _expose_cancel.clear()
     logger.warning(
         "SNR collapse on %s — aborting pointing and recentering before retrying", target,
     )
@@ -2252,7 +2570,20 @@ def _recenter_and_retry_target(target: str, result: dict, cfg: dict,
     except Exception as exc:
         logger.error("Recenter after SNR collapse failed for %s: %s", target, exc)
         return
+    with _center_lock:
+        center_result = _center_state.get("result") or {}
+        center_error = _center_state.get("error")
+    if center_error or not center_result.get("success"):
+        logger.warning(
+            "Retry exposure for %s skipped — recentering did not reach target%s",
+            target, f": {center_error}" if center_error else "",
+        )
+        return
 
+    if _recenter_retry_cancel.is_set():
+        logger.warning("Retry exposure for %s skipped — centering was cancelled",
+                       target)
+        return
     exp_dur = float(retry_exp_dur or 30.0)
     safe_tgt = "".join(
         c if c.isalnum() or c in "-_ " else "_" for c in target
@@ -2261,11 +2592,28 @@ def _recenter_and_retry_target(target: str, result: dict, cfg: dict,
         pathlib.Path("data") / "fits" /
         f"{safe_tgt}_recenter_retry_{int(time.time())}.fits"
     )
+    def _retry_cancelled() -> bool:
+        # node_center_cancel or node_abort_exposure (#275).
+        return _recenter_retry_cancel.is_set() or _expose_cancel.is_set()
+
     try:
         with _device_lock:
-            _cam.expose(duration=exp_dur, light=True, cancel_check=lambda: False)
+            if _retry_cancelled():
+                logger.warning("Retry exposure for %s skipped — cancelled", target)
+                return
+            _cam.expose(duration=exp_dur, light=True, cancel_check=_retry_cancelled,
+                        stop_check=_retry_cancelled)
+            if _retry_cancelled():
+                logger.warning("Retry exposure for %s cancelled — no frame written",
+                               target)
+                return
             _capture_image(fits_path=retry_path, exp_dur=exp_dur, target=target)
     except Exception as exc:
+        from alpaca.camera import ExposureCancelled
+        if isinstance(exc, ExposureCancelled):
+            logger.warning("Retry exposure for %s cancelled — no frame written",
+                           target)
+            return
         logger.error("Retry exposure after recenter failed for %s: %s", target, exc)
         return
 
@@ -2291,6 +2639,31 @@ def _frame_has_target(fits_path: str, cfg: dict) -> bool:
         return False
 
 
+REHEARSAL_FITS_KEY = "TTNREHRS"
+
+
+def _rehearsal_active() -> bool:
+    """True while an AAVSO rehearsal (aavso_submission.preflight) is on."""
+    try:
+        return bool(_aavso_preflight(
+            _load_config(), cloud_connected=_cloud is not None).get("rehearsal"))
+    except Exception:
+        return False
+
+
+def _is_rehearsal_frame(fits_path: str) -> bool:
+    """True for a frame or coadd saved during a rehearsal. Such a frame stays
+    local whenever it is processed: no cloud upload and no live AAVSO post,
+    even after a restart with the cloud on or dry_run off."""
+    try:
+        from astropy.io import fits as _fits
+        with _fits.open(fits_path, memmap=False,
+                        ignore_missing_simple=True) as hdul:
+            return bool(hdul[0].header.get(REHEARSAL_FITS_KEY, False))
+    except Exception:
+        return False
+
+
 def _maybe_report_characterization() -> None:
     """Ship the rolling measured-optics medians to the registry when due."""
     if _cloud is None:
@@ -2304,9 +2677,10 @@ def _maybe_report_characterization() -> None:
         logger.debug("Characterization report skipped: %s", exc)
 
 
-def _run_survey_only(fits_path: str, cfg: dict) -> None:
+def _run_survey_only(fits_path: str, cfg: dict, *, local_only: bool = False) -> None:
     """Contributor path: no telescope, no plan, no target — just harvest
-    every star in the frame and ship the source list to the cloud."""
+    every star in the frame and ship the source list to the cloud.
+    ``local_only`` (a rehearsal frame) keeps the result off the cloud."""
     result = _run_survey_pipeline(fits_path, cfg)
     if not result:
         logger.info("Survey pipeline produced no result for %s",
@@ -2315,6 +2689,8 @@ def _run_survey_only(fits_path: str, cfg: dict) -> None:
     sources = result.pop("survey_sources", [])
     logger.info("Survey-only frame: %d sources from %s",
                 len(sources), result.get("fits_file"))
+    if local_only:
+        return
     if _cloud is not None and sources:
         from src.calibration_identity import (response_descriptor, response_family,
                                               response_fingerprint, with_filter)
@@ -2329,6 +2705,85 @@ def _run_survey_only(fits_path: str, cfg: dict) -> None:
         result["_raw_fits_path"] = str(fits_path)
         _cloud.submit_survey(result, sources)
     _maybe_report_characterization()
+
+
+#: Shortest exposure whose star shape says anything about tracking: below
+#: this even a non-tracking alt-az mount leaves round stars (issue #261).
+_TRAIL_CHECK_MIN_EXPOSURE_S = 2.0
+#: At most one trailing warning event per this many seconds.
+_TRAIL_EVENT_INTERVAL_S = 600.0
+#: Monotonic time of the last trailing event; None until one is sent. Not 0.0:
+#: time.monotonic() starts near zero after a reboot, so 0.0 would hold back
+#: the first warning for up to _TRAIL_EVENT_INTERVAL_S after boot.
+_trail_last_event_mono: Optional[float] = None
+
+
+def _check_frame_trailing(fits_path: str) -> Optional[dict]:
+    """Issue #261: notice when stars trail while the mount reports tracking.
+
+    An alt-az Seestar with a wrong clock keeps reporting ``tracking: true``
+    and steady RA/Dec while every star in a 4-10 s frame is a streak, so the
+    mount's own readings cannot show it. The frame can. Never raises; the
+    result is kept under ``_state["telescope"]["trailing"]`` for /api/status.
+    """
+    global _trail_last_event_mono
+    try:
+        from astropy.io import fits as _fits
+        from src.photometry import _TRAILED_ELONGATION, _median_star_elongation
+
+        hdr = _fits.getheader(fits_path, ignore_missing_simple=True)
+        exposure = hdr.get("EXPTIME", hdr.get("EXPOSURE"))
+        exposure = float(exposure) if exposure is not None else None
+        if exposure is None or exposure < _TRAIL_CHECK_MIN_EXPOSURE_S:
+            return None
+        # Tracking as of capture/enqueue, not as of now: a backlogged frame can
+        # reach this check long after the mount parked or started tracking.
+        with _frame_tracking_lock:
+            captured = _frame_tracking_key(fits_path) in _frame_tracking_at_capture
+            tracking = _frame_tracking_at_capture.get(_frame_tracking_key(fits_path))
+        with _state_lock:
+            if not captured:  # frame never went through the queue: best effort
+                tracking = _state["telescope"].get("tracking")
+            site_time = copy.deepcopy(_state["telescope"].get("site_time")) or {}
+        elongation = _median_star_elongation(fits_path)
+        if elongation is None:
+            return None
+        trailed = elongation >= _TRAILED_ELONGATION
+        result = {
+            "file": os.path.basename(fits_path),
+            "exposure_s": exposure,
+            "elongation": round(elongation, 2),
+            "trailed": trailed,
+            "tracking_reported": tracking,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if trailed and tracking:
+            offset = site_time.get("clock_offset_s")
+            result["message"] = (
+                f"Stars are trailed (elongation {elongation:.1f}) in a "
+                f"{exposure:g} s frame while the mount reports tracking: it is "
+                "not actually tracking. Check the mount's clock and site "
+                "(node_mount_site_time)"
+                + (f"; its clock was {offset:+.1f} s off at the last check"
+                   if isinstance(offset, (int, float)) else "")
+                + ". Shorter exposures stay usable until it is fixed.")
+            logger.warning("%s", result["message"])
+            now = time.monotonic()
+            if (_trail_last_event_mono is None
+                    or now - _trail_last_event_mono >= _TRAIL_EVENT_INTERVAL_S):
+                _trail_last_event_mono = now
+                _telemetry.event(
+                    "stars_trailing_while_tracking", severity="warning",
+                    target=str(hdr.get("OBJECT") or ""),
+                    detail={k: result[k] for k in
+                            ("file", "exposure_s", "elongation")}
+                    | {"clock_offset_s": offset})
+        with _state_lock:
+            _state["telescope"]["trailing"] = result
+        return result
+    except Exception as exc:  # noqa: BLE001 - diagnostics must never block photometry
+        logger.debug("Trailing check failed for %s: %s", fits_path, exc)
+        return None
 
 
 def _run_photometry_bg(fits_path: str, target_name: str | None = None,
@@ -2352,6 +2807,7 @@ def _run_photometry_bg(fits_path: str, target_name: str | None = None,
     with _state_lock:
         _state["photometry"]["running"] = True
     try:
+        _check_frame_trailing(fits_path)
         cfg = _load_config()
         override = _normalize_target_override(target_name)
         override_auid = _normalize_target_override(auid)
@@ -2387,9 +2843,19 @@ def _run_photometry_bg(fits_path: str, target_name: str | None = None,
                 os.path.basename(fits_path), override or None, override_auid or None,
                 ra_deg, dec_deg,
             )
+        # A rehearsal frame stays local however it reaches the queue again:
+        # AAVSO files are written as a dry run and nothing goes to the cloud.
+        local_only = _is_rehearsal_frame(fits_path)
+        if local_only:
+            aavso_cfg = dict(cfg.get("aavso") or {})
+            aavso_cfg["dry_run"] = True
+            cfg = dict(cfg)
+            cfg["aavso"] = aavso_cfg
+            logger.info("Rehearsal frame %s: local files only",
+                        os.path.basename(fits_path))
         if (cfg.get("photometry", {}).get("survey_enabled", False)
                 and not _frame_has_target(fits_path, cfg)):
-            _run_survey_only(fits_path, cfg)
+            _run_survey_only(fits_path, cfg, local_only=local_only)
             outcome = (True, None)
             return outcome
         # Prefer run_pipeline_ex so rejection stage/reason is auditable when the
@@ -2455,6 +2921,15 @@ def _run_photometry_bg(fits_path: str, target_name: str | None = None,
                 })
                 if len(hist) > 20:
                     del hist[:-20]
+                recent = _state["photometry"].setdefault("recent_results", [])
+                kept = dict(result)
+                if local_only:
+                    # Never lets a rehearsal frame be posted later by hand,
+                    # even after dry_run is switched off (issue #295).
+                    kept["_local_only"] = True
+                recent.append(kept)
+                if len(recent) > _RECENT_RESULTS_MAX:
+                    del recent[:-_RECENT_RESULTS_MAX]
             elif rejection:
                 # Always surface the rejection (override or not) so empty-field
                 # nights are auditable and can trigger recenter (issue #116).
@@ -2491,9 +2966,9 @@ def _run_photometry_bg(fits_path: str, target_name: str | None = None,
                 )
                 # Upload the .txt file to the cloud regardless of submission status
                 # so the operator can download and email it to observations@aavso.org
-                if _cloud is not None and sub.get("file_path"):
+                if _cloud is not None and sub.get("file_path") and not local_only:
                     _cloud.upload_aavso_txt(sub["file_path"])
-            if _cloud is not None:
+            if _cloud is not None and not local_only:
                 from src.calibration_identity import response_fingerprint, with_filter
                 fcfg = with_filter(cfg, result.get("physical_filter") or result.get("filter"))
                 result["response_fingerprint"] = response_fingerprint(
@@ -2776,6 +3251,145 @@ def _cloud_disconnect_tick() -> None:
 _manual_plan_start = threading.local()
 
 
+# ── Schedule abort latch (issue #259) ─────────────────────────────────────────
+# ``node_schedule_abort`` used to cancel only the run in progress: 17 minutes
+# later a cloud interrupt batch (13 items, TOI-4137 b first) started a new
+# runner and slewed the mount off a directed SS Cyg stack. An abort now holds
+# every unattended start (cloud plans and interrupts) until an operator starts
+# a schedule again (node_schedule_run / resync), re-arms after a stand-down,
+# tonight is accepted afresh, or the next local noon, whichever comes first.
+_sched_abort_lock = threading.Lock()
+_sched_abort_until: Optional[float] = None
+_sched_abort_reason = ""
+# Bumped on every abort so a batch the dispatcher already pulled off the queue
+# is dropped even if the latch is cleared again before it would run.
+_sched_abort_gen = 0
+# Interrupts the dispatcher holds in memory while it waits for the scope; the
+# queue alone undercounts them (issue #259 review).
+_interrupt_dispatch_waiting = 0
+_interrupt_dispatch_lock = threading.Lock()
+
+
+def _next_local_noon(now: Optional[float] = None) -> float:
+    """Epoch seconds of the next 12:00 local time after *now*.
+
+    Built from the local calendar date with the DST flag left to the C
+    library, so a daylight-saving change before noon does not shift it by an
+    hour (issue #259 review).
+    """
+    now = time.time() if now is None else now
+    day = datetime.fromtimestamp(now).date()
+    for _ in range(3):
+        noon = time.mktime((day.year, day.month, day.day, 12, 0, 0, 0, 0, -1))
+        if noon > now:
+            return noon
+        day = day + timedelta(days=1)
+    return now + 24 * 3600
+
+
+def _set_sched_abort_latch(reason: str = "schedule aborted") -> None:
+    global _sched_abort_until, _sched_abort_reason, _sched_abort_gen
+    with _sched_abort_lock:
+        _sched_abort_gen += 1
+        _sched_abort_until = _next_local_noon()
+        _sched_abort_reason = (reason or "schedule aborted")[:200]
+    # Interrupts already waiting would otherwise run the moment the
+    # dispatcher wakes.
+    dropped = 0
+    while True:
+        try:
+            _interrupt_queue.get_nowait()
+            dropped += 1
+        except queue.Empty:
+            break
+    logger.warning("Schedule abort latch ARMED (%s) — cloud plans and "
+                   "interrupts will not start until a schedule is run again "
+                   "(dropped %d queued interrupt(s))", _sched_abort_reason, dropped)
+    _telemetry.event("schedule_abort_latched", severity="info",
+                     detail={"reason": _sched_abort_reason,
+                             "interrupts_dropped": dropped})
+
+
+def _clear_sched_abort_latch(reason: str = "re-armed") -> None:
+    global _sched_abort_until, _sched_abort_reason
+    with _sched_abort_lock:
+        was = _sched_abort_until is not None
+        _sched_abort_until = None
+        _sched_abort_reason = ""
+    if was:
+        logger.info("Schedule abort latch CLEARED (%s)", reason)
+
+
+def _sched_abort_latched() -> bool:
+    global _sched_abort_until, _sched_abort_reason
+    with _sched_abort_lock:
+        if _sched_abort_until is None:
+            return False
+        if time.time() >= _sched_abort_until:
+            _sched_abort_until = None
+            _sched_abort_reason = ""
+            return False
+        return True
+
+
+def _sched_abort_generation() -> int:
+    with _sched_abort_lock:
+        return _sched_abort_gen
+
+
+def _unattended_start_block_reason(source: str) -> Optional[str]:
+    """Why an unattended cloud plan or interrupt must not take the mount now.
+
+    None means it may start. Checked on arrival and again just before a
+    queued interrupt runs (issue #259).
+    """
+    if _sched_abort_latched():
+        return "the schedule was aborted; run it again to resume"
+    if not _tonight_allows_observing():
+        return (_tonight_intent().get("reason")
+                or _tonight_intent().get("status")
+                or "tonight intent says stop")
+    if source == "interrupt":
+        try:
+            auto_run = bool(_load_config().get("cloud", {}).get("auto_run_plans", True))
+        except Exception:
+            auto_run = True
+        if not auto_run:
+            return "cloud.auto_run_plans is off"
+    return None
+
+
+def _directed_work_holder() -> Optional[str]:
+    """What is driving the scope that an unattended interrupt must not take.
+
+    A named client holding the control lock, or a capture, stack, centering
+    run or autofocus in progress (issue #259: the interrupt runner slewed
+    away from a running SS Cyg stack).
+    """
+    try:
+        holder = _control_lock.holder()
+    except Exception:
+        holder = None
+    if holder:
+        return f"control lock held by {holder}"
+    with _sched_lock:
+        sched_running = bool(_sched_state.get("running"))
+    # While a schedule runs, the camera's exposure is the schedule's own; the
+    # dispatcher already waits for it to finish.
+    if not sched_running and _science_capture_active():
+        return "a science capture"
+    with _stack_lock:
+        if _stack_state.get("running"):
+            return "a live stack"
+    with _center_lock:
+        if _center_state.get("running"):
+            return "auto-centering"
+    with _focus_lock:
+        if _focus_state.get("running"):
+            return "autofocus"
+    return None
+
+
 def _on_cloud_plan(items: list, contingencies: Optional[dict] = None) -> None:
     """A new observation plan arrived from the cloud.  Validate it with the
     same gate as /api/schedule/run; execute it only when auto_run_plans is on
@@ -2841,6 +3455,21 @@ def _on_cloud_plan(items: list, contingencies: Optional[dict] = None) -> None:
         return
     cfg = _load_config()
     manual_start = bool(getattr(_manual_plan_start, "active", False))
+    if manual_start:
+        _clear_sched_abort_latch("schedule started by an operator")
+    elif _sched_abort_latched():
+        logger.warning("Cloud plan received (%d items) — the schedule was aborted "
+                       "(%s); not starting it until a schedule is run again",
+                       len(valid), _sched_abort_reason)
+        if _cloud is not None:
+            _cloud.status["plan_pending_review"] = True
+            try:
+                _cloud.rearm_plan_delivery()
+            except Exception:
+                _cloud._last_plan_id = None
+        _telemetry.event("plan_deferred_aborted", severity="info",
+                         detail={"items": len(valid)})
+        return
     if (not manual_start
             and not cfg.get("cloud", {}).get("auto_run_plans", True)):
         logger.warning("Cloud plan received (%d items) — auto_run_plans is off, "
@@ -2944,16 +3573,111 @@ def _on_cloud_interrupt(item: dict) -> None:
         return
     sched_item = valid[0]
 
+    blocked = _unattended_start_block_reason("interrupt")
+    if blocked:
+        logger.warning("Interrupt %s not queued — %s", name, blocked)
+        _telemetry.event("interrupt_dropped", severity="info", target=name,
+                         detail={"reason": str(blocked)[:200]})
+        return
+
     logger.warning("Interrupt queued: %s (%.1fs × %d, time_critical=%s)",
                    name, exp_dur, exp_count, time_critical)
     _work_starved.clear()   # new work arrived — no longer starved
+    # Stamp the abort generation it was accepted under (#259 review): an
+    # abort after this point makes it stale even if the hold is cleared again
+    # before the dispatcher reaches it.
+    sched_item["_abort_gen"] = _sched_abort_generation()
     _interrupt_queue.put_nowait(sched_item)
 
     if time_critical:
+        holder = _directed_work_holder()
+        if holder:
+            # Never pre-empt directed work (issue #259); the dispatcher waits.
+            logger.warning("Interrupt %s waits — %s is driving the scope",
+                           name, holder)
+            return
         with _sched_lock:
             if _sched_state["running"]:
                 logger.warning("Pre-empting running schedule for %s", name)
                 _sched_state["cancelled"] = True
+
+
+_INTERRUPT_WAIT_POLL_S = 1.0
+
+
+def _dispatch_interrupt_batch(items: list) -> bool:
+    """Run one batch of queued interrupts once nothing else drives the scope.
+
+    Returns True when the batch ran. Issue #259: the batch is dropped if the
+    schedule was aborted, tonight stood down or ``cloud.auto_run_plans`` is
+    off, checked on arrival and again after every wait, and it never starts
+    while a schedule, a directed capture, a stack, centering, autofocus or a
+    control-lock holder has the scope.
+    """
+    global _interrupt_dispatch_waiting
+    gen = _sched_abort_generation()
+    # Items without a stamp (direct callers) take the generation now.
+    items = [dict(it, _abort_gen=it.get("_abort_gen", gen)) for it in items]
+    with _interrupt_dispatch_lock:
+        _interrupt_dispatch_waiting = len(items)
+    try:
+        return _dispatch_interrupt_batch_locked(items, gen)
+    finally:
+        with _interrupt_dispatch_lock:
+            _interrupt_dispatch_waiting = 0
+
+
+def _dispatch_interrupt_batch_locked(items: list, gen: int) -> bool:
+    global _interrupt_dispatch_waiting
+    waiting_on = None
+    while True:
+        blocked = _unattended_start_block_reason("interrupt")
+        if not blocked:
+            current = _sched_abort_generation()
+            stale = [it for it in items if it.get("_abort_gen") != current]
+            if stale:
+                logger.info("Interrupt dispatcher: dropping %d item(s) queued "
+                            "before an abort", len(stale))
+                _telemetry.event("interrupt_dropped", severity="info",
+                                 detail={"items": len(stale),
+                                         "reason": "queued before an abort"})
+                items = [it for it in items if it.get("_abort_gen") == current]
+                with _interrupt_dispatch_lock:
+                    _interrupt_dispatch_waiting = len(items)
+                if not items:
+                    return False
+        if blocked:
+            logger.info("Interrupt dispatcher: dropping %d item(s) — %s",
+                        len(items), blocked)
+            _telemetry.event("interrupt_dropped", severity="info",
+                             detail={"items": len(items),
+                                     "reason": str(blocked)[:200]})
+            return False
+        with _sched_lock:
+            busy = "a running schedule" if _sched_state["running"] else None
+        busy = busy or _directed_work_holder()
+        if not busy:
+            logger.info("Interrupt dispatcher: running %d interrupt "
+                        "observation(s)", len(items))
+            # The batch is no longer waiting once the runner has it; the
+            # schedule status shows it as the running schedule instead.
+            with _interrupt_dispatch_lock:
+                _interrupt_dispatch_waiting = 0
+            outcome = _run_schedule_bg(items, source="interrupt",
+                                       wait_for_dark=True)
+            if outcome != "held":
+                return outcome != "aborted"
+            # Directed work (or another schedule) took the scope while the
+            # runner waited for darkness or a reconnect: keep the batch and
+            # wait for it to finish rather than lose it (#259 review).
+            busy = "directed work that started while the runner waited"
+            with _interrupt_dispatch_lock:
+                _interrupt_dispatch_waiting = len(items)
+        if busy != waiting_on:
+            logger.info("Interrupt dispatcher: %d item(s) waiting — %s",
+                        len(items), busy)
+            waiting_on = busy
+        time.sleep(_INTERRUPT_WAIT_POLL_S)
 
 
 def _interrupt_dispatcher_loop() -> None:
@@ -2966,27 +3690,10 @@ def _interrupt_dispatcher_loop() -> None:
                 items.append(_interrupt_queue.get_nowait())
             except queue.Empty:
                 break
-
-        if not _tonight_allows_observing():
-            reason = (_tonight_intent().get("reason")
-                      or _tonight_intent().get("status")
-                      or "tonight intent says stop")
-            logger.info("Interrupt dispatcher: dropping %d item(s) — stood down (%s)",
-                        len(items), reason)
-            _telemetry.event("interrupt_dropped_stood_down", severity="info",
-                             detail={"items": len(items),
-                                     "reason": str(reason)[:200]})
-            continue
-
-        # Wait for any running schedule to finish before starting ours.
-        while True:
-            with _sched_lock:
-                if not _sched_state["running"]:
-                    break
-            time.sleep(1)
-
-        logger.info("Interrupt dispatcher: running %d interrupt observation(s)", len(items))
-        _run_schedule_bg(items, source="interrupt", wait_for_dark=True)
+        try:
+            _dispatch_interrupt_batch(items)
+        except Exception:
+            logger.exception("Interrupt dispatcher: batch failed")
 
 
 # ── Safety manager ─────────────────────────────────────────────────────────────
@@ -3031,7 +3738,7 @@ def _on_safety_unsafe() -> None:
     logger.critical("Safety manager triggered: %s", reason)
     # Dawn and evening-twilight parks are routine; anything else is an
     # emergency worth flagging.
-    routine = is_sun_stop_reason(reason)
+    routine = is_twilight_stop_reason(reason)
     _telemetry.event("emergency_park", severity="info" if routine else "critical",
                      detail={"reason": reason})
 
@@ -3062,7 +3769,20 @@ _focus_state: dict = {
     "total":      0,     # total positions in the sweep
     "result":     None,  # AutofocusResult.as_dict() on success
     "error":      None,
+    "focuser_restored": None,  # False: failed run could not confirm restore
+    # Focuser position before the last sweep started; POST /api/focus/move
+    # with restore=true goes back there (issue #292).
+    "start_position": None,
+    "restore_error": None,  # why the last restore failed, when it did
 }
+
+
+def _forget_focus_restore_target() -> None:
+    """A recorded start position belongs to the focuser it was read from."""
+    with _focus_lock:
+        _focus_state["start_position"] = None
+        _focus_state["focuser_restored"] = None
+        _focus_state["restore_error"] = None
 
 
 def _run_autofocus_bg(
@@ -3073,13 +3793,31 @@ def _run_autofocus_bg(
     samples_per_point: int,
     min_position: Optional[int],
     max_position: Optional[int],
+    run_id: Optional[int] = None,
 ) -> None:
-    """Background thread: sweep the focuser and drive it to best focus."""
+    """Background thread: sweep the focuser and drive it to best focus.
+
+    run_id is the ownership token reserved at admission; only the owning
+    run may publish progress or its terminal status.
+    """
     with _focus_lock:
-        _focus_state.update({
-            "running": True, "cancelled": False, "samples": [],
-            "current": 0, "total": 0, "result": None, "error": None,
-        })
+        if run_id is None:
+            run_id = int(_focus_state.get("run_id") or 0) + 1
+            _focus_state["run_id"] = run_id
+            _focus_state["running"] = False  # initialised just below
+        elif _focus_state.get("run_id") != run_id:
+            return
+        else:
+            run_id = run_id  # admission already initialised this run's state
+        if _focus_state.get("run_id") == run_id and not _focus_state.get("running"):
+            _focus_state.update({
+                "focuser_restored": None, "restore_error": None,
+                "running": True, "cancelled": False, "samples": [],
+                "current": 0, "total": 0, "result": None, "error": None,
+            })
+
+    def _owns() -> bool:
+        return _focus_state.get("run_id") == run_id
     with _state_lock:
         _state["focuser"]["autofocus_running"] = True
 
@@ -3098,6 +3836,13 @@ def _run_autofocus_bg(
 
     try:
         with _device_lock:
+            try:
+                start_pos = int(_foc.position())
+            except Exception:
+                start_pos = None
+            with _focus_lock:
+                if _owns():
+                    _focus_state["start_position"] = start_pos
             result = autofocus_device(
                 _foc, _cam,
                 exposure_s=exposure_s,
@@ -3111,24 +3856,45 @@ def _run_autofocus_bg(
                 progress_cb=_progress,
             )
         with _focus_lock:
-            _focus_state["result"]  = result.as_dict()
-            _focus_state["running"] = False
+            if _owns():
+                _focus_state["result"]  = result.as_dict()
+                _focus_state["error"]   = None
+                _focus_state["focuser_restored"] = None
+                _focus_state["start_position"] = result.start_position
+                _focus_state["running"] = False
         with _state_lock:
             _state["focuser"]["position"] = result.best_position
         logger.info("Autofocus finished — best position %d", result.best_position)
-    except AutofocusCancelled:
+    except AutofocusCancelled as exc:
         with _focus_lock:
-            _focus_state["error"]   = "cancelled"
-            _focus_state["running"] = False
-        logger.warning("Autofocus cancelled by user")
+            if _owns():
+                _focus_state["error"]   = "cancelled"
+                _focus_state["running"] = False
+                # Say whether the focuser is back where it started, so a
+                # cancelled run never leaves its position unknown (#292).
+                _focus_state["focuser_restored"] = getattr(exc, "restored", None)
+                _focus_state["restore_error"] = getattr(exc, "restore_error", None)
+                if getattr(exc, "start_position", None) is not None:
+                    _focus_state["start_position"] = exc.start_position
+        logger.warning("Autofocus cancelled by user: %s", exc)
     except (AutofocusError, Exception) as exc:
         with _focus_lock:
+            if not _owns():
+                return
             _focus_state["error"]   = str(exc)
             _focus_state["running"] = False
+            # Distinguish "no measurement, focuser restored" from "no
+            # measurement and the focuser position is unconfirmed".
+            _focus_state["focuser_restored"] = getattr(exc, "restored", None)
+            _focus_state["restore_error"] = getattr(exc, "restore_error", None)
+            if getattr(exc, "start_position", None) is not None:
+                _focus_state["start_position"] = exc.start_position
         logger.error("Autofocus failed: %s", exc)
     finally:
-        with _state_lock:
-            _state["focuser"]["autofocus_running"] = False
+        with _focus_lock:
+            if _owns():
+                with _state_lock:
+                    _state["focuser"]["autofocus_running"] = False
 
 
 # ── Auto-centering (plate-solve goto refinement) state ────────────────────────
@@ -3137,13 +3903,115 @@ _center_lock  = threading.Lock()
 _center_state: dict = {
     "running":    False,
     "cancelled":  False,
-    "target_ra":  None,   # degrees
-    "target_dec": None,   # degrees
+    "target_ra_deg":   None,   # degrees
+    "target_dec_deg":  None,   # degrees
+    "target_ra_hours": None,   # same target, in hours (issue #265)
     "iterations": [],     # list of CenterIteration dicts
     "result":     None,   # CenterResult.as_dict() on completion
     "error":      None,
     "run_id":     0,      # bumped when a run starts; /api/center/run returns it
+    # Issue #264: what the run is doing now, and since when, so a run that
+    # makes no progress says where it is stuck.
+    "phase":      "idle",  # starting | slewing | exposing | solving | iteration_done | done
+    "phase_since": None,   # unix time the phase began
+    "state":      "idle",  # idle | running | cancelling | done
 }
+
+# Issue #264: a run whose current step (slew, exposure or solve) has gone
+# this long without moving on is stopped with a reason (one 2026-12-10 run
+# sat >15 min with no iterations until it was cancelled by hand).
+_CENTER_STALL_TIMEOUT_S = 600.0
+
+# Issue #275: node_center_cancel / node_abort_exposure also stop the one
+# retry frame that an automatic recenter takes after it finishes.
+_recenter_retry_cancel = threading.Event()
+
+
+def _center_phase_reset() -> dict:
+    return {"phase": "starting", "phase_since": time.time(),
+            "state": "running", "stall_reason": None, "mount_stopped": None}
+
+
+def _confirm_mount_stopped(timeout_s: float = 5.0) -> Optional[bool]:
+    """After a cancelled centering run, check the mount really stopped (#275).
+
+    True: the mount reports Slewing=False (after an AbortSlew if it was still
+    moving). False: it is still moving or AbortSlew failed. None: the mount
+    cannot say. Only True lets a cancel answer ``stopped: true``.
+    """
+    tel = _tel
+    if tel is None:
+        return None
+
+    def _slewing() -> Optional[bool]:
+        try:
+            # The raw value: a null Slewing is unknown, not "stopped".
+            state = tel.slewing_state()
+            return state if isinstance(state, bool) else None
+        except Exception as exc:  # noqa: BLE001 - unknown, not "stopped"
+            logger.debug("Could not read Slewing after centering cancel: %s", exc)
+            return None
+
+    moving = _slewing()
+    if moving is None:
+        return None
+    if not moving:
+        return True
+    try:
+        tel.abort_slew()
+    except Exception as exc:  # noqa: BLE001 - report, the mount may still move
+        logger.error("AbortSlew failed after centering cancel: %s", exc)
+        return False
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        time.sleep(0.25)
+        moving = _slewing()
+        if moving is None:
+            return None
+        if not moving:
+            return True
+    logger.error("Mount still reports Slewing=True after centering cancel")
+    return False
+
+
+def _set_center_phase(phase: str) -> None:
+    with _center_lock:
+        if not _center_state.get("running"):
+            return
+        _center_state["phase"] = phase
+        _center_state["phase_since"] = time.time()
+
+
+def _center_stall_watchdog(run_id: int, stall_s: float) -> None:
+    """Stop a centering run whose current step makes no progress (#264).
+
+    The run cannot be killed from outside, so the watchdog cancels it (the
+    run checks between steps, and a slew in flight is aborted) and records
+    why. It never marks the run idle itself: that stays with the run's own
+    thread, so a second run cannot start while the first still drives the
+    mount.
+    """
+    while True:
+        time.sleep(min(5.0, max(0.5, stall_s / 10.0)))
+        with _center_lock:
+            if _center_state.get("run_id") != run_id or not _center_state.get("running"):
+                return
+            since = _center_state.get("phase_since") or time.time()
+            phase = _center_state.get("phase") or "running"
+            stalled_for = time.time() - float(since)
+            if stalled_for < stall_s or _center_state.get("cancelled"):
+                continue
+            reason = (f"Auto-centering stopped: no progress for "
+                      f"{stalled_for:.0f}s while {phase}")
+            _center_state["cancelled"] = True
+            _center_state["stall_reason"] = reason
+            _center_state["state"] = "cancelling"
+            # The recenter's retry frame is part of the same stalled run. Set
+            # under the lock so the retry cannot start in between.
+            _recenter_retry_cancel.set()
+        logger.error("%s — cancelling the run", reason)
+        _telemetry.event("centering_stalled", severity="warning",
+                         detail={"phase": phase, "stalled_s": round(stalled_for)})
 
 
 def _claim_center_run(target_ra_deg: float, target_dec_deg: float) -> Optional[int]:
@@ -3160,9 +4028,10 @@ def _claim_center_run(target_ra_deg: float, target_dec_deg: float) -> Optional[i
     run_id = int(_center_state.get("run_id") or 0) + 1
     _center_state.update({
         "running": True, "cancelled": False,
-        "target_ra": target_ra_deg, "target_dec": target_dec_deg,
+        "target_ra_deg": target_ra_deg, "target_dec_deg": target_dec_deg,
+        "target_ra_hours": target_ra_deg / 15.0,
         "iterations": [], "result": None, "error": None,
-        "run_id": run_id,
+        "run_id": run_id, **_center_phase_reset(),
     })
     return run_id
 
@@ -3186,8 +4055,14 @@ class _LockedDeviceProxy:
     # requiring a restart to clear (issue #79).
     LOCK_TIMEOUT_S = 120.0
 
-    def __init__(self, target):
+    def __init__(self, target, before_call: Optional[dict] = None,
+                 after_call: Optional[dict] = None):
         self._target = target
+        # name -> fn(*args, **kwargs), run before the call / after a
+        # successful one while the lock is held, so bookkeeping stays in step
+        # with the device even when the call fails part way through.
+        self._before_call = before_call or {}
+        self._after_call = after_call or {}
 
     def __getattr__(self, name):
         attr = getattr(self._target, name)
@@ -3204,7 +4079,14 @@ class _LockedDeviceProxy:
                     "operation appears to be stuck holding it."
                 )
             try:
-                return attr(*args, **kwargs)
+                hook = self._before_call.get(name)
+                if hook is not None:
+                    hook(*args, **kwargs)
+                result = attr(*args, **kwargs)
+                hook = self._after_call.get(name)
+                if hook is not None:
+                    hook(*args, **kwargs)
+                return result
             finally:
                 _device_lock.release()
 
@@ -3227,13 +4109,29 @@ def _run_centering_bg(
     """
     if claimed_run_id is None:
         with _center_lock:
+            # Same ownership check as /api/center/run: a manual expose that
+            # reserved the camera keeps it (issue #116).
+            with _state_lock:
+                if _state["camera"].get("exposing"):
+                    raise RuntimeError("Science capture active — refusing "
+                                       "centering (issue #116)")
             claimed_run_id = int(_center_state.get("run_id") or 0) + 1
             _center_state.update({
                 "running": True, "cancelled": False,
-                "target_ra": target_ra_deg, "target_dec": target_dec_deg,
+                "target_ra_deg": target_ra_deg, "target_dec_deg": target_dec_deg,
+                "target_ra_hours": target_ra_deg / 15.0,
                 "iterations": [], "result": None, "error": None,
-                "run_id": claimed_run_id,
+                "run_id": claimed_run_id, **_center_phase_reset(),
             })
+    try:
+        stall_s = float((_load_config().get("centering") or {}).get(
+            "stall_timeout_s", _CENTER_STALL_TIMEOUT_S))
+    except (TypeError, ValueError, AttributeError):
+        stall_s = _CENTER_STALL_TIMEOUT_S
+    if stall_s > 0:
+        threading.Thread(target=_center_stall_watchdog,
+                         args=(claimed_run_id, stall_s),
+                         daemon=True, name="auto-center-watchdog").start()
     try:
         _center_run_body(target_ra_deg, target_dec_deg, exposure_s,
                          tolerance_arcmin, max_iterations, settle_s)
@@ -3247,11 +4145,34 @@ def _run_centering_bg(
                 _center_state["error"] = f"Auto-centering crashed: {exc}"
         logger.error("Auto-centering crashed: %s", exc, exc_info=True)
     finally:
+        # A cancelled run (user, watchdog or failed AbortSlew) checks that the
+        # mount really stopped before it reports itself done, so a cancel never
+        # answers "stopped" while the mount still drives to the target (#275).
+        with _center_lock:
+            was_cancelled = (_center_state.get("run_id") == claimed_run_id
+                             and bool(_center_state.get("cancelled")))
+            succeeded = bool((_center_state.get("result") or {}).get("success"))
+        mount_stopped = _confirm_mount_stopped() if was_cancelled else (
+            True if succeeded else None)
         # The only place a run ends. Checking the run id keeps a finished run
         # from marking a newer one idle.
         with _center_lock:
             if _center_state.get("run_id") == claimed_run_id:
+                _center_state["mount_stopped"] = mount_stopped
+                if was_cancelled and mount_stopped is not True:
+                    # Keep the failed or unconfirmed stop in the run's own
+                    # record (#275).
+                    base = _center_state.get("error") or "Auto-centering cancelled"
+                    why = ("the mount did not confirm it stopped "
+                           "(AbortSlew failed or it still reports Slewing)"
+                           if mount_stopped is False else
+                           "the mount could not confirm it stopped "
+                           "(no Slewing reading)")
+                    _center_state["error"] = f"{base}; {why}"[:500]
                 _center_state["running"] = False
+                _center_state["phase"] = "done"
+                _center_state["phase_since"] = time.time()
+                _center_state["state"] = "done"
 
 
 def _center_run_body(
@@ -3282,13 +4203,20 @@ def _center_run_body(
             return _center_state["cancelled"]
 
     def _progress(it) -> None:
+        _set_center_phase("iteration_done")
         with _center_lock:
+            # Unit-labelled keys only (issue #265): "commanded_ra": 34.45
+            # could not be told apart from a directed slew in hours.
             _center_state["iterations"].append({
                 "iteration": it.iteration,
-                "commanded_ra": round(it.commanded_ra, 5),
-                "commanded_dec": round(it.commanded_dec, 5),
-                "solved_ra": round(it.solved_ra, 5) if it.solved_ra is not None else None,
-                "solved_dec": round(it.solved_dec, 5) if it.solved_dec is not None else None,
+                "commanded_ra_deg": round(it.commanded_ra, 5),
+                "commanded_dec_deg": round(it.commanded_dec, 5),
+                "slew_ra_hours": getattr(it, "slew_ra_hours", None),
+                "slew_dec_deg": getattr(it, "slew_dec_deg", None),
+                "solved_ra_deg": round(it.solved_ra, 5) if it.solved_ra is not None else None,
+                "solved_dec_deg": round(it.solved_dec, 5) if it.solved_dec is not None else None,
+                "solved_ra_hours": (None if it.solved_ra is None
+                                    else round(it.solved_ra / 15.0, 5)),
                 "error_arcmin": round(it.error_arcmin, 3) if it.error_arcmin is not None else None,
                 "solve_error": getattr(it, "solve_error", None),
             })
@@ -3298,8 +4226,39 @@ def _center_run_body(
     # so it is cleared whichever path is taken here, and a run that has
     # already ended can't clear the flag of a newer one.
     try:
+        # Each centering goto becomes the pointing a later manual expose
+        # guards, in mount coordinates: after an offset correction the mount
+        # sits away from the sky target on purpose. Without this the expose
+        # kept the previous /api/slew target, saw the mount "leave" it at once
+        # and reslewed back there, shooting the old field under this name.
+        # Forget the old record before each goto or sync: a goto can move
+        # the mount and then fail its completion read, and a sync moves the
+        # mount's coordinate frame. Either way the old record is stale; with
+        # none, the expose guards the live position. A goto that completes
+        # records its own coordinates.
+        def _before_goto(*a, **k):
+            _set_center_phase("slewing")
+            _forget_commanded_slew()
+
+        mount = _LockedDeviceProxy(
+            _tel,
+            before_call={
+                "slew_to_coordinates": _before_goto,
+                "sync_to_coordinates": lambda *a, **k: _forget_commanded_slew(),
+            },
+            after_call={
+                "slew_to_coordinates": lambda ra_h, dec, *a, **k:
+                    _remember_commanded_slew(
+                        ra_h, dec, label="center",
+                        sky_ra_h=target_ra_deg / 15.0,
+                        sky_dec_deg=target_dec_deg, verified=False),
+            })
+        camera = _LockedDeviceProxy(
+            _cam,
+            before_call={"expose": lambda *a, **k: _set_center_phase("exposing")},
+            after_call={"image_array": lambda *a, **k: _set_center_phase("solving")})
         result = center_on_target_device(
-            _LockedDeviceProxy(_tel), _LockedDeviceProxy(_cam),
+            mount, camera,
             target_ra_deg, target_dec_deg,
             exposure_s=exposure_s,
             tolerance_arcmin=tolerance_arcmin,
@@ -3311,20 +4270,40 @@ def _center_run_body(
             pixel_scale=float(phot.get("pixel_scale") or 0) or None,
             fallback_search_radius=float(
                 phot.get("astap_fallback_search_radius", 60)),
+            sync_on_large_error=(
+                (cfg.get("centering", {}) or {}).get("sync_on_large_error") is True),
             cancel_check=_cancelled,
             progress_cb=_progress,
         )
         with _center_lock:
             _center_state["result"] = result.as_dict()
         if result.success:
+            _confirm_centered_record()
             logger.info("Auto-centering succeeded — target centered within %.2f′",
                         result.error_arcmin)
         else:
             logger.warning("Auto-centering finished without reaching tolerance")
-    except CenteringCancelled:
+    except (CenteringCancelled, ExposureCancelled) as exc:
+        # A cancel that lands during the centering exposure surfaces as
+        # ExposureCancelled; it is the same cancel, stall reason included.
+        # Keep a failed AbortSlew from the slew's own cancel in the record
+        # (#275 review): CenteringCancelled wraps it as its cause.
+        abort_failure = None
+        cause = exc.__cause__
+        while cause is not None:
+            if "AbortSlew failed" in str(cause):
+                abort_failure = str(cause)
+                break
+            cause = cause.__cause__
         with _center_lock:
-            _center_state["error"] = "cancelled"
-        logger.warning("Auto-centering cancelled by user")
+            stall = _center_state.get("stall_reason")
+            base = stall or "cancelled"
+            _center_state["error"] = (f"{base}; {abort_failure}"
+                                      if abort_failure else base)[:500]
+        if stall:
+            logger.error("%s", stall)
+        else:
+            logger.warning("Auto-centering cancelled by user")
     except BlankFrameError as exc:
         _record_blank_frame(exc.report)
         with _center_lock:
@@ -3359,7 +4338,264 @@ _stack_state: dict = {
     "snr_gain":        0.0,
     "error":           None,
     "finished":        False,
+    # Issue #294: say why a stack is not growing instead of sitting at 0/N.
+    "status":          "idle",
+    "waiting_on":      None,
+    "frames_failed":   0,
+    "last_reason":     None,
+    "last_error":      None,
 }
+
+# Issue #294: give up on a live stack whose frames keep failing to capture,
+# or that cannot get the camera, instead of sitting at 0/N for the night.
+_STACK_MAX_CONSECUTIVE_CAPTURE_FAILURES = 3
+_STACK_DEVICE_WAIT_MIN_S = 120.0
+
+
+def _stack_device_holder() -> Optional[str]:
+    """Best-effort name of the run that is holding the camera/mount."""
+    try:
+        with _focus_lock:
+            if _focus_state.get("running"):
+                return "autofocus"
+        with _center_lock:
+            if _center_state.get("running"):
+                return "auto-centering"
+        with _scan_lock:
+            if _scan_state.get("running"):
+                return "horizon scan"
+        with _sched_lock:
+            if _sched_state.get("running"):
+                return "schedule"
+        if _manual_expose_owns_camera():
+            return "manual exposure"
+    except Exception:
+        pass
+    return None
+
+
+def _acquire_device_for_stack(cancelled, budget_s: Optional[float]) -> bool:
+    """Take _device_lock for one stack frame without hanging forever.
+
+    Polls so a stop request still lands while another run (autofocus, a
+    centering run) holds the camera, and publishes what the stack is waiting
+    on (issue #294: a stack sat at 0/12 behind a stuck autofocus with no
+    reason shown). Returns False when cancelled or the budget ran out.
+    """
+    if _device_lock.acquire(blocking=False):
+        return True
+    start = time.monotonic()
+    holder = _stack_device_holder()
+    logger.warning("Live stacking: waiting for the camera (held by %s)",
+                   holder or "another operation")
+    with _stack_lock:
+        _stack_state["status"] = "waiting_for_camera"
+        _stack_state["waiting_on"] = holder or "another operation"
+    try:
+        while True:
+            if cancelled():
+                return False
+            if _device_lock.acquire(timeout=0.5):
+                return True
+            if budget_s is not None and time.monotonic() - start >= budget_s:
+                return False
+            now_holder = _stack_device_holder()
+            if now_holder and now_holder != holder:
+                holder = now_holder
+                with _stack_lock:
+                    _stack_state["waiting_on"] = holder
+    finally:
+        with _stack_lock:
+            if _stack_state.get("status") == "waiting_for_camera":
+                _stack_state["status"] = "running"
+                _stack_state["waiting_on"] = None
+
+
+# How long a live stack holds for a lost telescope/camera link (issue #266).
+_STACK_LINK_WAIT_S = 600.0
+
+
+def _stack_wait_for_link(cancelled) -> bool:
+    """Hold a live stack while the telescope or camera link is down (#266).
+
+    Returns True once the link is back (or was never lost), False if it
+    stayed down for _STACK_LINK_WAIT_S or the stack was cancelled. While it
+    waits the stack's status says so, instead of capturing blind frames that
+    time out and count as failures.
+    """
+    if not _link_lost or _manual_disconnect:
+        return True
+    lost = ", ".join(sorted(_link_lost))
+    logger.warning("Live stacking: %s unreachable — pausing up to %.0f s",
+                   lost, _STACK_LINK_WAIT_S)
+    with _stack_lock:
+        _stack_state["status"] = "waiting_for_link"
+        _stack_state["waiting_on"] = f"{lost} link"
+    deadline = time.monotonic() + _STACK_LINK_WAIT_S
+    while (_link_lost and not _manual_disconnect and not cancelled()
+           and time.monotonic() < deadline):
+        time.sleep(1.0)
+    restored = not _link_lost or _manual_disconnect
+    with _stack_lock:
+        _stack_state["waiting_on"] = None
+        if restored and not cancelled():
+            _stack_state["status"] = "running"
+    if restored and not cancelled():
+        logger.info("Live stacking: link restored — resuming")
+    return restored and not cancelled()
+
+
+def _commanded_slew_start_record() -> tuple:
+    """One read of the command record for a stack start (#260).
+
+    Returns ``(sky_ra_h, sky_dec, unverified, goto)``: the sky coordinates
+    _commanded_sky_radec would give, whether the record is an unverified
+    centering goto (whose coordinates must not be exported), and the
+    ``(ra_h, dec_deg, ts)`` goto snapshot. Reading both from one record keeps
+    a goto sent between two reads from mixing two targets.
+    """
+    with _state_lock:
+        last = dict(_state.get("last_commanded_slew") or {})
+    unverified = bool(last.get("unverified"))
+    sky_ra = last.get("sky_ra", last.get("ra"))
+    sky_dec = last.get("sky_dec", last.get("dec"))
+    goto = None
+    try:
+        ts = float(last.get("ts") or 0.0)
+    except (TypeError, ValueError):
+        ts = 0.0
+    fresh = time.time() - ts <= _COMMANDED_SLEW_MAX_AGE_S
+    if fresh and last.get("ra") is not None and last.get("dec") is not None:
+        try:
+            goto = (float(last["ra"]), float(last["dec"]), ts)
+        except (TypeError, ValueError):
+            goto = None
+    if unverified:
+        # An unverified centering goto never gives the stack sky coordinates,
+        # however old the record is: centering was never confirmed (#260).
+        return None, None, True, goto
+    if not fresh or sky_ra is None or sky_dec is None:
+        return None, None, False, goto
+    try:
+        return float(sky_ra), float(sky_dec), False, goto
+    except (TypeError, ValueError):
+        return None, None, False, goto
+
+
+# How long a stack waits for a same-field re-centring goto to settle (#260).
+_STACK_NUDGE_SETTLE_S = 30.0
+# Reads of the mount's position before a stack's first frame (#260).
+_STACK_ANCHOR_READS = 3
+
+
+def _commanded_slew_snapshot() -> Optional[tuple]:
+    """(ra_h, dec_deg, ts) of the last commanded goto, mount frame, or None.
+
+    Unlike _commanded_sky_radec this is what the mount itself was told, and it
+    carries the goto's timestamp so a stack can tell a new goto from the one
+    it started under.
+    """
+    with _state_lock:
+        last = _state.get("last_commanded_slew") or {}
+        ra, dec = last.get("ra"), last.get("dec")
+        ts = last.get("ts") or 0.0
+    if ra is None or dec is None:
+        return None
+    try:
+        ra, dec, ts = float(ra), float(dec), float(ts)
+    except (TypeError, ValueError):
+        return None
+    if time.time() - ts > _COMMANDED_SLEW_MAX_AGE_S:
+        return None
+    return ra, dec, ts
+
+
+def _stack_left_target(start_goto: Optional[tuple],
+                       ref_ra_h: Optional[float],
+                       ref_dec: Optional[float],
+                       settled: Optional[dict] = None) -> Optional[str]:
+    """Why the stack's field is no longer the one it started on, or None.
+
+    Issue #260: a cloud interrupt slewed to TOI-4137 b in the middle of an
+    SS Cyg stack, and the coadd was exported as SS Cyg with TOI-4137 b's
+    coordinates. A stack belongs to one field, so it ends when a new goto is
+    sent somewhere else, when the mount starts slewing, or when the mount's
+    reading moves more than the pointing tolerance from where it was at the
+    stack's first frame (``ref_ra_h``/``ref_dec``). ``start_goto`` is the
+    commanded goto that was current when the stack started, if any.
+    ``settled`` (kept by the caller across checks) records a same-field nudge
+    that has already finished, so a later slew is not mistaken for it.
+    """
+    now = _commanded_slew_snapshot()
+    nudged = False
+    if now is not None and (start_goto is None or now[2] != start_goto[2]):
+        # A goto was sent after the stack started. A small re-centring nudge
+        # on the same field is fine; a goto elsewhere is not.
+        if start_goto is not None:
+            base_ra, base_dec = start_goto[0], start_goto[1]
+        else:
+            base_ra, base_dec = ref_ra_h, ref_dec
+        if (base_ra is None or base_dec is None
+                or _pointing_off_target(now[0], now[1], base_ra, base_dec)):
+            return (f"a goto to RA {now[0]:.4f} h Dec {now[1]:+.4f}\u00b0 was "
+                    f"sent during the stack")
+        nudged = True
+        if settled is not None and settled.get("ts") == now[2]:
+            # This nudge already settled; motion now is something else.
+            nudged = False
+    if _tel is None:
+        return None
+    try:
+        slewing = _tel.is_slewing() is True
+    except Exception:
+        slewing = False
+    if slewing and nudged:
+        # A same-field nudge is sent with begin_slew and returns before the
+        # mount stops: pause until it settles rather than end the stack.
+        deadline = time.monotonic() + _STACK_NUDGE_SETTLE_S
+        while slewing and time.monotonic() < deadline:
+            time.sleep(0.5)
+            try:
+                slewing = _tel.is_slewing() is True
+            except Exception:
+                slewing = False
+            latest = _commanded_slew_snapshot()
+            if latest is not None and latest[2] != now[2]:
+                # Another goto arrived while waiting: judge it afresh.
+                return _stack_left_target(start_goto, ref_ra_h, ref_dec,
+                                          settled)
+    if nudged and not slewing and settled is not None:
+        # The nudge has finished (ALPACA reports Slewing from the moment an
+        # async goto returns), so any later motion is not this nudge.
+        settled["ts"] = now[2]
+    if slewing:
+        return "the mount started slewing"
+    if ref_ra_h is None or ref_dec is None:
+        return None
+    ra_h, dec = _read_mount_radec()
+    if ra_h is None or dec is None:
+        return None
+    if _pointing_off_target(ra_h, dec, ref_ra_h, ref_dec):
+        return (f"the mount reads RA {ra_h:.4f} h Dec {dec:+.4f}\u00b0, more "
+                f"than {_POINTING_TOLERANCE_DEG:.0f}\u00b0 from where the "
+                f"stack started")
+    return None
+
+
+def _stack_hold_for_link(cancelled, is_science_capture: bool) -> bool:
+    """_stack_wait_for_link, but an unattended science capture keeps waiting.
+
+    _run_imaging_block holds "imaging running" until dawn, a stand-down or
+    unsafe conditions and never checks whether its stacking worker has ended,
+    so a worker that gave up after one wait would leave a night that reports
+    capturing and takes no frames, even once the link is back (#266 review).
+    The controller ends the wait by setting the cancel flag; a preview stack
+    still gives up after one wait.
+    """
+    ok = _stack_wait_for_link(cancelled)
+    while not ok and is_science_capture and not cancelled():
+        ok = _stack_wait_for_link(cancelled)
+    return ok
 
 
 def _run_stacking_bg(
@@ -3393,6 +4629,24 @@ def _run_stacking_bg(
 
     stacker = LiveStacker()
     stacker.filter_name = None  # read under _device_lock at the first frame
+    # The field this stack is of (issue #260): the commanded sky position now,
+    # or else the mount's own reading at the first frame. The export's RA/DEC
+    # come from here, not from whatever goto was sent last.
+    # One read of the command record, so the field's coordinates and the
+    # goto it is judged against come from the same command. A failed
+    # centering's unverified goto gives no coordinates, and the mount's
+    # reading does not stand in for it: that field was never confirmed.
+    stack_ra_h, stack_dec, field_unverified, start_goto = \
+        _commanded_slew_start_record()
+    stacker.sky_ra_h, stacker.sky_dec = stack_ra_h, stack_dec
+    stacker.field_unverified = field_unverified
+    # A same-field nudge that has finished, so a later slew is not taken for it.
+    nudge_settled: dict = {}
+    stacker.target_name = target_name
+    # The mount's own position at the first frame is the reference for "did
+    # the mount leave?", alongside the goto current when the stack started.
+    ref_ra_h, ref_dec = None, None
+    ref_read = False
     with _stack_lock:
         _stacker = stacker
         _stack_preview_b64 = None
@@ -3402,11 +4656,22 @@ def _run_stacking_bg(
             "last_offset": [0.0, 0.0], "snr_gain": 0.0,
             "error": None, "finished": False,
             "export_path": None, "export_science": bool(export_science),
+            "status": "running", "waiting_on": None, "frames_failed": 0,
+            "last_reason": None, "last_error": None,
+            "target_name": target_name,
+            "field_ra_h": stack_ra_h, "field_dec": stack_dec,
+            "left_target": None,
         })
 
     def _cancelled() -> bool:
         with _stack_lock:
             return _stack_state["cancelled"]
+
+    # An unattended imaging handoff waits as long as it has to; a stack
+    # someone asked for gives up rather than sitting at 0/N (issue #294).
+    device_wait_s = (None if is_science_capture else
+                     max(_STACK_DEVICE_WAIT_MIN_S, 2.0 * (exposure_s + 60.0)))
+    consecutive_failures = 0
 
     try:
         for i in range(n_frames):
@@ -3423,19 +4688,118 @@ def _run_stacking_bg(
                         "stopped: science capture active (issue #116)"
                     )
                 break
+            if not _stack_hold_for_link(_cancelled, is_science_capture):
+                if _cancelled():
+                    logger.info("Live stacking cancelled while waiting for the link")
+                    break
+                msg = (f"stopped: no contact with the "
+                       f"{', '.join(sorted(_link_lost)) or 'telescope'} for "
+                       f"{_STACK_LINK_WAIT_S:.0f} s; no frame {i + 1} "
+                       f"captured (issue #266)")
+                logger.error("Live stacking: %s", msg)
+                with _stack_lock:
+                    _stack_state["error"] = msg
+                    _stack_state["last_reason"] = msg
+                break
+            if not _acquire_device_for_stack(_cancelled, device_wait_s):
+                if _cancelled():
+                    logger.info("Live stacking cancelled while waiting for the camera")
+                    break
+                holder = _stack_device_holder() or "another operation"
+                msg = (f"stopped: camera stayed busy ({holder}) for "
+                       f"{device_wait_s:.0f} s; no frame {i + 1} captured "
+                       f"(issue #294)")
+                logger.error("Live stacking: %s", msg)
+                with _stack_lock:
+                    _stack_state["error"] = msg
+                    _stack_state["last_reason"] = msg
+                break
+            left = None
             try:
-                with _device_lock:
+                try:
                     # Under the lock, any filter move has finished.
                     if stacker.filter_name is None:
                         stacker.filter_name = _selected_filter_name()
-                    _cam.expose(exposure_s, readout_timeout=60.0, cancel_check=_cancelled)
-                    img = _cam.image_array()
+                    if not ref_read:
+                        # Fix the reference before any frame is accepted; a
+                        # stack that cannot read where the mount is does not
+                        # start, as it could never notice the mount leaving.
+                        for attempt in range(_STACK_ANCHOR_READS):
+                            ref_ra_h, ref_dec = _read_mount_radec()
+                            if ref_ra_h is not None and ref_dec is not None:
+                                break
+                            if _tel is None:
+                                break
+                            if attempt + 1 < _STACK_ANCHOR_READS:
+                                time.sleep(0.5)
+                        if _tel is not None and (ref_ra_h is None or ref_dec is None):
+                            left = ("the mount's position could not be read "
+                                    "to fix the stack's field")
+                        else:
+                            ref_read = True
+                        if (ref_read and stacker.sky_ra_h is None
+                                and not field_unverified and ref_ra_h is not None):
+                            # No commanded goto to name the field: the
+                            # mount's own reading is the best record of it.
+                            stacker.sky_ra_h, stacker.sky_dec = ref_ra_h, ref_dec
+                            with _stack_lock:
+                                _stack_state["field_ra_h"] = ref_ra_h
+                                _stack_state["field_dec"] = ref_dec
+                    if left is None:
+                        left = _stack_left_target(start_goto, ref_ra_h, ref_dec,
+                                                  nudge_settled)
+                    if left is None:
+                        _cam.expose(exposure_s, readout_timeout=60.0,
+                                    cancel_check=_cancelled)
+                        img = _cam.image_array()
+                        # A frame exposed while the mount moved away is not
+                        # of this field: drop it rather than stack it.
+                        left = _stack_left_target(start_goto, ref_ra_h, ref_dec,
+                                                  nudge_settled)
+                finally:
+                    _device_lock.release()
             except ExposureCancelled:
                 logger.info("Live stacking: exposure cancelled")
                 break
             except Exception as exc:
                 logger.error("Live stacking: frame %d capture failed: %s", i + 1, exc)
+                # A frame lost to a dropped link is the link's fault, not the
+                # camera's: the next pass waits for the link instead (#266).
+                if not _link_lost:
+                    consecutive_failures += 1
+                reason = f"frame {i + 1} capture failed: {exc}"[:300]
+                with _stack_lock:
+                    _stack_state["frames_failed"] = int(
+                        _stack_state.get("frames_failed") or 0) + 1
+                    _stack_state["last_error"] = reason
+                    _stack_state["last_reason"] = reason
+                # The unattended imaging handoff owns this worker and does not
+                # watch for it ending, so keep retrying there: a camera that
+                # recovers should still get the rest of the night's frames.
+                if (not is_science_capture and consecutive_failures
+                        >= _STACK_MAX_CONSECUTIVE_CAPTURE_FAILURES):
+                    msg = (f"stopped: {consecutive_failures} frames in a row "
+                           f"failed to capture; last: {exc}")[:300]
+                    logger.error("Live stacking: %s", msg)
+                    with _stack_lock:
+                        _stack_state["error"] = msg
+                    break
                 continue
+            consecutive_failures = 0
+            if left is not None:
+                if ref_read:
+                    msg = (f"stopped: mount left "
+                           f"{target_name or 'the stack field'} — {left}; "
+                           f"frame {i + 1} not stacked (issue #260)")[:300]
+                else:
+                    msg = (f"stopped before the first frame — {left} "
+                           f"(issue #260)")[:300]
+                logger.error("Live stacking: %s", msg)
+                with _stack_lock:
+                    _stack_state["error"] = msg
+                    _stack_state["last_reason"] = msg
+                    _stack_state["left_target"] = left
+                break
 
             import numpy as np
             from src.telescope_specs import (
@@ -3468,6 +4832,7 @@ def _run_stacking_bg(
                     "frames_rejected": stacker.frames_rejected,
                     "last_offset":     list(info["offset"]),
                     "snr_gain":        round(stacker.snr_gain(), 2),
+                    "last_reason":     info.get("reason"),
                 })
 
         # Final preview render so the UI always ends on the best image.
@@ -3495,6 +4860,8 @@ def _run_stacking_bg(
         with _stack_lock:
             _stack_state["running"]  = False
             _stack_state["finished"] = True
+            _stack_state["status"]   = "finished"
+            _stack_state["waiting_on"] = None
             if export_path:
                 _stack_state["export_path"] = export_path
         logger.info("Live stacking complete — %d frames stacked (SNR gain ~%.1f×)%s",
@@ -3504,6 +4871,8 @@ def _run_stacking_bg(
         with _stack_lock:
             _stack_state["error"]   = str(exc)
             _stack_state["running"] = False
+            _stack_state["status"]  = "failed"
+            _stack_state["waiting_on"] = None
         logger.error("Live stacking crashed: %s", exc)
 
 
@@ -3669,6 +5038,10 @@ def _public_site_time(raw: Any) -> Optional[dict]:
                        for k, v in sent.items()}
         out["put_failed"] = sorted(str(k) for k in (raw.get("put_errors") or {}))
         out["ok"] = bool(raw.get("ok"))
+        if isinstance(raw.get("clock_corrected"), bool):
+            out["clock_corrected"] = raw["clock_corrected"]
+        if isinstance(raw.get("warning"), str):
+            out["warning"] = raw["warning"]
     for key in ("reason", "synced_at"):
         if isinstance(raw.get(key), str):
             out[key] = raw[key]
@@ -3707,6 +5080,10 @@ def _sync_mount_site_time(reason: str) -> Optional[dict]:
     result["reason"] = reason
     result["synced_at"] = datetime.now(timezone.utc).isoformat()
     result = _public_site_time(result)
+    if result.get("clock_corrected") is False:
+        _telemetry.event("mount_clock_not_corrected", severity="warning",
+                         detail={"reason": reason,
+                                 "clock_offset_s": result.get("clock_offset_s")})
     with _state_lock:
         _state["telescope"]["site_time"] = copy.deepcopy(result)
     return result
@@ -3767,6 +5144,7 @@ def _scan_slew_to(alt: float, az: float) -> None:
     """
     try:
         with _device_lock:
+            _mark_pending_goto("horizon_scan")
             _tel.begin_slew_altaz(alt, az)
         _wait_slew_complete()
         return
@@ -3786,6 +5164,7 @@ def _scan_slew_to(alt: float, az: float) -> None:
     coord = SkyCoord(alt=alt * u.deg, az=az * u.deg, frame=frame)
     eq    = coord.icrs
     with _device_lock:
+        _mark_pending_goto("horizon_scan")
         _tel.slew_to_coordinates(float(eq.ra.deg) / 15.0, float(eq.dec.deg))
 
 
@@ -4065,28 +5444,56 @@ _tonight: dict = {}
 # companion paths able to slew. This latch stays set until explicit re-arm.
 _stand_down_latch = False
 _stand_down_latch_reason = ""
+# Who armed it (issue #258): "local" (POST /api/standdown) or "tonight"
+# (the cloud's tonight intent), so a refusal can say so.
+_stand_down_latch_source = ""
 _stand_down_latch_lock = threading.Lock()
 
+#: Tonight statuses that mean "nobody has decided yet", not "stop". The cloud
+#: reports them as observing=false ("Awaiting a decision; the recommendation
+#: will run automatically if nobody answers."), which used to arm the latch
+#: and refuse the owner's own MCP slews (issue #258). Unattended plans stay
+#: held by the intent itself; directed work is not blocked.
+_TONIGHT_PENDING_STATUSES = frozenset({"proposed"})
 
-def _set_stand_down_latch(reason: str = "") -> None:
+
+def _set_stand_down_latch(reason: str = "", source: str = "local") -> None:
     """Arm the local stand-down latch — blocks auto slews/exposes/schedules."""
-    global _stand_down_latch, _stand_down_latch_reason
+    global _stand_down_latch, _stand_down_latch_reason, _stand_down_latch_source
     with _stand_down_latch_lock:
         _stand_down_latch = True
         _stand_down_latch_reason = (reason or "stand-down")[:300]
-    logger.warning("Stand-down latch ARMED (%s) — auto imaging blocked until re-arm "
-                   "(issue #135)", _stand_down_latch_reason)
+        _stand_down_latch_source = source or "local"
+    logger.warning("Stand-down latch ARMED by %s (%s) — auto imaging blocked "
+                   "until re-arm (issue #135)", _stand_down_latch_source,
+                   _stand_down_latch_reason)
 
 
 def _clear_stand_down_latch(reason: str = "re-arm") -> None:
     """Clear the local stand-down latch (tonight accept / explicit re-arm)."""
-    global _stand_down_latch, _stand_down_latch_reason
+    global _stand_down_latch, _stand_down_latch_reason, _stand_down_latch_source
     with _stand_down_latch_lock:
         was = _stand_down_latch
         _stand_down_latch = False
         _stand_down_latch_reason = ""
+        _stand_down_latch_source = ""
     if was:
         logger.info("Stand-down latch CLEARED (%s)", reason)
+
+
+def _stand_down_latch_detail() -> str:
+    """Who armed the latch and why, for refusal messages (issue #258)."""
+    with _stand_down_latch_lock:
+        reason = _stand_down_latch_reason or "latch"
+        source = _stand_down_latch_source
+    if source == "tonight":
+        who = "armed by tonight's intent from the cloud"
+    elif source == "local":
+        who = "armed by a stand-down on this node"
+    else:
+        who = "armed"
+    return (f"{who}: {reason}. Clear it with node_rearm (directed work only) "
+            "or by accepting tonight")
 
 
 def _stand_down_latched() -> bool:
@@ -4103,16 +5510,37 @@ def _on_cloud_tonight(intent: dict) -> None:
     finish the current target first.
     """
     with _tonight_lock:
+        previous = dict(_tonight)
         _tonight.clear()
         _tonight.update(intent or {})
 
     if intent.get("observing"):
         _clear_stand_down_latch(reason=f"tonight observing ({intent.get('status', '')})")
+        # Only a member's fresh accept is an explicit go that ends an abort
+        # hold (issue #259). The auto-accept at the respond-by deadline and
+        # the weather hold lifting are automatic and must not undo an abort.
+        fresh_member_accept = (
+            intent.get("decided_via") == "member"
+            and previous.get("status") != "weather_hold"
+            and not (previous.get("observing")
+                     and previous.get("decided_via") == "member"))
+        if fresh_member_accept:
+            _clear_sched_abort_latch(f"tonight accepted ({intent.get('status', '')})")
         logger.info("Tonight: observing (%s)", intent.get("status", ""))
         return
 
     reason = intent.get("reason") or intent.get("status") or "no reason given"
-    _set_stand_down_latch(reason)
+    if str(intent.get("status") or "").strip().lower() in _TONIGHT_PENDING_STATUSES:
+        # A pending decision is not a stand-down (issue #258): unattended
+        # plans wait on the intent, but nothing is cancelled or parked and the
+        # owner can still drive the scope.
+        logger.info("Tonight: awaiting a decision — unattended plans wait (%s)",
+                    reason)
+        _telemetry.event("tonight_awaiting_decision", severity="info",
+                         detail={"status": intent.get("status", ""),
+                                 "reason": str(reason)[:200]})
+        return
+    _set_stand_down_latch(reason, source="tonight")
     logger.warning("Tonight: not observing — %s", reason)
 
     with _sched_lock:
@@ -4275,12 +5703,58 @@ def _run_imaging_block(target: Optional[dict] = None) -> None:
     # handler: folded together, a mount that failed to move would fall through
     # to "stacking anyway" and spend the night imaging whatever it happened to
     # be pointing at, reporting success.
+    provisional_slew = False
     try:
         with _device_lock:
             # slew_to_coordinates takes RA in HOURS, which is how the catalogue
             # stores it. _run_centering_bg takes DEGREES. Getting that wrong
             # points the telescope fifteen times too far round the sky.
-            _tel.slew_to_coordinates(ra, dec)
+            from alpaca.platesolve import angular_separation_arcmin
+            center_tol = _num(centering, "tolerance_arcmin", 3.0, float)
+            # If the mount already reports the target before the command, a
+            # "success" may be a quiet at-target return with no movement:
+            # treat it as provisional so the field must be confirmed.
+            try:
+                pre_error = angular_separation_arcmin(
+                    float(_tel.ra()) * 15.0, float(_tel.dec()), ra * 15.0, dec)
+            except Exception:
+                pre_error = None
+            slew_started = _tel.slew_to_coordinates(ra, dec)
+            if (slew_started is True and isinstance(pre_error, (int, float))
+                    and pre_error <= center_tol):
+                logger.info(
+                    "Imaging: mount already reported %.2f' from %s before the "
+                    "slew -- field must be confirmed by plate solve", pre_error, name)
+                provisional_slew = True
+            quiet_error = None
+            if slew_started is False:
+                # This slew's own endpoint, read under the same device lock.
+                try:
+                    quiet_error = angular_separation_arcmin(
+                        float(_tel.ra()) * 15.0, float(_tel.dec()),
+                        ra * 15.0, dec)
+                except Exception:
+                    quiet_error = None
+            if (slew_started is False and isinstance(quiet_error, (int, float))
+                    and quiet_error <= center_tol):
+                # The mount made no observable adjustment but already reports
+                # a position inside the centering tolerance. Let centering's
+                # plate solve verify the field rather than abandoning the run.
+                logger.info(
+                    "Imaging: mount did not visibly slew but reports %.2f' "
+                    "from %s (tolerance %.2f') -- verifying by plate solve",
+                    quiet_error, name, center_tol)
+                slew_started = True
+                provisional_slew = True
+            if slew_started is False:
+                try:
+                    # A failed initial slew must not leave a tracking mount
+                    # running when this imaging block exits before stacking.
+                    _tel.park()
+                except Exception as park_exc:
+                    logger.error("Imaging: could not park after failed slew: %s", park_exc)
+                raise RuntimeError(
+                    "mount did not start the slew and is not at the requested target")
     except Exception as exc:
         logger.warning("Imaging: could not slew to %s: %s", name, exc)
         with _imaging_lock:
@@ -4289,6 +5763,9 @@ def _run_imaging_block(target: Optional[dict] = None) -> None:
                          detail={"target": name, "error": str(exc)[:200]})
         return
 
+    with _center_lock:
+        run_before = _center_state.get("run_id")
+    centering_raised = False
     try:
         _run_centering_bg(
             ra * 15.0, dec,
@@ -4298,10 +5775,42 @@ def _run_imaging_block(target: Optional[dict] = None) -> None:
             _num(centering, "settle_s", 2.0, float),
         )
     except Exception as exc:
+        centering_raised = True
         # Centring is an improvement, not a requirement: an uncentred frame is
         # still a frame, and giving up here would waste the rest of the night.
         logger.info("Imaging: centring on %s failed (%s) — stacking anyway",
                     name, exc)
+    if provisional_slew:
+        # The initial slew was only provisionally accepted (no visible move,
+        # readback inside tolerance). Science stacking needs the field
+        # established first: require THIS centering invocation to have solved
+        # it -- never an earlier run's result left in the shared status.
+        with _center_lock:
+            own_run = (_center_state.get("run_id") != run_before
+                       and _center_state.get("target_ra_deg") == ra * 15.0
+                       and _center_state.get("target_dec_deg") == dec)
+            center_result = (_center_state.get("result") or {}) if own_run else {}
+        verified = (not centering_raised and own_run
+                    and bool(center_result.get("success")))
+        if not verified:
+            busy_refusal = centering_raised and not own_run
+            msg = ("mount did not visibly slew and centering could not "
+                   "confirm the field"
+                   + (" (centering was refused: device busy)" if busy_refusal else ""))
+            logger.warning("Imaging: %s for %s — not stacking", msg, name)
+            if not busy_refusal:
+                # Centering ran and failed: nothing else owns the mount.
+                try:
+                    with _device_lock:
+                        _tel.park()
+                except Exception as park_exc:
+                    logger.error("Imaging: could not park after unconfirmed field: %s",
+                                 park_exc)
+            with _imaging_lock:
+                _imaging_state.update({"running": False, "error": msg})
+            _telemetry.event("imaging_failed", severity="warning",
+                             detail={"target": name, "error": msg})
+            return
 
     try:
         exposure_s = _num(stacking, "exposure_s", 10.0, float)
@@ -4591,7 +6100,7 @@ def _poll_loop() -> None:
                         slewing=slewing, parked=parked, tracking=tracking,
                         arm_state=arm_state, updated_at=_utc_now_iso(),
                     )
-                _link_lost.discard("telescope")
+                _mark_link_ok("telescope")
                 if _tel_connected_prev is False:
                     logger.info("Telescope connection restored")
                 _tel_connected_prev = True
@@ -4610,7 +6119,7 @@ def _poll_loop() -> None:
                         _state["telescope"]["connected"] = False
                         _state["telescope"]["error"] = _friendly_conn_error(
                             "telescope", _tel_host, _tel_port, exc)
-                    _link_lost.add("telescope")
+                    _mark_link_lost("telescope")
                     if _tel_connected_prev is True:
                         logger.warning("Telescope connection lost: %s", exc)
                     _tel_connected_prev = False
@@ -4631,7 +6140,7 @@ def _poll_loop() -> None:
                     # callers need to observe after exposing goes false.
                     if not was_connected:
                         _state["camera"]["error"] = None
-                _link_lost.discard("camera")
+                _mark_link_ok("camera")
                 if _cam_connected_prev is False:
                     logger.info("Camera connection restored")
                 _cam_connected_prev = True
@@ -4642,7 +6151,7 @@ def _poll_loop() -> None:
                     _state["camera"]["connected"] = False
                     _state["camera"]["error"] = _friendly_conn_error(
                         "camera", _cam_host, _cam_port, exc)
-                _link_lost.add("camera")
+                _mark_link_lost("camera")
                 if _cam_connected_prev is True:
                     logger.warning("Camera connection lost: %s", exc)
                 _cam_connected_prev = False
@@ -4934,6 +6443,21 @@ def api_status():
             with _state_lock:
                 _clear_safety_stop_if_current(live, gen_at_check=gen_at_check)
                 snapshot["error"] = _state.get("error")
+    # Issue #274: the running agent's own version, build and paths. Read from
+    # this process rather than from the files on disk, because after a failed
+    # update those disagree -- and that is when someone needs this.
+    from src.app_version import info as _agent_info
+    snapshot.update(_agent_info())
+    snapshot["data_dir"] = str(pathlib.Path.cwd().resolve())
+    snapshot["link"] = _link_status()
+    # Issue #256: say so when the installed app this node restarts from is
+    # gone, while this process can still answer.
+    if _self_updater is not None:
+        try:
+            _self_updater.check_bundle()
+            snapshot["self_update"] = _self_updater.status()
+        except Exception as exc:
+            logger.debug("self-update status failed: %s", exc)
     return jsonify(snapshot)
 
 
@@ -5263,7 +6787,7 @@ def _do_connect(host: str, port: int, set_as_default: bool = False) -> tuple[dic
             _tel = Telescope(host, port, num, api_ver)
             _tel.connect()
             tel_ok = True
-            _link_lost.discard("telescope")
+            _mark_link_ok("telescope")
             tel_device_name = ""
             tel_serial = ""
             try:
@@ -5311,7 +6835,7 @@ def _do_connect(host: str, port: int, set_as_default: bool = False) -> tuple[dic
             _cam = Camera(host, port, num, api_ver)
             _cam.connect()
             cam_ok = True
-            _link_lost.discard("camera")
+            _mark_link_ok("camera")
             with _state_lock:
                 _state["camera"].update(enabled=True, connected=True, error=None)
         except Exception as exc:
@@ -5325,6 +6849,7 @@ def _do_connect(host: str, port: int, set_as_default: bool = False) -> tuple[dic
     # Focuser and filter wheel are probed whatever config.yaml says: shipped
     # configs had them disabled, which left autofocus unusable (issue #201).
     _foc = _connect_optional("focuser", Focuser, host, port, devices, api_ver)
+    _forget_focus_restore_target()
     _wheel = _connect_optional("filterwheel", FilterWheel, host, port, devices, api_ver)
     if _foc is not None:
         try:
@@ -5406,6 +6931,70 @@ _manual_disconnect = False
 
 # Devices the poller saw working and then lose contact.
 _link_lost: set = set()
+# Wall-clock time each device in _link_lost was first seen unreachable.
+_link_lost_since: dict = {}
+
+
+def _mark_link_lost(device: str) -> None:
+    """Record that the poller lost contact with ``device`` (issue #266).
+
+    One warning event per outage, not one per poll, so a read-timeout burst
+    shows up as a single "link lost" in node events and /api/status rather
+    than only as log lines.
+    """
+    first = device not in _link_lost
+    _link_lost.add(device)
+    if first:
+        _link_lost_since[device] = time.time()
+        try:
+            _telemetry.event("link_lost", severity="warning", target=device,
+                             detail={"device": device})
+        except Exception:
+            pass
+
+
+def _mark_link_ok(device: str) -> None:
+    """Record that ``device`` answers again (issue #266)."""
+    if device not in _link_lost:
+        return
+    _link_lost.discard(device)
+    since = _link_lost_since.pop(device, None)
+    down_s = round(time.time() - since, 1) if since else None
+    try:
+        _telemetry.event("link_restored", severity="info", target=device,
+                         detail={"device": device, "down_s": down_s})
+    except Exception:
+        pass
+
+
+def _link_status() -> dict:
+    """One answer to "is the node in contact with the telescope?" (#266).
+
+    ``ok`` is false while the status poller cannot reach the telescope or
+    camera. ``lost`` lists them, ``down_s`` says for how long, and
+    ``message`` is a sentence an operator or agent can repeat. During an
+    outage the node holds a schedule or live stack and the supervisor
+    reconnects both devices.
+    """
+    now = time.time()
+    lost = sorted(_link_lost)
+    for dev in list(_link_lost_since):
+        if dev not in _link_lost:
+            _link_lost_since.pop(dev, None)
+    since = {d: _link_lost_since.get(d) for d in lost}
+    known = [t for t in since.values() if t]
+    down_s = round(now - min(known), 1) if known else (0.0 if lost else None)
+    out = {"ok": not lost, "lost": lost, "down_s": down_s,
+           "since": ({d: datetime.fromtimestamp(t, timezone.utc).isoformat()
+                      for d, t in since.items() if t} or None)}
+    if lost:
+        out["message"] = (
+            f"No contact with the {' and '.join(lost)} for "
+            f"{int(down_s or 0)} s; reconnecting. Schedules and live stacks "
+            f"wait for the link.")
+    return out
+
+
 # Monotonic time the telescope was first seen unreachable (None = healthy).
 _link_degraded_since: Optional[float] = None
 # How long the telescope must stay unreachable before the supervisor reconnects,
@@ -5612,6 +7201,7 @@ def api_disconnect():
                 _foc.disconnect()
         except Exception:
             pass
+        _forget_focus_restore_target()
         try:
             if _wheel is not None:
                 _wheel.disconnect()
@@ -5857,6 +7447,190 @@ def api_telescope_site_time_sync():
     return jsonify(result)
 
 
+#: Largest correction a sync may apply, in degrees. A sync rewrites the
+#: mount's idea of where it points, so one far from the mount's current
+#: readback is almost certainly a wrong or stale solve, or RA in the wrong unit
+#: (issue #297). The Starfront offsets this exists for were ~2 and ~9 degrees.
+MAX_MOUNT_SYNC_OFFSET_DEG = 15.0
+
+
+def _sky_separation_deg(ra1_h: float, dec1_d: float,
+                        ra2_h: float, dec2_d: float) -> float:
+    """Great-circle separation in degrees between two (RA hours, Dec deg) points."""
+    import math
+    a1, d1 = math.radians(ra1_h * 15.0), math.radians(dec1_d)
+    a2, d2 = math.radians(ra2_h * 15.0), math.radians(dec2_d)
+    h = (math.sin((d2 - d1) / 2.0) ** 2
+         + math.cos(d1) * math.cos(d2) * math.sin((a2 - a1) / 2.0) ** 2)
+    return math.degrees(2.0 * math.asin(min(1.0, math.sqrt(h))))
+
+
+@app.route("/api/telescope/sync", methods=["POST"])
+def api_telescope_sync():
+    """Sync the mount to a solved sky position (Alpaca SyncToCoordinates).
+
+    Body: {"ra": <hours, 0 <= ra < 24>, "dec": <degrees>, "confirm": true}.
+    RA is in HOURS, like /api/slew -- not degrees. Nothing moves; the mount's
+    coordinate frame is rewritten so its readback matches ra/dec.
+    Refused while a science capture runs, after a stand-down, while the
+    mount slews, when the system is unsafe or the position is below the
+    horizon, and when the correction exceeds MAX_MOUNT_SYNC_OFFSET_DEG
+    (issue #297).
+    """
+    import math
+    if _tel is None:
+        return jsonify({"error": "Telescope not connected"}), 400
+    data = request.get_json(force=True, silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid JSON body"}), 400
+    if data.get("confirm") is not True:
+        return jsonify({
+            "error": "Mount sync rewrites the mount's coordinate frame and "
+                     "needs confirm=true",
+            "confirm_required": True,
+        }), 400
+
+    def _num(key):
+        value = data.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        try:
+            value = float(value)
+        except OverflowError:   # e.g. a 400-digit JSON integer
+            return None
+        return value if math.isfinite(value) else None
+
+    ra, dec = _num("ra"), _num("dec")
+    if ra is None or dec is None:
+        return jsonify({"error": "Invalid ra/dec: both must be finite numbers "
+                                 "(ra in hours, dec in degrees)"}), 400
+    if not (0.0 <= ra < 24.0):
+        return jsonify({"error": "RA must be in hours, range [0, 24). "
+                                 "Divide degrees by 15."}), 400
+    if not (-90.0 <= dec <= 90.0):
+        return jsonify({"error": "Dec must be in range [-90, 90] degrees"}), 400
+
+    if _science_capture_active():
+        return jsonify({
+            "error": "Science capture active — refusing mount sync",
+            "blocked": True,
+        }), 409
+    if _stand_down_latched():
+        return jsonify({
+            "error": f"Stood down — refusing mount sync "
+                     f"({_stand_down_latch_detail()})",
+            "blocked": True,
+            "stood_down": True,
+        }), 409
+    rejection = _slew_rejection(ra, dec)
+    if rejection is not None:
+        msg = f"Mount sync rejected — {rejection}"
+        logger.warning(msg)
+        return jsonify({"error": msg, "blocked": True}), 403
+
+    try:
+        # _center_lock is the same lock /api/expose holds while it reserves the
+        # camera, so an exposure either reserved first (refused here) or
+        # starts after the sync and reads the cleared goto record.
+        with _center_lock:
+            if _center_state.get("running"):
+                return jsonify({"error": "Auto-centering in progress — "
+                                         "refusing mount sync",
+                                "blocked": True}), 409
+            if _science_capture_active():
+                return jsonify({
+                    "error": "Science capture active — refusing mount sync",
+                    "blocked": True,
+                }), 409
+            with _device_lock:
+                # Fail closed: unlike the slew routes, an unreadable or null
+                # motion state is a refusal, not a pass. Read the raw value:
+                # Telescope.is_slewing() coerces None to False.
+                try:
+                    slewing = _tel._c._get("slewing")
+                except Exception as exc:
+                    logger.warning("Mount sync refused: cannot read mount "
+                                   "motion: %s", exc)
+                    return jsonify({"error": "Cannot read whether the mount "
+                                             "is slewing, so the sync is "
+                                             "refused"}), 502
+                if slewing is True:
+                    return jsonify({
+                        "error": "Mount is slewing. Wait for it to stop, then "
+                                 "retry.",
+                        "slewing": True, "retryable": True}), 409
+                if slewing is not False:
+                    return jsonify({"error": "Mount motion state is unknown, "
+                                             "so the sync is refused"}), 502
+                try:
+                    before_ra, before_dec = float(_tel.ra()), float(_tel.dec())
+                except Exception as exc:
+                    logger.warning("Mount sync refused: cannot read mount "
+                                   "position: %s", exc)
+                    return jsonify({"error": "Cannot read the mount's current "
+                                             "position, so the sync offset "
+                                             "can't be checked"}), 502
+                if not (math.isfinite(before_ra) and math.isfinite(before_dec)
+                        and 0.0 <= before_ra < 24.0
+                        and -90.0 <= before_dec <= 90.0):
+                    return jsonify({"error": "Mount reported an invalid "
+                                             "position, so the sync offset "
+                                             "can't be checked"}), 502
+                offset = _sky_separation_deg(before_ra, before_dec, ra, dec)
+                if offset > MAX_MOUNT_SYNC_OFFSET_DEG:
+                    msg = (f"Mount sync rejected — requested position is "
+                           f"{offset:.1f}° from the mount's reported position "
+                           f"(limit {MAX_MOUNT_SYNC_OFFSET_DEG:.0f}°). Check "
+                           f"the solve and that RA is in hours.")
+                    logger.warning(msg)
+                    return jsonify({"error": msg, "blocked": True,
+                                    "offset_deg": round(offset, 3)}), 422
+                # A sync moves the mount's coordinate frame, so any recorded
+                # goto is stale. Forget it BEFORE the driver call: if the mount
+                # applies the sync but the reply is lost, the next expose must
+                # guard the live position, not the old-frame goto (as in
+                # centering). A refused sync just falls back to live coords.
+                # The device lock may have been held (autofocus, ...) while a
+                # stand-down latched: re-check right before acting.
+                if _stand_down_latched():
+                    return jsonify({
+                        "error": f"Stood down — refusing mount sync "
+                                 f"({_stand_down_latch_detail()})",
+                        "blocked": True,
+                        "stood_down": True,
+                    }), 409
+                # Safety may have tripped while this waited for the device
+                # lock without latching a stand-down: gate again now.
+                rejection = _slew_rejection(ra, dec)
+                if rejection is not None:
+                    msg = f"Mount sync rejected — {rejection}"
+                    logger.warning(msg)
+                    return jsonify({"error": msg, "blocked": True}), 403
+                _forget_commanded_slew()
+                _tel.sync_to_coordinates(ra, dec)
+                try:
+                    after_ra, after_dec = float(_tel.ra()), float(_tel.dec())
+                except Exception:
+                    after_ra = after_dec = None
+    except Exception as exc:
+        if (busy := _slew_busy_response(exc)) is not None:
+            return busy
+        logger.error("Mount sync failed: %s", exc)
+        return jsonify({"error": "Mount refused the sync (see node_logs)",
+                        "driver_refused": True}), 502
+    logger.info("Mount synced via API: was RA=%.4f h Dec=%.4f°, now told "
+                "RA=%.4f h Dec=%.4f° (offset %.3f°)",
+                before_ra, before_dec, ra, dec, offset)
+    return jsonify({
+        "ok": True,
+        "synced_ra_hours": ra,
+        "synced_dec_deg": dec,
+        "offset_deg": round(offset, 3),
+        "mount_before": {"ra_hours": before_ra, "dec_deg": before_dec},
+        "mount_after": {"ra_hours": after_ra, "dec_deg": after_dec},
+    })
+
+
 @app.route("/api/telescope/tracking", methods=["POST"])
 def api_tracking():
     if _tel is None:
@@ -5921,6 +7695,106 @@ def _slew_failed_response(exc: Exception):
     return jsonify({"error": message}), 500
 
 
+def _monitor_slew_residual(commanded_ra_h: float, commanded_dec_deg: float,
+                           *, timeout_s: float = 90.0, slew_gen: int = None,
+                           telescope=None, command_record=None) -> None:
+    """Log the mount-reported residual after an equatorial goto settles.
+
+    This is diagnostic against the mount's own RA/Dec readback. It does not
+    establish physical sky position; use plate-solve centering for that.
+    """
+    telescope = _tel if telescope is None else telescope
+    if telescope is None:
+        return
+    started_at = time.monotonic()
+    deadline = started_at + timeout_s
+    startup_deadline = started_at + 5.0
+    # Require observed motion before interpreting idle reads as completion.
+    # Some async drivers take a few seconds to report Slewing=True.
+    slew_seen = False
+    idle_reads = 0
+
+    def _superseded() -> bool:
+        if telescope is not _tel or (slew_gen is not None and slew_gen != _slew_gen):
+            return True
+        if command_record is not None:
+            # A nudge or any other commanded move replaces the record without
+            # advancing the slew generation; its endpoint is not ours.
+            with _state_lock:
+                if _state.get("last_commanded_slew") is not command_record:
+                    return True
+        return False
+
+    while time.monotonic() < deadline:
+        if _superseded():
+            return
+        try:
+            # Validate raw Slewing before Telescope.is_slewing() coerces values.
+            raw_slewing = telescope._c._get("slewing")
+            if type(raw_slewing) is not bool:
+                logger.warning("Slew residual unavailable: mount returned an invalid Slewing value")
+                return
+            slewing = raw_slewing
+            if slewing:
+                slew_seen = True
+                idle_reads = 0
+            else:
+                if not slew_seen:
+                    # Don't treat pre-motion idle reads as completion.
+                    if time.monotonic() >= startup_deadline:
+                        logger.warning(
+                            "Slew residual unavailable: mount never reported motion after slew command"
+                        )
+                        return
+                else:
+                    idle_reads += 1
+                    if idle_reads >= 2:
+                        if _superseded():
+                            return
+                        actual_ra_h = float(telescope.ra())
+                        actual_dec_deg = float(telescope.dec())
+                        if _superseded():
+                            return
+                        if not (math.isfinite(actual_ra_h) and math.isfinite(actual_dec_deg)
+                                and 0.0 <= actual_ra_h <= 24.0
+                                and -90.0 <= actual_dec_deg <= 90.0):
+                            logger.warning(
+                                "Slew residual unavailable: mount returned an invalid "
+                                "position readback (RA=%r h, Dec=%r°)",
+                                actual_ra_h, actual_dec_deg,
+                            )
+                            return
+                        from alpaca.platesolve import angular_separation_arcmin
+                        residual_arcmin = angular_separation_arcmin(
+                            actual_ra_h * 15.0, actual_dec_deg,
+                            commanded_ra_h * 15.0, commanded_dec_deg,
+                        )
+                        residual_ra_h = (actual_ra_h - commanded_ra_h + 12.0) % 24.0 - 12.0
+                        residual_dec_deg = actual_dec_deg - commanded_dec_deg
+                        level = logging.WARNING if residual_arcmin > 10.0 else logging.INFO
+                        logger.log(
+                            level,
+                            "Slew settled: mount-reported RA=%.6fh Dec=%+.6f°; "
+                            "residual ΔRA=%+.6fh ΔDec=%+.6f° (%.2f′)%s",
+                            actual_ra_h, actual_dec_deg, residual_ra_h,
+                            residual_dec_deg, residual_arcmin,
+                            " — plate solve required to confirm physical pointing"
+                            if residual_arcmin > 10.0 else "",
+                        )
+                        return
+        except Exception as exc:
+            if _superseded():
+                return
+            logger.warning("Slew residual unavailable: %s", exc)
+            return
+        time.sleep(0.5)
+    if not _superseded():
+        logger.warning(
+            "Slew residual unavailable: mount did not report a stable settled "
+            "position within %.0fs", timeout_s,
+        )
+
+
 @app.route("/api/slew", methods=["POST"])
 def api_slew():
     if _tel is None:
@@ -5935,7 +7809,7 @@ def api_slew():
         }), 409
     if _stand_down_latched() and not bool(data.get("force", False)):
         return jsonify({
-            "error": f"Stood down — refusing slew ({_stand_down_latch_reason or 'latch'}) "
+            "error": f"Stood down — refusing slew ({_stand_down_latch_detail()}) "
                      f"(issue #135)",
             "blocked": True,
             "stood_down": True,
@@ -5982,8 +7856,12 @@ def api_slew():
             with _device_lock:
                 _check_mount_idle_for_slew()
                 _sync_mount_site_time("slew")
+                # An Alt-Az goto has no RA/Dec record of its own; replace the
+                # old one with a pending marker so a later expose waits for
+                # the goto to finish and then guards the live position.
+                _mark_pending_goto("api_slew_altaz")
                 _tel.begin_slew_altaz(alt, az)
-            _mark_slew_started()
+                _mark_slew_started()
         except Exception as exc:
             if (busy := _slew_busy_response(exc)) is not None:
                 return busy
@@ -6005,8 +7883,9 @@ def api_slew():
                 dec_d = float(eq.dec.deg)
                 with _device_lock:
                     _check_mount_idle_for_slew()
+                    _mark_pending_goto("api_slew_altaz")
                     _tel.begin_slew(ra_h, dec_d)
-                _mark_slew_started()
+                    _mark_slew_started()
                 logger.info("Alt-Az fallback slew: RA=%.4f h  Dec=%.4f °", ra_h, dec_d)
             except Exception as exc2:
                 if (busy := _slew_busy_response(exc2)) is not None:
@@ -6042,8 +7921,25 @@ def api_slew():
                 _check_mount_idle_for_slew()
                 _sync_mount_site_time("slew")
                 _tel.begin_slew(ra, dec)
-            _mark_slew_started()
-            _remember_commanded_slew(ra, dec, label="api_slew")
+                _remember_commanded_slew(ra, dec, label="api_slew")
+                # Capture ownership while still holding the device lock, so a
+                # nudge cannot slip in and hand its record to this monitor.
+                _mark_slew_started()
+                slew_gen = _slew_gen
+                telescope = _tel
+                with _state_lock:
+                    command_record = _state.get("last_commanded_slew")
+            try:
+                threading.Thread(
+                    target=_monitor_slew_residual, args=(ra, dec),
+                    kwargs={"slew_gen": slew_gen, "telescope": telescope,
+                            "command_record": command_record},
+                    name="slew-residual-monitor", daemon=True,
+                ).start()
+            except Exception as mon_exc:
+                # The mount already accepted the slew; a diagnostic that cannot
+                # start must not turn that into a reported failure.
+                logger.warning("Slew residual monitoring unavailable: %s", mon_exc)
         except Exception as exc:
             if (busy := _slew_busy_response(exc)) is not None:
                 return busy
@@ -6108,6 +8004,7 @@ def api_nudge():
     try:
         with _device_lock:
             _tel.begin_slew(new_ra, new_dec)
+            _remember_commanded_slew(new_ra, new_dec, label="nudge")
     except Exception as exc:
         logger.error("Nudge slew failed: %s", exc)
         logger.exception("Nudge slew failed")
@@ -6134,6 +8031,10 @@ def api_move_axis():
         return jsonify({"error": "Invalid parameters"}), 400
     try:
         with _device_lock:
+            # A hand-driven move has no target to return to, so drop the old
+            # one first (even if only one axis then accepts); the next manual
+            # expose guards wherever the mount ends.
+            _forget_commanded_slew()
             _tel.move_axis(0, ra_rate)
             _tel.move_axis(1, dec_rate)
         return jsonify({"ok": True})
@@ -6141,6 +8042,51 @@ def api_move_axis():
         logger.error("MoveAxis failed: %s", exc)
         logger.exception("Move-axis command failed")
         return jsonify({"error": "Move-axis command failed"}), 500
+
+
+_DEFAULT_MAX_EXPOSURE_S = 30.0
+
+
+def _configured_max_exposure_s() -> float:
+    """Per-sub exposure cap from ``photometry.max_exposure_s`` (issue #296).
+
+    ``_load_config()`` already fills an unset value from the telescope
+    catalog, so the 30 s default only applies when the model is unknown.
+    A non-numeric, non-finite or non-positive value falls back to the
+    default rather than disabling the cap.
+    """
+    try:
+        raw = (_load_config().get("photometry") or {}).get(
+            "max_exposure_s", _DEFAULT_MAX_EXPOSURE_S)
+        limit = float(raw)
+    except Exception:
+        return _DEFAULT_MAX_EXPOSURE_S
+    if not math.isfinite(limit) or limit <= 0:
+        return _DEFAULT_MAX_EXPOSURE_S
+    return limit
+
+
+def _set_expose_phase(req_id: str, phase: str, **extra) -> None:
+    """Record where a manual exposure is (issue #272).
+
+    ``camera.last_exposure`` used to say only done or not done, so a caller
+    that gave up waiting could not tell an exposure from a wait for the
+    camera, a slow download or a reconnect. Each step now names itself, with
+    the time it started, so node_status and node_exposure_result can say what
+    a slow exposure is waiting on.
+    """
+    now = time.time()
+    with _state_lock:
+        last = _state["camera"].get("last_exposure") or {}
+        if last.get("request_id") != req_id or last.get("done"):
+            return
+        last["phase"] = phase
+        last["phase_since"] = now
+        started = last.get("started_ts")
+        if not isinstance(started, (int, float)):
+            started = now
+        last["elapsed_s"] = round(now - started, 1)
+        last.update(extra)
 
 
 @app.route("/api/camera/expose", methods=["POST"])
@@ -6170,6 +8116,21 @@ def api_expose():
     if count > 50:
         return jsonify({"error": "count must be <= 50"}), 400
 
+    # Enforce the configured sub-frame cap: node_expose took a 60 s frame on
+    # a node configured with max_exposure_s: 30 (issue #296).  Reject before
+    # reserving the capture latch so nothing is started.
+    max_exposure_s = _configured_max_exposure_s()
+    if not math.isfinite(duration) or duration > max_exposure_s:
+        return jsonify({
+            "ok": False,
+            "error": (f"Requested exposure {duration:g} s exceeds "
+                       f"max_exposure_s {max_exposure_s:g} s; request "
+                       f"{max_exposure_s:g} s or less"),
+            "code": "exposure_exceeds_max",
+            "requested_exposure_s": duration if math.isfinite(duration) else None,
+            "max_exposure_s": max_exposure_s,
+        }), 400
+
     # Fail-fast budget: exposure + modest readout, not the camera's 120 s
     # default which left MCP callers watching exposing:true for minutes with
     # an empty fits list after a bad center (issue #52).
@@ -6184,32 +8145,41 @@ def api_expose():
     # human to run node_abort_exposure + node_schedule_abort and restart the
     # process before the camera became usable again (issue #95).  Detect that
     # case here and reclaim the lock instead of rejecting the request.
+    # Auto-centering moves the mount and uses the camera; an expose started
+    # now would capture an intermediate pointing as its guard.
+    # The check and the exposing latch share one _center_lock hold, and
+    # /api/center/run claims its run under the same lock after checking the
+    # latch, so the two can't both start.
     stale_reclaim = False
-    with _state_lock:
-        if _state["camera"]["exposing"]:
-            if not _exposure_lock_is_stale(_state["camera"]):
-                return jsonify({"error": "Exposure already in progress"}), 409
-            stale_reclaim = True
-            logger.warning(
-                "Stale capture lock detected (held %.0fs, budget %.0fs) — "
-                "clearing automatically instead of requiring a manual "
-                "abort + restart (issue #95)",
-                time.time() - (_state["camera"].get("exposure_start_ts") or time.time()),
-                (_state["camera"].get("exposure_duration") or 0.0)
-                + (_state["camera"].get("exposure_readout_timeout") or 120.0)
-                + _STALE_EXPOSURE_GRACE_S,
-            )
-        # A new generation invalidates any earlier worker thread's `finally`
-        # block, so a stale thread that eventually wakes up cannot clobber
-        # this (or a later) exposure's state (issue #95).
-        my_generation = _state["camera"].get("exposure_generation", 0) + 1
-        _state["camera"]["exposure_generation"] = my_generation
-        _state["camera"]["exposing"]           = True
-        _state["camera"]["exposure_start_ts"]  = time.time()
-        _state["camera"]["exposure_duration"]  = duration
-        _state["camera"]["exposure_readout_timeout"] = readout_timeout
-        _state["camera"]["error"]              = None
-        _state["image_captured"]               = False
+    with _center_lock:
+        if _center_state.get("running"):
+            return jsonify({"error": "Auto-centering in progress — expose "
+                                     "once it finishes"}), 409
+        with _state_lock:
+            if _state["camera"]["exposing"]:
+                if not _exposure_lock_is_stale(_state["camera"]):
+                    return jsonify({"error": "Exposure already in progress"}), 409
+                stale_reclaim = True
+                logger.warning(
+                    "Stale capture lock detected (held %.0fs, budget %.0fs) — "
+                    "clearing automatically instead of requiring a manual "
+                    "abort + restart (issue #95)",
+                    time.time() - (_state["camera"].get("exposure_start_ts") or time.time()),
+                    (_state["camera"].get("exposure_duration") or 0.0)
+                    + (_state["camera"].get("exposure_readout_timeout") or 120.0)
+                    + _STALE_EXPOSURE_GRACE_S,
+                )
+            # A new generation invalidates any earlier worker thread's `finally`
+            # block, so a stale thread that eventually wakes up cannot clobber
+            # this (or a later) exposure's state (issue #95).
+            my_generation = _state["camera"].get("exposure_generation", 0) + 1
+            _state["camera"]["exposure_generation"] = my_generation
+            _state["camera"]["exposing"]           = True
+            _state["camera"]["exposure_start_ts"]  = time.time()
+            _state["camera"]["exposure_duration"]  = duration
+            _state["camera"]["exposure_readout_timeout"] = readout_timeout
+            _state["camera"]["error"]              = None
+            _state["image_captured"]               = False
 
     if stale_reclaim:
         # Best-effort: stop whatever the camera thinks it's doing and signal
@@ -6227,7 +8197,10 @@ def api_expose():
     req_id = uuid.uuid4().hex[:10]
     with _state_lock:
         _state["camera"]["last_exposure"] = {
-            "request_id": req_id, "done": False, "fits_written": [], "error": None}
+            "request_id": req_id, "done": False, "fits_written": [], "error": None,
+            "phase": "starting", "phase_since": time.time(),
+            "started_ts": time.time(), "elapsed_s": 0.0,
+            "frame": 0, "count": count, "duration": duration}
 
     def _do():
         _pier_cam_pause.set()
@@ -6235,14 +8208,19 @@ def api_expose():
         time.sleep(0.15)
         fits_written: list[str] = []
         last_error: Optional[str] = None
+        guard_error: Optional[str] = None
         # Commanded pointing for mid-expose park detection (issues #120/#123).
         # Prefer the last successful /api/slew; fall back to live ALPACA RA/Dec
         # at expose start (operator just slewed to SS Cyg / T CrB).
         cmd_ra, cmd_dec = _commanded_slew_radec()
         if cmd_ra is None or cmd_dec is None:
-            cmd_ra, cmd_dec = _read_mount_radec()
-        if cmd_ra is not None and cmd_dec is not None:
-            _remember_commanded_slew(cmd_ra, cmd_dec, label="api_expose")
+            # No recorded goto: guard the live position and record it. A
+            # recorded goto is kept as is, so a centering's sky target
+            # (sky_ra/sky_dec) still reaches a later coadd. Wait out a goto
+            # first (an Alt-Az slew leaves no record), or the guard would
+            # hold a point on the way.
+            _set_expose_phase(req_id, "waiting_for_mount")
+            cmd_ra, cmd_dec, guard_error = _capture_live_guard()
 
         def _cancel_if_parked_or_abort() -> bool:
             if _expose_cancel.is_set():
@@ -6292,7 +8270,11 @@ def api_expose():
                         cmd_ra, cmd_dec,
                         label=f"at-ImageReady manual {expose_target or ''}")
 
+            # Something else (a schedule, a stack, centering) may hold the
+            # camera: say so rather than look like a slow exposure (#272).
+            _set_expose_phase(req_id, "waiting_for_camera")
             with _device_lock:
+                _set_expose_phase(req_id, "exposing")
                 _cam.set_binning(binning)
                 _cam.expose(
                     duration=duration, light=True,
@@ -6307,6 +8289,7 @@ def api_expose():
                     raise ExposureCancelled(
                         "pointing off-target at ImageReady (issues #120/#123)"
                     )
+                _set_expose_phase(req_id, "downloading")
                 return _capture_image(
                     fits_path=fits_save_path, exp_dur=duration, target=target)
 
@@ -6328,6 +8311,8 @@ def api_expose():
                             pass
                     if attempts >= 2:
                         raise
+                    _set_expose_phase(req_id, "retrying",
+                                      retry_reason="mount left the target")
                     if not _reslew_manual("mid-expose-abort"):
                         raise
                     logger.info(
@@ -6346,6 +8331,8 @@ def api_expose():
                             pass
                     if attempts >= 2:
                         raise
+                    _set_expose_phase(req_id, "reconnecting_camera",
+                                      retry_reason=str(exc)[:200])
                     if not _reconnect_camera_after_drop(
                             reason=str(exc)[:200],
                             cancel_check=_expose_cancel.is_set):
@@ -6364,6 +8351,10 @@ def api_expose():
             return None
 
         try:
+            if _expose_cancel.is_set():
+                raise ExposureCancelled("Exposure cancelled")
+            if guard_error:
+                raise RuntimeError(guard_error)
             with _state_lock:
                 ra = _state["telescope"].get("ra")
             if expose_target:
@@ -6391,6 +8382,9 @@ def api_expose():
                         raise ExposureCancelled("Exposure superseded by a newer request")
                     _state["camera"]["exposure_start_ts"] = time.time()
                     _state["camera"]["exposure_duration"] = duration
+                    _le = _state["camera"].get("last_exposure") or {}
+                    if _le.get("request_id") == req_id:
+                        _le["frame"] = frame
                 # Request id + ns timestamp: frame counters restart at 1 and
                 # 1s resolution alone is not unique under concurrent callers.
                 fits_save_path = str(
@@ -6464,11 +8458,18 @@ def api_expose():
                         logger.error(silent)
                     elif fits_written:
                         _state["camera"]["error"] = None
+                    _prev_le = _state["camera"].get("last_exposure") or {}
+                    _started = _prev_le.get("started_ts") or time.time()
                     _state["camera"]["last_exposure"] = {
                         "request_id": req_id, "done": True,
                         "fits_written": [os.path.relpath(p) for p in fits_written],
                         "error": (last_error or (None if fits_written
-                                  else "no FITS was written"))}
+                                  else "no FITS was written")),
+                        "phase": "done", "phase_since": time.time(),
+                        "started_ts": _started,
+                        "elapsed_s": round(time.time() - _started, 1),
+                        "frame": _prev_le.get("frame"), "count": count,
+                        "duration": duration}
             # Issue #133/#127: release Seestar firmware capture-active so the
             # next StartExposure within ~5s succeeds without manual abort.
             try:
@@ -6921,33 +8922,134 @@ _fits_header_cache: dict = {}  # path -> (mtime, size, object, date_obs)
 _fits_header_errors: set = set()
 
 
-def _fits_files_on_disk(export_dir: str) -> list:
-    """(mtime, path, date folder, source, stat) for every FITS the node holds."""
+# A network share (the Seestar's "EMMC Images" via the image watcher) can hang
+# for minutes when the scope drops off Wi-Fi; /api/fits/list must not hang
+# with it (issue #266). Local folders are read directly.
+_FITS_SHARE_TIMEOUT_S = 3.0
+_bounded_io_threads: dict = {}
+#: group -> the abandoned read that marks the whole group as stalled
+_bounded_io_stalled: dict = {}
+_bounded_io_lock = threading.Lock()
+
+
+class _BoundedRead:
+    """One in-flight share read and whether a caller already gave up on it."""
+
+    __slots__ = ("thread", "box", "abandoned")
+
+    def __init__(self, thread, box):
+        self.thread = thread
+        self.box = box
+        self.abandoned = False
+
+
+def _bounded_io(key: str, fn, timeout_s: float, group: Optional[str] = None):
+    """Run fn() on a worker thread; (result, None) or (None, reason).
+
+    A read that a caller already gave up on is not started again, so a dead
+    share costs one parked thread, not one per request. A read that is merely
+    in flight for another, overlapping request is waited on (within this
+    caller's timeout_s) and its result shared, not treated as stalled.
+
+    ``key`` must name exactly what ``fn`` reads, because an in-flight read's
+    result is shared with every caller using the same key. ``group`` (for
+    example one share directory) only spreads a stall: while any read in the
+    group that a caller gave up on is still stuck, new reads in the group are
+    refused at once instead of each parking another thread.
+    """
+    with _bounded_io_lock:
+        if group is not None:
+            stalled = _bounded_io_stalled.get(group)
+            if stalled is not None:
+                if stalled.thread.is_alive():
+                    return None, "still waiting on an earlier read"
+                _bounded_io_stalled.pop(group, None)
+        cur = _bounded_io_threads.get(key)
+        if cur is not None and cur.thread.is_alive():
+            if cur.abandoned:
+                return None, "still waiting on an earlier read"
+        else:
+            box: dict = {}
+
+            def _run():
+                try:
+                    box["result"] = fn()
+                except Exception as exc:  # pragma: no cover - reported below
+                    box["error"] = exc
+
+            t = threading.Thread(target=_run, daemon=True,
+                                 name=f"bounded-io:{key[:40]}")
+            cur = _BoundedRead(t, box)
+            _bounded_io_threads[key] = cur
+            t.start()
+    cur.thread.join(timeout_s)
+    if cur.thread.is_alive():
+        with _bounded_io_lock:
+            cur.abandoned = True
+            if group is not None:
+                _bounded_io_stalled[group] = cur
+        return None, f"did not answer within {timeout_s:.0f} s"
+    with _bounded_io_lock:
+        if _bounded_io_threads.get(key) is cur:
+            _bounded_io_threads.pop(key, None)
+    if "error" in cur.box:
+        return None, str(cur.box["error"])[:200]
+    return cur.box.get("result"), None
+
+
+def _walk_fits_root(root: str, source: str, export_dir: str) -> list:
+    found = []
+    if not root or not os.path.isdir(root):
+        return found
+    for folder, _dirs, names in os.walk(root):
+        for name in names:
+            if not name.lower().endswith((".fits", ".fit")):
+                continue
+            path = os.path.join(folder, name)
+            try:
+                stat = os.stat(path)
+            except OSError:
+                continue
+            parent = os.path.basename(folder)
+            if source != "fits_export" or folder == root:
+                parent = datetime.fromtimestamp(
+                    stat.st_mtime, timezone.utc).strftime("%Y-%m-%d")
+            found.append((stat.st_mtime, path, parent, source, stat,
+                          os.path.realpath(path)))
+    return found
+
+
+def _fits_files_on_disk(export_dir: str, skipped: Optional[list] = None) -> list:
+    """(mtime, path, date folder, source, stat) for every FITS the node holds.
+
+    The image-watcher folder is read with a time limit; if it does not
+    answer, it is left out and ``skipped`` (when given) says why.
+    """
     with _state_lock:
         watch = str(_state.get("image_watcher", {}).get("watch_path") or "")
     found, seen = [], set()
     for source, root in (("fits_export", export_dir), ("data_fits", "data/fits"),
                          ("image_watcher", watch)):
-        if not root or not os.path.isdir(root):
+        if not root:
             continue
-        for folder, _dirs, names in os.walk(root):
-            for name in names:
-                if not name.lower().endswith((".fits", ".fit")):
-                    continue
-                path = os.path.join(folder, name)
-                real = os.path.realpath(path)
-                try:
-                    stat = os.stat(path)
-                except OSError:
-                    continue
-                if real in seen:
-                    continue
-                seen.add(real)
-                parent = os.path.basename(folder)
-                if source != "fits_export" or folder == root:
-                    parent = datetime.fromtimestamp(
-                        stat.st_mtime, timezone.utc).strftime("%Y-%m-%d")
-                found.append((stat.st_mtime, path, parent, source, stat))
+        if source == "image_watcher":
+            entries, why = _bounded_io(
+                f"walk:{root}",
+                lambda r=root, src=source: _walk_fits_root(r, src, export_dir),
+                _FITS_SHARE_TIMEOUT_S)
+            if why is not None:
+                logger.warning("FITS list: skipped %s (%s): %s", source, root, why)
+                if skipped is not None:
+                    skipped.append({"source": source, "path": root,
+                                    "reason": why})
+                continue
+        else:
+            entries = _walk_fits_root(root, source, export_dir)
+        for mtime, path, parent, src, stat, real in entries or []:
+            if real in seen:
+                continue
+            seen.add(real)
+            found.append((mtime, path, parent, src, stat))
     found.sort(key=lambda item: item[:2], reverse=True)
     return found
 
@@ -6997,11 +9099,39 @@ def api_fits_list():
     export_dir = cfg.get("photometry", {}).get("fits_export", {}).get("export_dir", "fits_export")
     files = []
     truncated = False
+    skipped: list = []
+    share_header_why: Optional[str] = None
     for _mtime, path, date, source, stat in (
-            _fits_files_on_disk(export_dir) if limit > 0 else []):
+            _fits_files_on_disk(export_dir, skipped) if limit > 0 else []):
         if date_filter and date != date_filter:
             continue
-        obj, date_obs = _fits_header_info(path, stat)
+        header_skipped = False
+        if source == "image_watcher":
+            # A share that answered the listing can still stall on a read.
+            # One failed header read ends share header work for this request,
+            # so an outage costs one wait, not one per directory.
+            if share_header_why is not None:
+                got, why = None, share_header_why
+            else:
+                # Keyed by the file (and its version): an overlapping request
+                # may share this read's result, so it must be the same file.
+                # The directory only groups stalls.
+                got, why = _bounded_io(
+                    f"header:{path}:{stat.st_mtime_ns}:{stat.st_size}",
+                    lambda p=path, st=stat: _fits_header_info(p, st),
+                    _FITS_SHARE_TIMEOUT_S,
+                    group=f"header-dir:{os.path.dirname(path)}")
+            if why is not None:
+                if share_header_why is None:
+                    share_header_why = why
+                    skipped.append({"source": source,
+                                    "path": os.path.dirname(path),
+                                    "reason": "header reads stopped: " + why})
+                obj, date_obs, header_skipped = "", "", True
+            else:
+                obj, date_obs = got
+        else:
+            obj, date_obs = _fits_header_info(path, stat)
         unreadable = path in _fits_header_errors
         if obj_filter and obj_filter not in obj.lower():
             continue
@@ -7019,8 +9149,13 @@ def api_fits_list():
         }
         if unreadable:
             entry["header_error"] = True
+        if header_skipped:
+            entry["header_skipped"] = True
         files.append(entry)
-    return jsonify({"files": files, "count": len(files), "truncated": truncated})
+    out = {"files": files, "count": len(files), "truncated": truncated}
+    if skipped:
+        out["skipped"] = skipped
+    return jsonify(out)
 
 
 @app.route("/api/fits/download/<path:filename>")
@@ -7051,7 +9186,7 @@ def api_aavso():
     with _state_lock:
         snap = dict(_state["aavso"])
     try:
-        snap.update(_aavso_preflight(_load_config()))
+        snap.update(_aavso_preflight(_load_config(), cloud_connected=_cloud is not None))
     except Exception as exc:
         logger.warning("AAVSO preflight failed while serving /api/aavso: %s", exc)
         snap.setdefault("ok", False)
@@ -7061,6 +9196,233 @@ def api_aavso():
             "AAVSO research blocked — could not read aavso config. Check config.yaml.",
         )
     return jsonify(snap)
+
+
+def _aavso_candidate_summary(m: dict) -> dict:
+    return {
+        "target_name":  m.get("target_name"),
+        "bjd":          m.get("bjd"),
+        "magnitude":    m.get("magnitude"),
+        "uncertainty":  m.get("uncertainty"),
+        "quality_flag": m.get("quality_flag"),
+        "filter":       m.get("filter"),
+        "fits_file":    m.get("fits_file"),
+    }
+
+
+_AAVSO_STATUS_MESSAGES = {
+    "accepted": "accepted by AAVSO WebObs",
+    "rejected": "rejected by AAVSO WebObs; see the response file in the audit directory",
+    "dry_run":  "dry_run: file saved, no POST",
+    "audit":    "cloud owns submission; node saved audit file only",
+    "skipped":  "skipped; see NodeAgent log",
+    "error":    "AAVSO submission failed; see NodeAgent log",
+}
+_AAVSO_SKIP_MESSAGES = (
+    ("quality=poor", "quality=poor, submission skipped"),
+    ("duplicate suppressed",
+     "duplicate suppressed: this target was already submitted within "
+     "aavso.min_submit_interval_hours"),
+    ("credentials not configured", "credentials not configured"),
+)
+
+
+def _aavso_public_result(sub: dict, audit_dir: str = "") -> dict:
+    """What an API caller sees of a submit() result.
+
+    submit() messages can embed exception text from the network or filesystem.
+    That detail stays in the NodeAgent log; callers get a fixed message per
+    status and booleans, never strings built from the result dict.
+    """
+    raw_status = str(sub.get("status") or "error")
+    status = raw_status if raw_status in _AAVSO_STATUS_MESSAGES else "error"
+    message = _AAVSO_STATUS_MESSAGES[status]
+    if status == "skipped":
+        raw = str(sub.get("message") or "")
+        for prefix, text in _AAVSO_SKIP_MESSAGES:
+            if raw.startswith(prefix):
+                message = text
+                break
+    return {
+        "status": status,
+        "accepted": 1 if status == "accepted" else 0,
+        "rejected": 1 if status == "rejected" else 0,
+        "file_saved": sub.get("file_path") is not None,
+        "audit_dir": audit_dir or None,
+        "message": message,
+    }
+
+
+def _read_preview_text(sub: dict, audit_dir: str) -> Optional[str]:
+    """The Extended-format file a preview saved, only if it is in audit_dir."""
+    path = sub.get("file_path")
+    if not path:
+        return None
+    try:
+        real = os.path.realpath(str(path))
+        root = os.path.realpath(audit_dir)
+        if not real.startswith(root + os.sep):
+            return None
+        with open(real, encoding="utf-8") as fh:
+            return fh.read(20000)
+    except OSError:
+        return None
+
+
+def _pick_aavso_measurement(recent: list, target: str, bjd: Optional[float]) -> Optional[dict]:
+    """Newest recent measurement matching *target* (substring) and *bjd*."""
+    want = target.strip().lower()
+    for m in reversed(recent):
+        name = str(m.get("target_name") or "").lower()
+        if want and want not in name and want.replace(" ", "_") not in name:
+            continue
+        if bjd is not None:
+            try:
+                if abs(float(m.get("bjd", 0.0)) - bjd) > 1e-5:
+                    continue
+            except (TypeError, ValueError):
+                continue
+        return m
+    return None
+
+
+@app.route("/api/aavso/submit", methods=["POST"])
+def api_aavso_submit():
+    """Submit (or preview) a measurement from this session to AAVSO (#295).
+
+    Normal operation submits automatically after photometry; this is the
+    explicit path for retrying after a failure, fixing config mid-night, or
+    checking exactly what would be sent under the configured observer code.
+
+    Body: {"target_name": "", "bjd": null, "dry_run": true, "confirm": false}
+
+    * dry_run defaults to **true**: the Extended-format file is written to
+      the audit directory and nothing is posted.
+    * A real submit needs dry_run false and confirm true and the same
+      gates as an automatic one: aavso.dry_run must be false in config.yaml
+      (a request can only make things *safer*, never override it), an
+      aavso.observer_code and credentials must be set, the node (not the
+      cloud) must own submission, quality=poor is skipped unless
+      aavso.submit_poor_quality is on, and a target already accepted inside
+      aavso.min_submit_interval_hours is not sent twice.
+    """
+    data = request.get_json(force=True, silent=True)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "error": "request body must be a JSON object"}), 400
+    target = str(data.get("target_name") or "").strip()
+    bjd_raw = data.get("bjd")
+    try:
+        bjd = float(bjd_raw) if bjd_raw not in (None, "", 0, 0.0) else None
+        if bjd is not None and not math.isfinite(bjd):
+            raise ValueError("bjd must be finite")
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "bjd must be a finite number"}), 400
+    dry_arg = data.get("dry_run", True)
+    if isinstance(dry_arg, str):
+        dry_arg = dry_arg.strip().lower() not in ("0", "false", "no", "off")
+    dry_run = bool(dry_arg)
+    confirm = data.get("confirm", False)
+    if isinstance(confirm, str):
+        confirm = confirm.strip().lower() in ("1", "true", "yes", "on")
+    confirm = bool(confirm)
+
+    cfg = _load_config()
+    aavso_cfg = cfg.get("aavso") or {}
+    observer_code = str(aavso_cfg.get("observer_code") or "").upper().strip()
+    if not observer_code:
+        return jsonify({
+            "ok": False, "error": "aavso.observer_code is not set in config.yaml",
+            "problems": ["aavso.observer_code"],
+        }), 400
+
+    with _state_lock:
+        recent = [dict(m) for m in _state["photometry"].get("recent_results", [])]
+    measurement = _pick_aavso_measurement(recent, target, bjd)
+    local_only = bool(measurement.pop("_local_only", False)) if measurement else False
+    if measurement is None:
+        return jsonify({
+            "ok": False, "observer_code": observer_code,
+            "error": "no matching photometry measurement from this NodeAgent session",
+            "candidates": [_aavso_candidate_summary(m) for m in reversed(recent)],
+        }), 404
+
+    if dry_run:
+        # Previews go to their own directory so they can never replace the
+        # audit record or text of a real (accepted) submission.
+        preview_cfg = dict(cfg)
+        preview_cfg["aavso"] = dict(
+            aavso_cfg, dry_run=True,
+            # One directory per request, so two concurrent previews of the same
+            # target and BJD can never return each other's file text.
+            audit_dir=str(pathlib.Path(str(aavso_cfg.get("audit_dir") or "aavso_submissions"))
+                          / "previews" / uuid.uuid4().hex))
+        sub = _aavso_submit(measurement, preview_cfg)
+        return jsonify({
+            "ok": sub.get("status") == "dry_run",
+            "dry_run": True, "submitted": False,
+            "observer_code": observer_code,
+            "measurement": _aavso_candidate_summary(measurement),
+            "submission": _aavso_public_result(sub, preview_cfg["aavso"]["audit_dir"]),
+            "file_text": _read_preview_text(sub, preview_cfg["aavso"]["audit_dir"]),
+        })
+
+    # ── real submission: every gate must hold ──
+    if not confirm:
+        return jsonify({
+            "ok": False, "submitted": False, "observer_code": observer_code,
+            "error": "a real AAVSO submission needs confirm=true",
+            "measurement": _aavso_candidate_summary(measurement),
+        }), 400
+    if local_only:
+        return jsonify({
+            "ok": False, "submitted": False, "observer_code": observer_code,
+            "error": "this measurement came from a rehearsal frame and can "
+                     "only be previewed, never submitted",
+            "problems": ["rehearsal frame (local files only)"],
+        }), 409
+    # Gates are checked under the same lock as the POST, against a freshly
+    # loaded config, so a dry_run switched on while this waited behind an
+    # automatic submission still wins.
+    with _aavso_submit_lock:
+        cfg = _load_config()
+        observer_code = str((cfg.get("aavso") or {}).get("observer_code") or "").upper().strip()
+        pf = _aavso_preflight(cfg, cloud_connected=_cloud is not None)
+        if not observer_code:
+            return jsonify({
+                "ok": False, "submitted": False,
+                "error": "aavso.observer_code is not set in config.yaml",
+                "problems": ["aavso.observer_code"],
+            }), 400
+        if not pf.get("ok") or pf.get("dry_run"):
+            return jsonify({
+                "ok": False, "submitted": False, "observer_code": observer_code,
+                "error": pf.get("message") or "AAVSO preflight failed",
+                "problems": pf.get("problems") or ["aavso.dry_run: true"],
+            }), 409
+        if not pf.get("submit_from_node"):
+            return jsonify({
+                "ok": False, "submitted": False, "observer_code": observer_code,
+                "error": "the cloud owns AAVSO submission for this node "
+                         "(aavso.submit_from_node is false); nothing was posted",
+                "problems": ["aavso.submit_from_node: false"],
+            }), 409
+        # Same snapshot as the preflight and the reported observer_code: the
+        # lock is already held, so no second reload.
+        sub = _maybe_aavso_submit_locked(measurement, cfg)
+        with _state_lock:
+            _state["aavso"]["last_submission"] = sub
+    logger.info("Manual AAVSO submission: %s status=%s accepted=%d rejected=%d — %s",
+                measurement.get("target_name"), sub["status"], sub["accepted"],
+                sub["rejected"], sub["message"])
+    return jsonify({
+        "ok": sub["status"] == "accepted",
+        "dry_run": False, "submitted": sub["status"] == "accepted",
+        "observer_code": observer_code,
+        "measurement": _aavso_candidate_summary(measurement),
+        "submission": _aavso_public_result(sub),
+    })
 
 
 @app.route("/api/config", methods=["GET"])
@@ -7214,6 +9576,10 @@ def api_horizon_scan_start():
     with _scan_lock:
         if _scan_state["running"]:
             return jsonify({"error": "Scan already running"}), 409
+    with _stack_lock:
+        if _stack_state.get("running"):
+            return jsonify({"error": "Live stacking in progress — stop it "
+                                     "before a horizon scan"}), 409
 
     data        = request.get_json(force=True) or {}
     floor_alt   = max(5.0,  min(45.0, float(data.get("floor_alt",   25.0))))
@@ -7271,6 +9637,12 @@ def api_autofocus_start():
     with _focus_lock:
         if _focus_state["running"]:
             return jsonify({"error": "Autofocus already running"}), 409
+    with _stack_lock:
+        if _stack_state.get("running"):
+            # Autofocus holds the camera for its whole sweep; a stack started
+            # first would sit at 0/N behind it (issue #294).
+            return jsonify({"error": "Live stacking in progress — stop it "
+                                     "before autofocus"}), 409
     with _scan_lock:
         if _scan_state["running"]:
             return jsonify({"error": "Horizon scan in progress — wait for it to finish"}), 409
@@ -7301,13 +9673,40 @@ def api_autofocus_start():
     min_pos = int(min_pos) if min_pos is not None else None
     max_pos = int(max_pos) if max_pos is not None else None
 
+    # Reserve the run at admission so a second start cannot race this one
+    # and attach its result or restore outcome to the wrong run.
+    with _focus_lock:
+        if _focus_state["running"]:
+            return jsonify({"error": "Autofocus already running"}), 409
+        run_id = int(_focus_state.get("run_id") or 0) + 1
+        # Initialise all per-run state here, at admission, so a cancel that
+        # arrives before the worker starts is kept for this run.
+        _focus_state.update({
+            "run_id": run_id, "running": True, "cancelled": False,
+            "samples": [], "current": 0, "total": 0, "result": None,
+            "error": None, "focuser_restored": None, "restore_error": None,
+        })
+        # Lock order everywhere here: _focus_lock, then _state_lock.
+        with _state_lock:
+            _state["focuser"]["autofocus_running"] = True
     t = threading.Thread(
         target=_run_autofocus_bg,
         args=(exposure_s, step_size, steps_per_side, settle_s, samples, min_pos, max_pos),
+        kwargs={"run_id": run_id},
         daemon=True,
         name="autofocus",
     )
-    t.start()
+    try:
+        t.start()
+    except Exception:
+        # Ownership check and both flag clears happen under _focus_lock, so a
+        # newer run admitted meanwhile keeps its polling flag.
+        with _focus_lock:
+            if _focus_state.get("run_id") == run_id:
+                _focus_state["running"] = False
+                with _state_lock:
+                    _state["focuser"]["autofocus_running"] = False
+        raise
     logger.info(
         "Autofocus started (exp=%.1fs step=%d ±%d settle=%.1fs samples=%d)",
         exposure_s, step_size, steps_per_side, settle_s, samples,
@@ -7329,6 +9728,111 @@ def api_autofocus_cancel():
 def api_autofocus_status():
     with _focus_lock:
         return jsonify(dict(_focus_state))
+
+
+@app.route("/api/focus/position", methods=["GET"])
+def api_focus_position():
+    """Where the focuser is now, and where the last autofocus started."""
+    with _focus_lock:
+        start_pos = _focus_state.get("start_position")
+        af_running = bool(_focus_state.get("running"))
+        restored = _focus_state.get("focuser_restored")
+        restore_error = _focus_state.get("restore_error")
+    if _foc is None:
+        return jsonify({"connected": False, "position": None,
+                        "autofocus_start_position": start_pos,
+                        "autofocus_running": af_running})
+    try:
+        position = int(_foc.position())
+        moving = bool(_foc.is_moving())
+    except Exception as exc:
+        logger.warning("Could not read the focuser: %s", exc)
+        return jsonify({"connected": True, "position": None,
+                        "error": "Could not read the focuser — see the node log",
+                        "autofocus_start_position": start_pos,
+                        "autofocus_running": af_running}), 502
+    return jsonify({"connected": True, "position": position, "moving": moving,
+                    "autofocus_start_position": start_pos,
+                    "autofocus_running": af_running,
+                    "last_autofocus_restored": restored,
+                    "last_autofocus_restore_error": restore_error})
+
+
+def _focus_move_refusal() -> Optional[str]:
+    """Why a manual focuser move must not run now, or None."""
+    with _focus_lock:
+        if _focus_state["running"]:
+            return "Autofocus running — cancel it first"
+    with _sched_lock:
+        if _sched_state.get("running"):
+            return "Schedule running — abort it first"
+    if not _preview_commands_allowed():
+        return "Science capture active — refusing to move the focuser mid-exposure"
+    return None
+
+
+@app.route("/api/focus/move", methods=["POST"])
+def api_focus_move():
+    """Move the focuser to an absolute position, or back to where the last
+    autofocus started (restore=true) — the recovery path after a cancelled or
+    failed sweep (issue #292)."""
+    if _foc is None:
+        with _state_lock:
+            reason = _state["focuser"]["error"]
+        return jsonify({"error": reason or "Focuser not connected"}), 400
+    refusal = _focus_move_refusal()
+    if refusal:
+        return jsonify({"error": refusal}), 409
+    with _focus_lock:
+        start_pos = _focus_state.get("start_position")
+
+    data = request.get_json(force=True, silent=True) or {}
+    if data.get("restore"):
+        if start_pos is None:
+            return jsonify({"error": "No autofocus start position recorded — "
+                                     "pass an explicit position"}), 400
+        target = int(start_pos)
+    else:
+        try:
+            target = int(data["position"])
+        except (KeyError, TypeError, ValueError):
+            return jsonify({"error": "Provide an integer 'position', or "
+                                     "restore=true"}), 400
+    cfg = _load_config().get("autofocus", {}) or {}
+    lo, hi = cfg.get("min_position"), cfg.get("max_position")
+    if target < 0 or (lo is not None and target < int(lo)) or \
+            (hi is not None and target > int(hi)):
+        return jsonify({"error": f"Position {target} is outside the focuser's "
+                                 f"allowed travel"}), 400
+
+    if not _device_lock.acquire(timeout=5.0):
+        return jsonify({"error": "Devices busy — try again shortly"}), 409
+    try:
+        # Re-check under the device lock: a schedule, autofocus or science
+        # capture may have started while this request waited for it, and the
+        # capture workers release the lock between frames. Holding the lock
+        # through the move keeps them from taking a frame mid-move.
+        refusal = _focus_move_refusal()
+        if refusal:
+            return jsonify({"error": refusal}), 409
+        _foc.move(target)
+        readback = int(_foc.position())
+    except Exception as exc:
+        logger.error("Focuser move to %d failed: %s", target, exc)
+        return jsonify({"error": "Focuser move failed — see the node log",
+                        "requested": target}), 502
+    finally:
+        _device_lock.release()
+    with _state_lock:
+        _state["focuser"]["position"] = readback
+    if data.get("restore") and readback == target:
+        with _focus_lock:
+            if not _focus_state["running"]:
+                _focus_state["focuser_restored"] = True
+                _focus_state["restore_error"] = None
+    logger.info("Focuser moved to %d (requested %d)", readback, target)
+    return jsonify({"ok": readback == target, "position": readback,
+                    "requested": target})
 
 
 # ── Auto-centering (plate-solve goto refinement) ──────────────────────────────
@@ -7389,7 +9893,14 @@ def api_center_start():
     settle_s   = _num("settle_s", 2.0, float)
 
     with _center_lock:
-        run_id = _claim_center_run(ra_h * 15.0, dec_deg)
+        # Checked again under _center_lock: /api/camera/expose sets its latch
+        # under the same lock, so an expose and a centering can't both start.
+        with _state_lock:
+            manual_exposing = bool(_state["camera"].get("exposing"))
+        run_id = None if manual_exposing else _claim_center_run(ra_h * 15.0, dec_deg)
+    if manual_exposing:
+        return jsonify({"error": "Science capture active — refusing centering/"
+                                 "preview exposures (issue #116)"}), 409
     if run_id is None:
         return jsonify({"error": "Auto-centering already running"}), 409
     t = threading.Thread(
@@ -7414,20 +9925,89 @@ def api_center_start():
     return jsonify({"ok": True, "run_id": run_id})
 
 
+# How long DELETE /api/center/run waits for the run to stop before answering.
+_CENTER_CANCEL_WAIT_S = 8.0
+
+
 @app.route("/api/center/run", methods=["DELETE"])
 def api_center_cancel():
+    """Cancel centering, stop its slew, and stop its retry frame (#275).
+
+    The run polls the cancel while the mount moves and sends AbortSlew, so
+    the mount no longer finishes the trip to the run's target. The answer
+    waits briefly for the run to end and says whether it did, so ``ok`` with
+    ``stopped: false`` is not read as "the mount has stopped".
+    """
+    # Also stops the one retry exposure an automatic recenter takes after the
+    # centering itself has finished, which no centering flag covers.
+    _recenter_retry_cancel.set()
     with _center_lock:
         if not _center_state["running"]:
-            return jsonify({"ok": True, "message": "No auto-centering running"})
+            last_ms = _center_state.get("mount_stopped")
+            if (_center_state.get("run_id") and _center_state.get("cancelled")
+                    and last_ms is not True):
+                # A repeat cancel after a stop that was never confirmed must
+                # not turn into "stopped" (#275).
+                return jsonify({
+                    "ok": True, "stopped": False, "mount_stopped": last_ms,
+                    "message": ("No auto-centering running, but the last "
+                                "cancelled run did not confirm the mount "
+                                "stopped. Check the mount before sending "
+                                "another command."),
+                })
+            return jsonify({"ok": True, "stopped": True,
+                            "message": "No auto-centering running"})
         _center_state["cancelled"] = True
+        _center_state["state"] = "cancelling"
+        run_id = _center_state.get("run_id")
     logger.info("Auto-centering cancellation requested")
-    return jsonify({"ok": True})
+    deadline = time.monotonic() + _CENTER_CANCEL_WAIT_S
+    while time.monotonic() < deadline:
+        with _center_lock:
+            ended = (_center_state.get("run_id") != run_id
+                     or not _center_state["running"])
+            mount_stopped = (_center_state.get("mount_stopped")
+                             if _center_state.get("run_id") == run_id else None)
+        if ended:
+            # "stopped" means the mount itself reported it stopped, not only
+            # that the run's thread exited (#275).
+            if mount_stopped is True:
+                return jsonify({"ok": True, "stopped": True, "mount_stopped": True,
+                                "message": "Auto-centering stopped and the mount is still"})
+            if mount_stopped is False:
+                msg = ("Auto-centering ended, but the mount did not confirm it "
+                       "stopped (AbortSlew failed or it still reports Slewing). "
+                       "Check the mount before sending another command.")
+            else:
+                msg = ("Auto-centering ended, but the mount could not report "
+                       "whether it is still moving. Check it before sending "
+                       "another command.")
+            return jsonify({"ok": True, "stopped": False,
+                            "mount_stopped": mount_stopped, "message": msg})
+        time.sleep(0.2)
+    with _center_lock:
+        phase = _center_state.get("phase") or "running"
+    return jsonify({
+        "ok": True, "stopped": False, "phase": phase,
+        "message": (f"Cancel requested; the run is still stopping ({phase}). "
+                    "Check node_center_status before moving the mount."),
+    })
 
 
 @app.route("/api/center/status", methods=["GET"])
 def api_center_status():
     with _center_lock:
-        return jsonify(dict(_center_state))
+        out = dict(_center_state)
+    # One field to read instead of cancelled + running (#275): a cancelled run
+    # that has not unwound yet is "cancelling", not both cancelled and running.
+    if out.get("running"):
+        out["state"] = "cancelling" if out.get("cancelled") else "running"
+    elif out.get("run_id"):
+        out["state"] = "done"
+    else:
+        out["state"] = "idle"
+    out.pop("stall_reason", None)
+    return jsonify(out)
 
 
 # ── Live stacking ─────────────────────────────────────────────────────────────
@@ -7474,10 +10054,21 @@ def _export_live_stack_science(
         cards.setdefault("SATURATE", full_scale)
     if target_name:
         cards.setdefault("OBJECT", str(target_name)[:68])
-    cmd_ra, cmd_dec = _commanded_slew_radec()
+    # The field the subs were taken of (issue #260), which the stack recorded
+    # when it started; a goto sent since then (an interrupt's, say) is not it.
+    # The sky target, not the mount's offset-corrected coordinates.
+    # A stack that recorded its field (even as "none": an unverified
+    # centering goto) is not given another goto's coordinates at export.
+    if hasattr(stacker, "sky_ra_h"):
+        cmd_ra = getattr(stacker, "sky_ra_h", None)
+        cmd_dec = getattr(stacker, "sky_dec", None)
+    else:
+        cmd_ra, cmd_dec = _commanded_sky_radec()
     if cmd_ra is not None and cmd_dec is not None:
         cards.setdefault("RA", round(float(cmd_ra) * 15.0, 6))
         cards.setdefault("DEC", round(float(cmd_dec), 6))
+    if _rehearsal_active():
+        cards.setdefault(REHEARSAL_FITS_KEY, True)
     ok = stacker.write_fits(str(date_dir), fname, header_cards=cards)
     if not ok:
         return None
@@ -8099,8 +10690,24 @@ def _run_schedule_observation(idx: int, item: dict) -> None:
     if wait_s > 0:
         logger.info("Schedule: waiting %.0f s for %s", wait_s, target)
         deadline = time.monotonic() + wait_s
-        while time.monotonic() < deadline and not _sched_cancelled():
+        while (time.monotonic() < deadline and not _sched_cancelled()
+               and _tonight_allows_observing()):
             time.sleep(1)
+
+    # Issue #258: a pending decision no longer cancels a running schedule, so
+    # an item that was waiting for its start time must look at tonight's
+    # intent again before it slews (review on #309).
+    if not _sched_cancelled() and not _tonight_allows_observing():
+        reason = (_tonight_intent().get("reason")
+                  or _tonight_intent().get("status")
+                  or "tonight intent says stop")
+        logger.info("Schedule: not slewing to %s — tonight's intent says stop (%s)",
+                    target, reason)
+        with _sched_lock:
+            _sched_state["current_item_outcome"] = "skipped"
+            _sched_state["current_failure_reason"] = (
+                f"tonight intent: {reason}")[:300]
+        return
 
     if latest_start_utc:
         try:
@@ -8152,8 +10759,25 @@ def _run_schedule_observation(idx: int, item: dict) -> None:
         logger.info("Schedule: slewing to %s RA=%.4f h Dec=%.4f°", target, ra, dec)
         try:
             with _device_lock:
+                # Issue #258 review: the wait for the device lock can be long.
+                # Look at the cancel flag and tonight's intent again once the
+                # lock is held, right before the command goes out.
+                if _sched_cancelled():
+                    return
+                if not _tonight_allows_observing():
+                    reason = (_tonight_intent().get("reason")
+                              or _tonight_intent().get("status")
+                              or "tonight intent says stop")
+                    logger.info("Schedule: not slewing to %s — tonight's "
+                                "intent changed while waiting for the mount "
+                                "(%s)", target, reason)
+                    with _sched_lock:
+                        _sched_state["current_item_outcome"] = "skipped"
+                        _sched_state["current_failure_reason"] = (
+                            f"tonight intent: {reason}")[:300]
+                    return
                 _tel.begin_slew(ra, dec)
-            _remember_commanded_slew(ra, dec, label=f"schedule:{target}")
+                _remember_commanded_slew(ra, dec, label=f"schedule:{target}")
             slew_ok = _wait_slew_complete(timeout=180.0)
             if slew_ok and not _verify_pointing(ra, dec, label=f"post-slew {target}"):
                 logger.warning(
@@ -8283,7 +10907,7 @@ def _run_schedule_observation(idx: int, item: dict) -> None:
                 _clear_latch_before_recovery_slew(label=f"schedule-{reason}")
                 with _device_lock:
                     _tel.begin_slew(ra, dec)
-                _remember_commanded_slew(ra, dec, label=f"schedule:{target}")
+                    _remember_commanded_slew(ra, dec, label=f"schedule:{target}")
                 if not _wait_slew_complete(timeout=180.0):
                     return False
                 return _verify_pointing(ra, dec, label=f"reslew-{reason} {target}")
@@ -8528,9 +11152,9 @@ def _wait_for_darkness(max_wait_s: float = 16 * 3600) -> bool:
         threshold = status.get("dawn_threshold", -18.0)
         if sun is None:
             return True  # no location configured — can't gate on darkness
-        dawn_latched = (not status.get("safe", True)
-                        and is_sun_stop_reason(status.get("reason", "")))
-        if sun <= threshold and not dawn_latched:
+        twilight_latched = (not status.get("safe", True)
+                            and is_twilight_stop_reason(status.get("reason", "")))
+        if sun <= threshold and not twilight_latched:
             return True
         if not announced:
             announced = True
@@ -8560,7 +11184,7 @@ def _aavso_research_block_reason(source: str = "manual") -> Optional[str]:
     if source == "interrupt":
         return None
     try:
-        pf = _aavso_preflight(_load_config())
+        pf = _aavso_preflight(_load_config(), cloud_connected=_cloud is not None)
     except Exception as exc:
         logger.error("AAVSO preflight raised — refusing schedule: %s", exc)
         return ("AAVSO research blocked — could not read aavso config. "
@@ -8572,8 +11196,13 @@ def _aavso_research_block_reason(source: str = "manual") -> Optional[str]:
 
 
 def _run_schedule_bg(items: list, source: str = "manual",
-                     wait_for_dark: bool = False) -> None:
-    """Background thread: slew + expose for each scheduled observation."""
+                     wait_for_dark: bool = False) -> Optional[str]:
+    """Background thread: slew + expose for each scheduled observation.
+
+    Returns "aborted" when an abort refused the run, "held" when another
+    schedule or directed work had the scope (an interrupt batch should wait
+    and try again), and None otherwise.
+    """
     blocked = _aavso_research_block_reason(source)
     if blocked:
         logger.error("Schedule refused (%s): %s", source, blocked)
@@ -8595,29 +11224,55 @@ def _run_schedule_bg(items: list, source: str = "manual",
         return
 
     with _sched_lock:
-        _sched_state.update({
-            "running": True, "cancelled": False,
-            "current_idx": -1, "current_target": "",
-            "current_phase": "starting",
-            "current_frame": 0, "total_frames": 0,
-            "frames_completed": 0,
-            "completed": 0, "total": len(items), "error": None,
-            "source": source,
-            "started_at": time.time(),
-            "items": [
-                {
-                    "target":    it.get("target", "Unknown"),
-                    "ra":        it.get("ra"),
-                    "dec":       it.get("dec"),
-                    "expDur":    it.get("expDur"),
-                    "expCount":  it.get("expCount"),
-                    "startTime": it.get("startTime", ""),
-                    "filter":    it.get("filter", ""),
-                    "item_id":   it.get("item_id", ""),
-                }
-                for it in items
-            ],
-        })
+        # Issue #259: decide admission in the same critical section that
+        # marks the runner started, so an abort cannot slip in between.
+        refused = None
+        if source in ("cloud", "interrupt") and _sched_abort_latched():
+            refused = "the schedule was aborted; run it again to resume"
+        elif source == "interrupt" and any(
+                it.get("_abort_gen", _sched_abort_generation())
+                != _sched_abort_generation() for it in items):
+            # Accepted before an abort that has since been cleared. The abort
+            # bumps the generation before it takes _sched_lock, so this check
+            # and the abort cannot interleave.
+            refused = "the schedule was aborted after these were queued"
+        elif source == "interrupt" and _sched_state["running"]:
+            refused = "another schedule is running"
+        if refused:
+            if not _sched_state["running"]:
+                _sched_state.update({"current_phase": "held_aborted"
+                                     if "aborted" in refused else "held",
+                                     "error": refused, "source": source})
+        else:
+            _sched_state.update({
+                "running": True, "cancelled": False,
+                "current_idx": -1, "current_target": "",
+                "current_phase": "starting",
+                "current_frame": 0, "total_frames": 0,
+                "frames_completed": 0,
+                "completed": 0, "total": len(items), "error": None,
+                "source": source,
+                "started_at": time.time(),
+                "items": [
+                    {
+                        "target":    it.get("target", "Unknown"),
+                        "ra":        it.get("ra"),
+                        "dec":       it.get("dec"),
+                        "expDur":    it.get("expDur"),
+                        "expCount":  it.get("expCount"),
+                        "startTime": it.get("startTime", ""),
+                        "filter":    it.get("filter", ""),
+                        "item_id":   it.get("item_id", ""),
+                    }
+                    for it in items
+                ],
+            })
+    if refused:
+        logger.warning("Schedule refused (%s): %s", source, refused)
+        _telemetry.event("schedule_refused", severity="info",
+                         detail={"source": source, "reason": refused,
+                                 "items": len(items)})
+        return "aborted" if "aborted" in refused else "held"
     imaging_handoff = False
     logger.info("Schedule started: %d observations", len(items))
     _telemetry.event("schedule_started", severity="info",
@@ -8684,6 +11339,33 @@ def _run_schedule_bg(items: list, source: str = "manual",
                          detail={"source": source, "reason": str(reason)[:200],
                                  "after_reconnect_wait": True})
         return
+
+    # Issue #259: the darkness and reconnect waits can be long. An abort or
+    # directed work (a stack, centering, a control-lock holder) that began
+    # meanwhile wins; an unattended runner must not unpark and slew now.
+    if source in ("cloud", "interrupt"):
+        held = None
+        if _sched_abort_latched():
+            held = "the schedule was aborted; run it again to resume"
+        elif source == "interrupt" and any(
+                it.get("_abort_gen", _sched_abort_generation())
+                != _sched_abort_generation() for it in items):
+            held = "the schedule was aborted after these were queued"
+        elif source == "interrupt":
+            holder = _directed_work_holder()
+            if holder:
+                held = f"{holder} is driving the scope"
+        if held:
+            logger.info("Schedule: not preparing mount after wait (%s)", held)
+            with _sched_lock:
+                _sched_state["running"] = False
+                _sched_state["current_phase"] = (
+                    "held_aborted" if "aborted" in held else "held")
+                _sched_state["error"] = held[:300]
+            _telemetry.event("schedule_refused", severity="info",
+                             detail={"source": source, "reason": held[:200],
+                                     "after_wait": True})
+            return "aborted" if "aborted" in held else "held"
 
     _sched_prepare_mount()
 
@@ -8790,6 +11472,13 @@ def _run_schedule_bg(items: list, source: str = "manual",
             _sched_state["current_phase"] = (
                 "cancelled" if _sched_state["cancelled"] else "done"
             )
+            # A finished or aborted run has no current target. Leaving its
+            # last item here steered later recenters to that field (#264,
+            # #275); the name stays readable as last_target.
+            if _sched_state.get("current_target"):
+                _sched_state["last_target"] = _sched_state["current_target"]
+            _sched_state.update({"current_target": "", "current_ra": None,
+                                 "current_dec": None, "current_item_id": ""})
             completed = _sched_state["completed"]
             error = _sched_state["error"]
             cancelled = _sched_state["cancelled"]
@@ -8932,6 +11621,7 @@ def api_standdown_rearm():
     """Clear the local stand-down latch so observing can resume (issue #135)."""
     data = request.get_json(force=True) or {}
     _clear_stand_down_latch(reason=str(data.get("reason") or "re-arm")[:200])
+    _clear_sched_abort_latch("stand-down re-armed")
     enable_auto = data.get("enable_auto_run")
     if enable_auto is not None:
         try:
@@ -8941,7 +11631,16 @@ def api_standdown_rearm():
                 cfg, default_flow_style=False, sort_keys=False, allow_unicode=True))
         except Exception as exc:
             logger.warning("Could not persist auto_run_plans: %s", exc)
-    return jsonify({"ok": True, "stood_down": False})
+    # Re-arming only lifts the local hold: it starts no plan (issue #258).
+    # Unattended plans still follow tonight's intent from the cloud.
+    observing = _tonight_allows_observing()
+    return jsonify({
+        "ok": True, "stood_down": False,
+        "tonight_observing": observing,
+        "message": ("Re-armed for directed work. No schedule was started"
+                    + ("." if observing else
+                       "; cloud plans still wait for tonight to be accepted.")),
+    })
 
 
 @app.route("/api/standdown", methods=["GET"])
@@ -8949,9 +11648,15 @@ def api_standdown_status():
     with _stand_down_latch_lock:
         latched = bool(_stand_down_latch)
         reason = _stand_down_latch_reason
+        source = _stand_down_latch_source
     return jsonify({
         "stood_down": latched or (not _tonight_allows_observing()),
         "latch": latched,
+        # Issue #258: what armed the latch ("local" or "tonight"), and whether
+        # directed slews are refused (only the latch refuses them).
+        "latch_source": source or None,
+        "directed_work_blocked": latched,
+        "tonight_status": _tonight_intent().get("status") or None,
         "reason": reason or (
             (_tonight_intent().get("reason") or "") if not _tonight_allows_observing() else ""
         ),
@@ -8967,7 +11672,7 @@ def api_schedule_run():
     if _stand_down_latched():
         return jsonify({
             "error": f"Stood down — schedule blocked until re-arm "
-                     f"({_stand_down_latch_reason or 'latch'}) (issue #135)",
+                     f"({_stand_down_latch_detail()}) (issue #135)",
             "stood_down": True,
         }), 409
     if not _tonight_allows_observing():
@@ -8998,6 +11703,7 @@ def api_schedule_run():
     if err is not None:
         return jsonify({"error": err}), 400
 
+    _clear_sched_abort_latch("schedule run by an operator")
     threading.Thread(
         target=_run_schedule_bg, args=(valid,),
         daemon=True, name="sched-runner",
@@ -9103,16 +11809,44 @@ def api_schedule_status():
         ]
         if blocking:
             snapshot["blocked_by"] = blocking
+    # Issue #259: say whether unattended plans/interrupts are being held.
+    snapshot["abort_latched"] = _sched_abort_latched()
+    if snapshot["abort_latched"]:
+        with _sched_abort_lock:
+            until = _sched_abort_until
+        snapshot["abort_held_until"] = (
+            datetime.fromtimestamp(until, timezone.utc).isoformat() if until else None)
+    with _interrupt_dispatch_lock:
+        waiting = _interrupt_dispatch_waiting
+    snapshot["interrupts_queued"] = _interrupt_queue.qsize() + waiting
     return jsonify(snapshot)
 
 
 @app.route("/api/schedule/abort", methods=["DELETE"])
 def api_schedule_abort():
+    # Issue #259: keep it aborted. Without this a cloud interrupt batch
+    # restarted the runner 17 minutes later and took the mount mid-stack.
+    # The hold goes on before the cancel, so an unattended runner admitted in
+    # between either sees the hold or is cancelled here.
+    _set_sched_abort_latch("schedule aborted")
     with _sched_lock:
-        if _sched_state["running"]:
+        was_running = bool(_sched_state["running"])
+        if was_running:
             _sched_state["cancelled"] = True
     logger.info("Schedule abort requested")
-    return jsonify({"ok": True})
+    with _sched_abort_lock:
+        until = _sched_abort_until
+    return jsonify({
+        "ok": True,
+        "schedule_was_running": was_running,
+        "held_until": (datetime.fromtimestamp(until, timezone.utc).isoformat()
+                       if until else None),
+        "message": ("Schedule aborted. Cloud plans and interrupts will not "
+                    "start again until you run the schedule "
+                    "(node_schedule_run or node_schedule_resync), re-arm after "
+                    "a stand-down, or accept tonight again; the hold ends by "
+                    "itself at local noon."),
+    })
 
 
 @app.route("/api/history", methods=["GET"])

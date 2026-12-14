@@ -172,7 +172,16 @@ class RecenterAndRetryTargetTest(unittest.TestCase):
     original exposure."""
 
     def test_uses_existing_centering_primitive_with_degrees(self):
-        centering = MagicMock()
+        prev_center = dict(dash._center_state)
+        self.addCleanup(lambda: (dash._center_state.clear(),
+                                 dash._center_state.update(prev_center)))
+
+        def _successful_centering(*_a, **_k):
+            with dash._center_lock:
+                dash._center_state.update({"result": {"success": True},
+                                           "error": None})
+
+        centering = MagicMock(side_effect=_successful_centering)
         cam = MagicMock()
         enqueued = []
         with tempfile.TemporaryDirectory() as td, \

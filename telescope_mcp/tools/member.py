@@ -160,6 +160,9 @@ def register(server, client: CloudClient) -> None:
                 "detail": (
                     "Not signed in. Call sign_in, then sign_in_status."
                 ),
+                # Issue #257: why, so a signed-out chat is not mistaken for a
+                # keychain problem (or the other way round).
+                "reason": client.signed_out_reason(),
             }
         try:
             me = client.get("/me")

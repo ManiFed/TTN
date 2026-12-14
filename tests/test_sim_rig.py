@@ -80,6 +80,10 @@ def test_node_config_keeps_everything_local_and_dry():
     assert cfg["observatory"]["telescope_serial"] == "SIM-SEESTAR-S50-0002"
     aavso = cfg["aavso"]
     assert aavso["dry_run"] is True and aavso["submit_from_node"] is False
+    # A rehearsal: the schedule executor runs, nothing is posted.
+    assert aavso["rehearsal"] is True
+    from src.aavso_submission import preflight
+    assert preflight(cfg)["ok"] is True
     assert not aavso["password"] and "submit_url" not in aavso
     assert aavso["observer_code"] != "REAL"
     phot = cfg["photometry"]

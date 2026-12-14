@@ -6,6 +6,7 @@ park, and tracking operations.
 """
 
 import logging
+import math
 import time
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -24,6 +25,25 @@ _POSITION_RETRY_DELAYS_S = (0.25, 0.75)
 # Results of Telescope.park() (issue #203).
 PARK_PARKED = "parked"
 PARK_TRACKING_STOPPED = "tracking_stopped"
+_TRACKING_STOP_VERIFY_TIMEOUT_S = 5.0
+_TRACKING_STOP_READ_TIMEOUT_S = 2.0
+
+
+class SlewCancelled(Exception):
+    """A slew was stopped by its cancel_check; the mount was told to abort."""
+
+
+def is_equipment_moving_error(exc: BaseException) -> bool:
+    """True when the driver refused a command because the mount is still moving.
+
+    The Seestar answers a goto sent mid-slew with ErrorNumber 1279 and a
+    message naming ``equipment_is_moving`` (issue #264). That is a "try again
+    when it stops" answer, not a failure of the goto itself.
+    """
+    if not isinstance(exc, AlpacaError):
+        return False
+    text = str(exc).lower()
+    return "equipment_is_moving" in text or "equipment is moving" in text
 
 
 def is_transient_position_error(exc: BaseException) -> bool:
@@ -98,6 +118,11 @@ def clock_offset_seconds(device_utc: Any, node_now: Optional[datetime] = None) -
     return round((dev - node_now).total_seconds(), 3)
 
 
+#: Mount clock error, in seconds, still counted as correct after a sync.
+#: Two ALPACA round trips sit between the node's clock and the device's.
+CLOCK_TOLERANCE_S = 2.0
+
+
 class Telescope:
     def __init__(self, host: str, port: int, device_number: int = 0, api_version: int = 1):
         self._c = AlpacaClient(host, port, "telescope", device_number, api_version)
@@ -117,6 +142,13 @@ class Telescope:
 
     def is_slewing(self) -> bool:
         return bool(self._c._get("slewing"))
+
+    def slewing_state(self) -> "bool | None":
+        """Slewing as the driver reported it: True, False, or None when the
+        value is not a boolean (e.g. null). ``is_slewing`` turns null into
+        False, which must not count as "the mount stopped" (#275)."""
+        raw = self._c._get("slewing")
+        return raw if isinstance(raw, bool) else None
 
     def is_parked(self) -> bool:
         return bool(self._c._get("atpark"))
@@ -205,10 +237,30 @@ class Telescope:
         _put("utcdate", "UTCDate", format_utc_iso(now))
 
         readback = self.read_site_and_time()
+        offset = readback.get("clock_offset_s")
+        if ("utcdate" not in errors and isinstance(offset, (int, float))
+                and abs(offset) > CLOCK_TOLERANCE_S):
+            # Issue #261: the mount took the time without error and its clock
+            # did not move. Try once more with a fresh time before saying so.
+            logger.warning("Mount clock still %+.3f s off after UTCDate sync; "
+                           "retrying once", offset)
+            _put("utcdate", "UTCDate", format_utc_iso())
+            readback = self.read_site_and_time()
+            offset = readback.get("clock_offset_s")
         readback["sent"] = sent
         readback["put_errors"] = errors
         critical = [a for a in ("sitelatitude", "sitelongitude", "utcdate") if a in errors]
         readback["ok"] = not critical
+        if isinstance(offset, (int, float)):
+            readback["clock_corrected"] = abs(offset) <= CLOCK_TOLERANCE_S
+            if not readback["clock_corrected"] and "utcdate" not in errors:
+                readback["warning"] = (
+                    f"The mount accepted the time but its clock is still "
+                    f"{offset:+.1f} s off, so it ignored the update. An alt-az "
+                    "mount with a wrong clock tracks at the wrong rate while "
+                    "reporting tracking: true. Setting the time from the "
+                    "Seestar app, or power-cycling the mount and syncing "
+                    "again, may be needed.")
         logger.info(
             "Mount site/time sync: lat=%.4f lon=%.4f elev=%s utc=%s -> device utc=%s "
             "offset=%ss%s",
@@ -245,14 +297,33 @@ class Telescope:
         self._c._put("slewtoaltazasync", timeout=30, Altitude=alt, Azimuth=az)
         logger.info("Alt-Az slew commanded: Alt=%.4f °  Az=%.4f °", alt, az)
 
-    def slew_to_coordinates(self, ra: float, dec: float) -> None:
+    def abort_slew(self) -> None:
+        """Stop any mount motion now (ALPACA AbortSlew)."""
+        self._c._put("abortslew", timeout=10)
+        logger.warning("Slew aborted")
+
+    def slew_to_coordinates(self, ra: float, dec: float,
+                            cancel_check: Optional[Any] = None) -> bool:
         """
         Slew to equatorial coordinates and wait until the mount stops moving.
 
         ra  – Right ascension in decimal hours (0–24)
         dec – Declination in decimal degrees (-90 to +90)
+        cancel_check – optional zero-arg callable polled while the mount
+                       moves. When it returns True the slew is aborted
+                       (AbortSlew) and SlewCancelled is raised, so a cancelled
+                       caller does not ride the goto to its end (issue #275).
+
+        Returns True when the slew was seen to start (or the mount moved),
+        False when the mount never reported Slewing=True and its position did
+        not change — the command was not acted on (issue #265).
         """
+        start_time = time.monotonic()
         start_ra, start_dec = self.ra(), self.dec()
+        try:
+            tracking = self.is_tracking()
+        except Exception:
+            tracking = False
         logger.info("Current position  RA=%.4f h  Dec=%.4f °", start_ra, start_dec)
         logger.info("Slewing to        RA=%.4f h  Dec=%.4f °", ra, dec)
 
@@ -260,25 +331,76 @@ class Telescope:
 
         # Some drivers return from the async PUT before the mount has begun
         # moving, so is_slewing() may read False for a brief window right after
-        # the command is accepted.  Wait up to 5 s for slewing to go True first;
-        # if it never does the mount either didn't move or was already there.
+        # the command is accepted. Wait up to 5 s for slewing to go True first.
         slew_started = self._c.wait_for_either(
             lambda: self.is_slewing(), timeout=5, label="slew start"
         )
         if not slew_started:
             end_ra, end_dec = self.ra(), self.dec()
-            logger.warning(
-                "Mount never reported Slewing=True — it may not have moved. "
-                "Position after command: RA=%.4f h  Dec=%.4f °", end_ra, end_dec
-            )
-            return
+            elapsed = max(0.0, time.monotonic() - start_time)
 
-        self._c.wait_for(lambda: not self.is_slewing(), timeout=120, label="slew complete")
+            def separation_deg(ra1_hours, dec1_deg, ra2_hours, dec2_deg):
+                dra = math.radians(((ra1_hours - ra2_hours + 12.0) % 24.0 - 12.0) * 15.0)
+                d1, d2 = math.radians(dec1_deg), math.radians(dec2_deg)
+                hav = (math.sin((d1 - d2) / 2.0) ** 2
+                       + math.cos(d1) * math.cos(d2) * math.sin(dra / 2.0) ** 2)
+                return math.degrees(2.0 * math.asin(min(1.0, math.sqrt(hav))))
+
+            # An already-reached destination (or a completed fast slew) is
+            # success even when the driver never raises Slewing=True.
+            target_error_deg = separation_deg(end_ra, end_dec, ra, dec)
+            at_target = target_error_deg <= 0.03  # 1.8 arcmin
+
+            motion_deg = separation_deg(start_ra, start_dec, end_ra, end_dec)
+            # With tracking off, a stationary mount can show up to one
+            # sidereal-rate of apparent sky drift in reported coordinates.
+            drift_deg = 15.041 / 3600.0 * elapsed if not tracking else 0.0
+            moved = motion_deg > drift_deg + 0.01  # plus 36 arcsec tolerance
+            succeeded = at_target or moved
+            logger.warning(
+                "Mount never reported Slewing=True — %s. "
+                "Commanded RA=%.4f h Dec=%.4f °; position after command: "
+                "RA=%.4f h  Dec=%.4f °",
+                "it reached the target" if at_target else
+                "it moved beyond expected sky drift" if moved else "it did not move",
+                ra, dec, end_ra, end_dec,
+            )
+            return succeeded
+
+        if cancel_check is None:
+            self._c.wait_for(lambda: not self.is_slewing(), timeout=120,
+                             label="slew complete")
+        else:
+            self._wait_slew_or_cancel(cancel_check, timeout=120)
         end_ra, end_dec = self.ra(), self.dec()
         logger.info(
             "Slew complete — RA=%.4f h  Dec=%.4f °  (ΔRA=%.4f h  ΔDec=%.4f °)",
             end_ra, end_dec, end_ra - start_ra, end_dec - start_dec,
         )
+        return True
+
+    def _wait_slew_or_cancel(self, cancel_check, timeout: float,
+                             poll_interval: float = 0.5) -> None:
+        """Wait for the slew to end; abort it as soon as cancel_check is True."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            cancelled = False
+            try:
+                cancelled = bool(cancel_check())
+            except Exception as exc:  # noqa: BLE001 - a bad check never hangs a slew
+                logger.debug("Slew cancel check failed: %s", exc)
+            if cancelled:
+                try:
+                    self.abort_slew()
+                except Exception as exc:  # noqa: BLE001 - report, still stop waiting
+                    logger.error("AbortSlew failed after cancel: %s", exc)
+                    raise SlewCancelled(
+                        f"Slew cancelled, but AbortSlew failed: {exc}") from exc
+                raise SlewCancelled("Slew cancelled; mount told to stop")
+            if not self.is_slewing():
+                return
+            time.sleep(poll_interval)
+        raise TimeoutError("Timed out waiting for: slew complete")
 
     def verify_movement(self, ra_delta: float = 0.1, dec_delta: float = 0.0) -> bool:
         """
@@ -319,6 +441,47 @@ class Telescope:
         self._c._put("moveaxis", Axis=axis, Rate=rate)
         logger.debug("MoveAxis axis=%d rate=%.4f deg/s", axis, rate)
 
+    def _confirm_tracking_stopped(
+        self, timeout: float = _TRACKING_STOP_VERIFY_TIMEOUT_S
+    ) -> None:
+        """Poll until the mount reports an explicit Boolean tracking=false.
+
+        Polling is bounded by *timeout*: each GET is given only the time
+        left in the budget (capped at _TRACKING_STOP_READ_TIMEOUT_S), no new
+        read starts after the deadline, and a reading that arrives after the
+        deadline is not accepted. That keeps an unresponsive driver from
+        holding the dashboard's device lock or delaying a safety disconnect
+        for the HTTP client's default ten seconds per read. Requests applies
+        that timeout per socket read, so a driver that trickles its response
+        a byte at a time can still stretch the one in-flight read past the
+        budget; such a reading is then rejected as late.
+
+        A missing/null value can pass _require_value() and would be coerced
+        to False by is_tracking(), so only False itself confirms. Raises
+        TimeoutError if no confirmation arrives in time.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                value = self._c._get(
+                    "tracking",
+                    timeout=min(_TRACKING_STOP_READ_TIMEOUT_S, remaining),
+                )
+            except Exception as exc:  # noqa: BLE001 -- retried until deadline
+                logger.debug("Tracking stop check read failed: %s", exc)
+                value = None
+            if time.monotonic() > deadline:
+                break
+            if isinstance(value, bool) and value is False:
+                return
+            if not isinstance(value, bool):
+                logger.debug("Tracking stop check got non-Boolean value %r", value)
+            time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+        raise TimeoutError("Timed out waiting for: tracking stop")
+
     def park(self) -> str:
         """Park the mount, falling back to stopping tracking where unsupported.
 
@@ -328,9 +491,10 @@ class Telescope:
         here, for every caller: tracking is stopped.
 
         Returns ``"parked"`` when the mount really parked, or
-        ``"tracking_stopped"`` when Park is unsupported and tracking was
-        stopped instead. Raises if Park fails for any other reason, or if the
-        fallback itself fails.
+        ``"tracking_stopped"`` when Park is unsupported and a follow-up
+        device read confirms tracking stopped. Raises if Park fails for any
+        other reason, if the fallback itself fails, or if the mount continues
+        reporting tracking after the fallback command.
         """
         logger.info("Parking telescope…")
         try:
@@ -342,6 +506,12 @@ class Telescope:
                 "Park unsupported by this driver — stopping tracking instead"
             )
             self.set_tracking(False)
+            # Some drivers acknowledge the command before applying it, and
+            # some report a successful PUT without changing tracking at all.
+            # Do not report the fallback as successful until the device itself
+            # confirms the state change.
+            self._confirm_tracking_stopped()
+            logger.info("Tracking stop confirmed by mount")
             return PARK_TRACKING_STOPPED
         self._c.wait_for(self.is_parked, timeout=180, label="park complete")
         logger.info("Telescope parked")

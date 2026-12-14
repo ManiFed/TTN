@@ -57,7 +57,7 @@ _SOFTWARE_ID = "The Telescope Net Node v1"
 
 # ── Preflight (gate research nights before they burn clear sky) ────────────────
 
-def preflight(config: dict) -> dict:
+def preflight(config: dict, *, cloud_connected: bool = False) -> dict:
     """
     Whether AAVSO submission is configured for a real research night.
 
@@ -73,6 +73,10 @@ def preflight(config: dict) -> dict:
     a browser cookie (``aavso.session_cookie``) is as good as a username and
     password: the WebObs 2.0 route the network uses is cookie-only.
     ``dry_run`` and ``observer_code`` are always required for AAVSO-aimed runs.
+
+    ``cloud_connected`` is whether this process still has a live cloud link.
+    Turning ``cloud.enabled`` off in config.yaml takes effect at restart, so
+    a node can have it off in the file and still be uploading.
     """
     aavso_cfg = config.get("aavso") or {}
     if not isinstance(aavso_cfg, dict):
@@ -87,29 +91,59 @@ def preflight(config: dict) -> dict:
     cloud_enabled = bool((config.get("cloud") or {}).get("enabled", False))
     submit_from_node = bool(aavso_cfg.get("submit_from_node", not cloud_enabled))
 
+    # A rehearsal (the simulator rig sets it) runs schedules on purpose with
+    # dry_run on, so the night flow can be tested end to end; every file is
+    # saved locally and nothing is posted. Only together with dry_run, so it
+    # can never make a real night submit, and only with the cloud off: the
+    # node's dry_run doesn't reach the cloud's upload and batch path, so a
+    # cloud-connected rehearsal could put its measurements in a live batch.
+    # The live link counts too: switching the cloud off in config.yaml
+    # leaves a running cloud link uploading until NodeAgent restarts.
+    rehearsal_asked = bool(aavso_cfg.get("rehearsal", False)) and dry_run
+    rehearsal = rehearsal_asked and not cloud_enabled and not cloud_connected
+
     problems: list[str] = []
-    if dry_run:
-        problems.append("aavso.dry_run: true")
+    if dry_run and not rehearsal:
+        if rehearsal_asked and cloud_enabled:
+            problems.append("cloud.enabled: true (a rehearsal needs the cloud off)")
+        elif rehearsal_asked:
+            problems.append("cloud still connected (restart NodeAgent)")
+        else:
+            problems.append("aavso.dry_run: true")
     if not observer_code:
         problems.append("aavso.observer_code")
     if submit_from_node and not signed_in:
         problems.append("aavso.username/password")
 
-    how = (
-        "Set aavso.observer_code to your AAVSO OBSCODE, set aavso.username and "
-        "aavso.password (or export AAVSO_USERNAME / AAVSO_PASSWORD) or export "
-        "AAVSO_SESSION_COOKIE from a signed-in browser, and set "
-        "aavso.dry_run: false in config.yaml — then accept or start again."
-    )
+    if rehearsal_asked:
+        # Never tell a rehearsal to turn dry_run off, whether or not the cloud
+        # is on: with credentials set, that would make its next run a live
+        # submission.
+        how = (
+            "For a rehearsal, keep aavso.dry_run: true and cloud.enabled: false, "
+            "set aavso.observer_code, and restart NodeAgent if the cloud was "
+            "on — then accept or start again."
+        )
+    else:
+        how = (
+            "Set aavso.observer_code to your AAVSO OBSCODE, set aavso.username and "
+            "aavso.password (or export AAVSO_USERNAME / AAVSO_PASSWORD) or export "
+            "AAVSO_SESSION_COOKIE from a signed-in browser, and set "
+            "aavso.dry_run: false in config.yaml — then accept or start again."
+        )
     if problems:
         named = "; ".join(problems)
         message = f"AAVSO research blocked — {named}. {how}"
+    elif rehearsal:
+        message = ("AAVSO rehearsal: schedules run, files are saved locally "
+                   "and nothing is sent to AAVSO (aavso.rehearsal with dry_run, cloud off).")
     else:
         message = "AAVSO submission ready."
 
     return {
         "ok": not problems,
         "dry_run": dry_run,
+        "rehearsal": rehearsal,
         "observer_code_set": bool(observer_code),
         "credentials_set": signed_in,
         "session_cookie_set": bool(session_cookie),

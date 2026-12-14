@@ -145,6 +145,9 @@ def node_config(*, sim_host: str, sim_port: int, lat: float, lon: float,
         "observer_code": "XSIMU",
         "username": "", "password": "", "session_cookie": "",
         "dry_run": True,
+        # Lets the schedule executor run on dry run (it refuses otherwise,
+        # issue #65), so a rig can rehearse a whole scheduled night.
+        "rehearsal": True,
         "submit_from_node": False,
         "submit_poor_quality": False,
     }

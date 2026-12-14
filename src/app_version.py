@@ -1,8 +1,8 @@
 """The running node agent's own version and app bundle location.
 
-A packaged agent reads CFBundleShortVersionString from its own Info.plist,
-which build_dmg.sh stamps with the release tag. A source checkout reports
-"dev" and never self-updates.
+A packaged agent reads CFBundleShortVersionString from its own Info.plist
+once, at startup, which build_dmg.sh stamps with the release tag. A source
+checkout reports "dev" and never self-updates.
 """
 
 from __future__ import annotations
@@ -33,19 +33,53 @@ def bundle_path(executable: Optional[str] = None) -> Optional[Path]:
     return None
 
 
-def bundle_version(app: Path) -> Optional[str]:
+def _info_plist(app: Path) -> dict:
     try:
         with open(app / "Contents" / "Info.plist", "rb") as fh:
-            info = plistlib.load(fh)
+            return plistlib.load(fh)
     except (OSError, plistlib.InvalidFileException, ValueError):
-        return None
-    version = str(info.get("CFBundleShortVersionString") or "").strip()
+        return {}
+
+
+def bundle_version(app: Path) -> Optional[str]:
+    version = str(_info_plist(app).get("CFBundleShortVersionString") or "").strip()
     return version or None
 
 
-def current_version() -> str:
+def bundle_build(app: Optional[Path]) -> Optional[str]:
+    """CFBundleVersion of the bundle, when it says more than the version."""
+    if app is None:
+        return None
+    return str(_info_plist(app).get("CFBundleVersion") or "").strip() or None
+
+
+def _running() -> dict:
     app = bundle_path()
-    return (bundle_version(app) if app else None) or DEV_VERSION
+    return {
+        "version": (bundle_version(app) if app else None) or DEV_VERSION,
+        "build": bundle_build(app),
+        "bundle": str(app) if app else None,
+        "executable": str(Path(sys.executable).resolve()),
+        "frozen": bool(getattr(sys, "frozen", False)),
+    }
+
+
+# Captured once, when this process starts its copy of the module, and never
+# re-read. A self-update swaps the bundle's Contents while the old process may
+# keep serving requests (a failed pending-marker write leaves it alive), so
+# reading Info.plist again would report the new build from the old process and
+# hide the very failed update this exists to expose (issue #274).
+_RUNNING = _running()
+
+
+def current_version() -> str:
+    """The version this process started from. See `info`."""
+    return _RUNNING["version"]
+
+
+def info() -> dict:
+    """Which build of the agent is running, and from where (issue #274)."""
+    return dict(_RUNNING)
 
 
 def parse(version: str) -> Optional[tuple]:

@@ -159,7 +159,7 @@ def register(server, client: CloudClient, agent: AgentClient | None = None) -> N
     @server.tool()
     def tonight_accept(node_id: str = "", research_hours: float | None = None,
                        imaging_after: bool | None = None, note: str = "",
-                       date: str = "") -> dict:
+                       date: str = "", start_schedule: bool = True) -> dict:
         """Confirm tonight's run, optionally reshaping it.
 
         `date` (YYYY-MM-DD) accepts a future night instead of tonight; it
@@ -173,6 +173,12 @@ def register(server, client: CloudClient, agent: AgentClient | None = None) -> N
         takes over. Accepting is not required — the recommendation runs anyway
         if nobody answers by the deadline — but it takes effect immediately
         rather than at dusk.
+
+        `start_schedule=False` accepts without loading tonight's plan into
+        the local runner, for a member who wants the node cleared for their
+        own directed work first (issue #258). The node's own
+        `cloud.auto_run_plans` setting still decides whether a plan the cloud
+        delivers later starts by itself.
         """
         node_id = _resolve_node_id(node_id, agent)
         if not node_id:
@@ -202,7 +208,11 @@ def register(server, client: CloudClient, agent: AgentClient | None = None) -> N
         # After accept (or idempotent re-accept), refill the local runner from
         # the cloud plan so cancel → empty queue is recoverable without admin
         # (issue #67). Best-effort — cloud accept still stands if resync fails.
-        if agent is not None and isinstance(result, dict):
+        if not start_schedule and isinstance(result, dict):
+            result = dict(result)
+            result["local_resync"] = {"ok": True, "skipped": True,
+                                      "reason": "start_schedule is false"}
+        elif agent is not None and isinstance(result, dict):
             try:
                 resync = agent.post("/api/schedule/resync", timeout=60.0)
                 if isinstance(resync, dict):

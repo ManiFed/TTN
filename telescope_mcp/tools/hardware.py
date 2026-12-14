@@ -8,11 +8,39 @@ is a real instrument on the other end and it can be pointed at the sun.
 
 from __future__ import annotations
 
+import math
 import time
 
 from ..client import AgentClient
-from ..guard import require_confirmation, require_non_production, untrusted
+from ..guard import (GuardError, require_confirmation, require_non_production,
+                     untrusted)
 from ..redact import redact
+
+
+def _read_last_exposure(agent: AgentClient) -> dict | None:
+    """camera.last_exposure from node status, or None if the read failed."""
+    try:
+        status = agent.get("/api/status") or {}
+    except Exception:
+        return None
+    if not isinstance(status, dict):
+        return None
+    return (status.get("camera") or {}).get("last_exposure") or {}
+
+
+def _pending_exposure(req: str, last: dict) -> dict:
+    """What node_expose returns for an exposure that has not finished."""
+    phase = last.get("phase") or "unknown"
+    out = {
+        "request_id": req, "done": False, "fits_written": None,
+        "phase": phase, "elapsed_s": last.get("elapsed_s"),
+        "frame": last.get("frame"), "count": last.get("count"),
+        "error": (f"not finished yet (step: {phase}); call "
+                  f"node_exposure_result('{req}') to collect it"),
+    }
+    if last.get("retry_reason"):
+        out["retry_reason"] = last["retry_reason"]
+    return out
 
 
 def register(server, agent: AgentClient) -> None:
@@ -40,6 +68,9 @@ def register(server, agent: AgentClient) -> None:
 
         Telescope and camera connection, safety state and reason, whether
         photometry is running, queued frame count, and commissioning progress.
+        Also the running agent's version, build, app bundle, executable path
+        and data directory, so you can tell which build is live after an
+        update. Compare version with latest_version.
         """
         return agent.get("/api/status")
 
@@ -184,8 +215,46 @@ def register(server, agent: AgentClient) -> None:
 
     @server.tool()
     def node_aavso() -> dict:
-        """AAVSO export status on this node."""
+        """AAVSO export status on this node.
+
+        Read-only: dry_run, observer code and credential readiness, and the last
+        submission. Submitting is automatic after photometry; to retry or
+        preview one use node_aavso_submit.
+        """
         return agent.get("/api/aavso")
+
+    @server.tool()
+    def node_aavso_submit(target_name: str = "", bjd: float = 0.0,
+                          dry_run: bool = True, confirm: bool = False) -> dict:
+        """Submit a measured photometry point to AAVSO, or preview exactly what
+        would be sent.
+
+        NodeAgent normally submits by itself after each successful photometry
+        result; use this to retry after a failure, after fixing config.yaml, or
+        to check the file and observer code first. It only sends measurements
+        from this NodeAgent session (see node_photometry history); the newest
+        one matching target_name (substring) and bjd is used, or the newest
+        overall when both are empty.
+
+        dry_run defaults to true: the AAVSO Extended-format file is saved
+        locally and nothing is posted. The response carries observer_code --
+        check it is the right one before a real send. A real submission needs
+        dry_run=false AND confirm=true (only after the owner has agreed), and
+        still obeys config.yaml: it is refused while aavso.dry_run is true,
+        without an observer code or credentials, when the cloud owns
+        submission, for quality=poor unless aavso.submit_poor_quality is on,
+        and for a target already accepted inside aavso.min_submit_interval_hours.
+        Check node_aavso first.
+        """
+        body: dict = {"dry_run": bool(dry_run), "confirm": bool(confirm)}
+        if (target_name or "").strip():
+            body["target_name"] = target_name.strip()
+        if bjd:
+            body["bjd"] = float(bjd)
+        if not dry_run:
+            require_non_production("submit an observation to AAVSO")
+            require_confirmation(confirm, "submit an observation to AAVSO")
+        return agent.post("/api/aavso/submit", body, timeout=120.0)
 
     @server.tool()
     def node_config() -> dict:
@@ -367,6 +436,41 @@ def register(server, agent: AgentClient) -> None:
         return agent.post("/api/slew", {"ra": ra_hours, "dec": dec_deg}, timeout=120.0)
 
     @server.tool()
+    def node_mount_sync(ra_hours: float, dec_deg: float,
+                        confirm: bool = False) -> dict:
+        """Sync the mount to a solved sky position (Alpaca SyncToCoordinates).
+
+        Use when a plate solve shows the mount's reported RA/Dec is off from
+        where the telescope really points (issue #297): pass the SOLVED
+        position of the frame centre. It does not move the mount; it tells it
+        "you are pointed here", so later slews land correctly.
+
+        Units: ra_hours is RIGHT ASCENSION IN HOURS, 0 <= ra < 24 (same as
+        node_slew). A solve reported in degrees must be divided by 15 first
+        (RA 37.151 deg = 2.4767 h). dec_deg is degrees, -90..90.
+
+        Requires confirm=true. Refused while a science capture runs, after a
+        stand-down, while the mount slews, when the system is unsafe or the
+        position is below the horizon, and when the requested position is more
+        than 15 degrees from the mount's current readback (a wrong solve or the
+        wrong RA unit). Returns the mount position before and after.
+        """
+        require_non_production("sync the telescope mount")
+        require_confirmation(confirm, "sync the telescope mount to new coordinates")
+        for name, value in (("ra_hours", ra_hours), ("dec_deg", dec_deg)):
+            if isinstance(value, bool) or not math.isfinite(float(value)):
+                raise GuardError(f"{name} must be a finite number")
+        if not (0.0 <= ra_hours < 24.0):
+            raise GuardError(
+                "ra_hours must be in hours, 0 <= ra < 24. If this came from a "
+                "plate solve in degrees, divide by 15.")
+        if not (-90.0 <= dec_deg <= 90.0):
+            raise GuardError("dec_deg must be in degrees, -90 to 90")
+        return agent.post("/api/telescope/sync",
+                          {"ra": float(ra_hours), "dec": float(dec_deg),
+                           "confirm": True}, timeout=60.0)
+
+    @server.tool()
     def node_nudge(direction: str, arcsec: float = 60.0) -> dict:
         """Nudge the telescope a small amount. Direction: north|south|east|west."""
         require_non_production("nudge the telescope")
@@ -385,11 +489,16 @@ def register(server, agent: AgentClient) -> None:
         Optional ``target_name`` / ``auid`` writes a real OBJECT (not
         ``Manual RA …``) so photometry/VSP can resolve comparison stars (#89).
 
-        For up to 60 s of total exposure this waits and returns ``fits_written``
-        (the saved paths) and ``error``. Longer runs return at once: read
-        ``node_status`` → ``camera.last_exposure`` later. Either way check
-        ``node_status`` → ``camera.blank_frame``: if set, no light is reaching
-        the sensor (cap, arm, dew, filter, cloud), so stop and tell the owner.
+        For up to 60 s of total exposure this waits for the FITS (allowing for
+        readout and download, not just the exposure time) and returns
+        ``fits_written`` (the saved paths) and ``error``. Longer runs, or a
+        wait that runs out, return ``request_id`` with ``done: false`` and the
+        step the node is on (``phase``: waiting_for_mount,
+        waiting_for_camera, exposing, downloading, retrying,
+        reconnecting_camera); call ``node_exposure_result(request_id)`` to
+        collect the result. Either way check ``node_status`` →
+        ``camera.blank_frame``: if set, no light is reaching the sensor (cap,
+        arm, dew, filter, cloud), so stop and tell the owner.
         """
         require_non_production("expose the camera")
         body: dict = {"seconds": seconds, "count": int(count)}
@@ -403,19 +512,63 @@ def register(server, agent: AgentClient) -> None:
                              timeout=max(60.0, seconds * count + 30.0))
         req = started.get("request_id") if isinstance(started, dict) else None
         if not req or seconds * count > 60:
+            if req:
+                return {**started, "done": False,
+                        "next": f"node_exposure_result('{req}')"}
             return started
-        deadline = time.monotonic() + seconds * count + 60
+        # Issue #272: the wait used to be exposure time + 60 s, so a frame
+        # whose readout or download ran long came back as "still not
+        # finished" with no way to find it. Allow each frame its readout
+        # timeout too, and keep polling through a slow status read.
+        try:
+            readout = float(started.get("readout_timeout") or 45.0)
+        except (TypeError, ValueError):
+            readout = 45.0
+        deadline = time.monotonic() + (seconds + readout) * max(1, int(count)) + 60
+        last: dict = {}
         while time.monotonic() < deadline:
             time.sleep(1.0)
-            last = ((agent.get("/api/status") or {}).get("camera") or {}
-                    ).get("last_exposure") or {}
-            if last.get("request_id") != req:
+            seen = _read_last_exposure(agent)
+            if seen is None:
+                continue  # status read failed or timed out; try again
+            if seen.get("request_id") != req:
+                if last:
+                    break  # a newer exposure replaced this one
                 continue
+            last = seen
             if last.get("done"):
-                return {**started, "fits_written": last.get("fits_written"),
-                        "error": last.get("error")}
-        return {**started, "fits_written": None,
-                "error": "still not finished: check camera.last_exposure later"}
+                return {**started, "done": True,
+                        "fits_written": last.get("fits_written"),
+                        "error": last.get("error"),
+                        "elapsed_s": last.get("elapsed_s")}
+        return {**started, **_pending_exposure(req, last)}
+
+    @server.tool()
+    def node_exposure_result(request_id: str) -> dict:
+        """The result of a node_expose that returned before its FITS was saved.
+
+        Returns ``done``, ``fits_written`` and ``error`` once the node has
+        finished; until then ``done: false`` with the step it is on
+        (``phase``) and how long it has been at it. Read-only.
+        """
+        req = (request_id or "").strip()
+        seen = _read_last_exposure(agent)
+        if seen is None:
+            return {"ok": False, "request_id": req, "done": None,
+                    "error": "could not read the node's status; try again"}
+        if seen.get("request_id") != req:
+            return {"ok": False, "request_id": req, "done": None,
+                    "error": ("the node's last exposure is "
+                              f"{seen.get('request_id') or 'none'}, not {req}: "
+                              "a later exposure replaced it. Look for its FITS "
+                              "with node_fits_list (its file name contains "
+                              "the request id)")}
+        if seen.get("done"):
+            return {"ok": True, "request_id": req, "done": True,
+                    "fits_written": seen.get("fits_written"),
+                    "error": seen.get("error"),
+                    "elapsed_s": seen.get("elapsed_s")}
+        return {"ok": True, **_pending_exposure(req, seen)}
 
     @server.tool()
     def node_abort_exposure() -> dict:
@@ -471,8 +624,32 @@ def register(server, agent: AgentClient) -> None:
 
     @server.tool()
     def node_autofocus_cancel() -> dict:
-        """Cancel the autofocus run."""
+        """Cancel the autofocus run.
+
+        The sweep moves the focuser back to where it started; check
+        node_autofocus_status (focuser_restored, start_position) or
+        node_focuser_status, and use node_focuser_move(restore=True) if it
+        did not get back.
+        """
         return agent.delete("/api/focus/auto")
+
+    @server.tool()
+    def node_focuser_status() -> dict:
+        """Current focuser position, and where the last autofocus started."""
+        return agent.get("/api/focus/position")
+
+    @server.tool()
+    def node_focuser_move(position: int | None = None,
+                          restore: bool = False) -> dict:
+        """Move the focuser to an absolute step position.
+
+        restore=True returns it to where the last autofocus run started -- the
+        known-good focus to go back to after a cancelled or failed sweep.
+        Refused while autofocus, a schedule or a science exposure is running.
+        """
+        require_non_production("move the focuser")
+        body: dict = {"restore": True} if restore else {"position": position}
+        return agent.post("/api/focus/move", body, timeout=90.0)
 
     @server.tool()
     def node_center_start(ra_hours: float, dec_deg: float) -> dict:
@@ -483,12 +660,27 @@ def register(server, agent: AgentClient) -> None:
 
     @server.tool()
     def node_center_status() -> dict:
-        """Progress of the centring run."""
+        """Progress of the centring run.
+
+        Angles carry their unit in the key name: ``*_ra_deg`` and ``*_dec_deg``
+        are degrees, ``*_ra_hours`` are hours, ``slew_ra_hours`` /
+        ``slew_dec_deg`` are the exact command sent to the mount, and
+        ``error_arcmin`` is arcminutes (issue #265). ``state`` is one of
+        idle, running, cancelling or done, and ``phase`` says what the run is
+        doing (starting, slewing, exposing, solving).
+        """
         return agent.get("/api/center/status")
 
     @server.tool()
     def node_center_cancel() -> dict:
-        """Cancel the centring run."""
+        """Cancel the centring run, abort its slew and its retry frame.
+
+        ``stopped: true`` means the run has ended and the mount itself
+        reported it is no longer slewing. ``stopped: false`` means the run is
+        still unwinding, or it ended but the mount did not confirm it stopped
+        (``mount_stopped`` false: AbortSlew failed or it still slews; null:
+        the mount cannot say). Check the mount before moving it.
+        """
         return agent.delete("/api/center/run")
 
     @server.tool()
@@ -534,10 +726,39 @@ def register(server, agent: AgentClient) -> None:
 
     @server.tool()
     def node_schedule_status() -> dict:
-        """Progress through tonight's schedule."""
+        """Progress through tonight's schedule.
+
+        ``abort_latched`` is true while an abort holds unattended plans and
+        interrupts; ``interrupts_queued`` counts interrupts waiting to run.
+        """
         return agent.get("/api/schedule/status")
 
     @server.tool()
+    def node_rearm(reason: str = "") -> dict:
+        """Clear this node's stand-down latch for directed work.
+
+        Use when a slew is refused with "Stood down" and the refusal says what
+        armed it. This starts no schedule and does not accept tonight: cloud
+        plans still wait for tonight to be accepted, and the node's
+        ``cloud.auto_run_plans`` setting is left as it is. Needs no cloud
+        sign-in. Stand down again with stand_down if needed.
+        """
+        require_non_production("re-arm the node after a stand-down")
+        body: dict = {"reason": (reason or "re-armed from MCP for directed work")[:200]}
+        return agent.post("/api/standdown/rearm", body)
+
+    @server.tool()
+    def node_standdown_status() -> dict:
+        """Whether the node is stood down, by what, and whether tonight is observing."""
+        return agent.get("/api/standdown")
+
+    @server.tool()
     def node_schedule_abort() -> dict:
-        """Abort the running schedule. Always allowed — this stops activity."""
+        """Abort the running schedule. Always allowed — this stops activity.
+
+        The abort holds: cloud plans and cloud interrupts will not start again
+        until node_schedule_run or node_schedule_resync, a re-arm after a
+        stand-down, a fresh tonight accept, or local noon. Queued interrupts
+        are dropped. node_schedule_status shows ``abort_latched``.
+        """
         return agent.delete("/api/schedule/abort")

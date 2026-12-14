@@ -23,6 +23,21 @@ def _free_control_lock():
 
 
 @pytest.fixture(autouse=True)
+def _clear_schedule_abort_latch():
+    """Start every test with no schedule abort held (issue #259).
+
+    ``/api/schedule/abort`` holds cloud plans and interrupts until the next
+    local noon; left set, it would make later tests' plans look refused.
+    Only touches the module if a test already imported it.
+    """
+    dash = sys.modules.get("src.dashboard")
+    clear = getattr(dash, "_clear_sched_abort_latch", None) if dash is not None else None
+    if clear is not None:
+        clear("test reset")
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _stop_leftover_poller():
     """Stop the NodeAgent's background device poller when a test leaves it running.
 
@@ -42,3 +57,19 @@ def _stop_leftover_poller():
         dash._poller_stop.set()
         # A hung device call can take its full HTTP timeout, as in _start_poller.
         thread.join(timeout=15)
+
+
+@pytest.fixture(autouse=True)
+def _clear_lost_links():
+    """Start every test with no device marked unreachable.
+
+    ``_link_lost`` is process-global and a live stack or schedule now waits
+    for a lost link (issue #266), so a device marked lost by an earlier
+    test's poller would make a later stack sit for minutes. Only touches the
+    module if a test already imported it.
+    """
+    dash = sys.modules.get("src.dashboard")
+    if dash is not None and hasattr(dash, "_link_lost"):
+        dash._link_lost.clear()
+        getattr(dash, "_link_lost_since", {}).clear()
+    yield

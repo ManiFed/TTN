@@ -18,6 +18,7 @@ All sky coordinates are handled in **degrees** internally; the telescope slew
 callback receives RA in **hours** (the ALPACA convention) and Dec in degrees.
 """
 
+import inspect
 import json
 import logging
 import math
@@ -29,6 +30,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from .client import AlpacaError
+from .telescope import SlewCancelled, is_equipment_moving_error
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +49,15 @@ class BlankFrameError(CenteringError):
 
 class CenteringCancelled(Exception):
     """Raised when auto-centering is aborted via its cancel_check callback."""
+
+
+class SlewNotStarted(CenteringError):
+    """Raised when centering commands a slew and the mount never starts moving.
+
+    Issue #265: a centering run logged its commanded coordinates and
+    ``Mount never reported Slewing=True``, but the run carried on and looked
+    like it had slewed. The run now fails with the exact command it sent.
+    """
 
 
 def resolve_solver_path(solver: str, configured_path: str) -> str:
@@ -101,6 +112,8 @@ class CenterIteration:
     error_arcmin: Optional[float]  # angular separation from target
     solve_error: Optional[str] = None  # reason the solve failed, e.g. ASTAP's
                                         # own "No solution found!" (issue #79)
+    slew_ra_hours: Optional[float] = None  # exactly what was sent to the mount
+    slew_dec_deg: Optional[float] = None   # (ALPACA takes RA in hours)
 
 
 @dataclass
@@ -116,20 +129,29 @@ class CenterResult:
     def as_dict(self) -> dict:
         def _r(v, n=5):
             return round(v, n) if v is not None else None
+        # Every angle carries its unit in the key name (issue #265: a bare
+        # "commanded_ra": 34.45 could be hours or degrees, and an operator
+        # could not tell whether centering commanded the wrong one).
         return {
             "success": self.success,
-            "target_ra": _r(self.target_ra),
-            "target_dec": _r(self.target_dec),
-            "final_ra": _r(self.final_ra),
-            "final_dec": _r(self.final_dec),
+            "target_ra_deg": _r(self.target_ra),
+            "target_dec_deg": _r(self.target_dec),
+            "target_ra_hours": _r(self.target_ra / 15.0),
+            "final_ra_deg": _r(self.final_ra),
+            "final_dec_deg": _r(self.final_dec),
+            "final_ra_hours": _r(None if self.final_ra is None else self.final_ra / 15.0),
             "error_arcmin": _r(self.error_arcmin, 3),
             "iterations": [
                 {
                     "iteration": it.iteration,
-                    "commanded_ra": _r(it.commanded_ra),
-                    "commanded_dec": _r(it.commanded_dec),
-                    "solved_ra": _r(it.solved_ra),
-                    "solved_dec": _r(it.solved_dec),
+                    "commanded_ra_deg": _r(it.commanded_ra),
+                    "commanded_dec_deg": _r(it.commanded_dec),
+                    "slew_ra_hours": _r(it.slew_ra_hours),
+                    "slew_dec_deg": _r(it.slew_dec_deg),
+                    "solved_ra_deg": _r(it.solved_ra),
+                    "solved_dec_deg": _r(it.solved_dec),
+                    "solved_ra_hours": _r(
+                        None if it.solved_ra is None else it.solved_ra / 15.0),
                     "error_arcmin": _r(it.error_arcmin, 3),
                     "solve_error": it.solve_error,
                 }
@@ -181,8 +203,16 @@ def center_on_target(
     target_ra / target_dec     – desired frame centre, in **degrees**.
     tolerance_arcmin           – stop once the centre is within this of target.
     max_iterations             – give up after this many solve attempts.
-    max_correction_deg         – clamp per-step correction (guards against a wild
-                                 mis-solve flinging the mount away).
+    max_correction_deg         – per-step correction clamp for solved misses up
+                                 to this size (guards a near-target refinement
+                                 against a small mis-solve). A solved miss
+                                 LARGER than this is corrected in full in one
+                                 step, without sync (issue #263: a constant
+                                 ~9-19 deg pointing-model error must be
+                                 recoverable on the default no-sync device
+                                 path). Exposure: a wild mis-solve above this
+                                 size can command a large slew; each such slew
+                                 is plate-solved again before success.
     cancel_check()             – polled each iteration; True raises CenteringCancelled.
     progress_cb(iteration)     – called after each iteration with a CenterIteration.
     sync_fn(ra_hours, dec_deg) – optional mount sync. Used once, when the solved
@@ -205,9 +235,7 @@ def center_on_target(
     last_error: Optional[float] = None
     last_solve_error: Optional[str] = None
     synced = False
-    # Set when the mount refused the sync: the big solved miss is then real
-    # and is corrected in full rather than in clamped steps (issue #148).
-    sync_refused = False
+    sync_refused = False  # a refused sync keeps later steps unclamped
     # Secant (Broyden) model of where the mount really points near the
     # target, solved ~= prev_solved + jac @ (commanded - prev_commanded).
     # It starts as "a constant offset" (identity) and learns how the error
@@ -222,10 +250,17 @@ def center_on_target(
 
     for i in range(1, max_iterations + 1):
         _check_cancel()
-        logger.info("Centering iteration %d/%d — slewing to RA=%.5f° Dec=%.5f°",
-                    i, max_iterations, commanded_ra, commanded_dec)
+        # Log the command actually sent, with units (issue #265).  RA is
+        # converted to hours here because that is what ALPACA takes.
+        slew_ra_hours, slew_dec_deg = commanded_ra / 15.0, commanded_dec
+        logger.info(
+            "Centering iteration %d/%d — commanded RA=%.5f° Dec=%.5f°; "
+            "slew command RA=%.5f h Dec=%.5f°",
+            i, max_iterations, commanded_ra, commanded_dec,
+            slew_ra_hours, slew_dec_deg,
+        )
         try:
-            slew_fn(commanded_ra / 15.0, commanded_dec)  # RA deg → hours for ALPACA
+            slew_fn(slew_ra_hours, slew_dec_deg)  # RA deg → hours for ALPACA
         except Exception as exc:
             if _is_empty_or_non_json_error(exc):
                 raise _centering_json_error("Slew", exc) from exc
@@ -281,7 +316,9 @@ def center_on_target(
             detail = f" ({last_solve_error})" if last_solve_error else ""
             logger.warning("Centering iteration %d: plate solve failed%s", i, detail)
             it = CenterIteration(i, commanded_ra, commanded_dec, None, None, None,
-                                 solve_error=last_solve_error)
+                                 solve_error=last_solve_error,
+                                 slew_ra_hours=slew_ra_hours,
+                                 slew_dec_deg=slew_dec_deg)
             iterations.append(it)
             if progress_cb:
                 _safe_progress(progress_cb, it)
@@ -292,7 +329,9 @@ def center_on_target(
         last_solved = (solved_ra, solved_dec)
         error = angular_separation_arcmin(target_ra, target_dec, solved_ra, solved_dec)
         last_error = error
-        it = CenterIteration(i, commanded_ra, commanded_dec, solved_ra, solved_dec, error)
+        it = CenterIteration(i, commanded_ra, commanded_dec, solved_ra, solved_dec, error,
+                             slew_ra_hours=slew_ra_hours,
+                             slew_dec_deg=slew_dec_deg)
         iterations.append(it)
         if progress_cb:
             _safe_progress(progress_cb, it)
@@ -312,7 +351,15 @@ def center_on_target(
         if sync_fn is not None and not synced and error > max_correction_deg * 60.0:
             synced = True
             try:
+                logger.warning(
+                    "Mount sync requested after a %.2f° plate-solve pointing error — "
+                    "syncing mount coordinates to RA=%.5f° Dec=%.5f°",
+                    error / 60.0, solved_ra, solved_dec)
                 sync_fn(solved_ra / 15.0, solved_dec)
+                logger.warning(
+                    "Mount sync command completed for RA=%.5f° Dec=%.5f°; "
+                    "the next plate solve will verify the resulting pointing",
+                    solved_ra, solved_dec)
                 commanded_ra, commanded_dec = target_ra, target_dec
                 # The mount's model just changed, so what it did before the
                 # sync says nothing about what it does now.
@@ -340,8 +387,14 @@ def center_on_target(
             jac = [[1.0, 0.0], [0.0, 1.0]]    # a bad solve taught it nonsense
         else:
             d_ra, d_dec = step
-        if not sync_refused:
-            d_ra = _clamp(d_ra, -max_correction_deg, max_correction_deg)
+        if not sync_refused and error <= max_correction_deg * 60.0:
+            # The clamp bounds the step's size ON THE SKY. An RA step in raw
+            # degrees spans only cos(dec) of that on the sky, so near the pole
+            # a legitimate small correction can exceed max_correction_deg in
+            # RA; scale the RA limit so it does not stall convergence.
+            cos_dec = max(math.cos(math.radians(solved_dec)), 1e-3)
+            ra_limit = min(180.0, max_correction_deg / cos_dec)
+            d_ra = _clamp(d_ra, -ra_limit, ra_limit)
             d_dec = _clamp(d_dec, -max_correction_deg, max_correction_deg)
         commanded_ra = (commanded_ra + d_ra) % 360.0
         commanded_dec = _clamp(commanded_dec + d_dec, -90.0, 90.0)
@@ -442,6 +495,7 @@ def solve_image_array(
     pixel_scale: Optional[float] = None,
     *,
     astap_path: Optional[str] = None,
+    bayer: bool = False,
 ) -> Optional[tuple]:
     """
     Plate-solve an ALPACA image array and return its frame-centre (ra_deg, dec_deg).
@@ -453,6 +507,8 @@ def solve_image_array(
                     (issue #51 / unexpected keyword argument astap_path)
     search_radius – search radius in degrees
     pixel_scale   – arcsec/px hint (speeds up astrometry.net solve)
+    bayer         – the image is a raw colour mosaic; tag it BAYERPAT so the
+                    ASTAP path solves its luminance, not the checkerboard (#262)
     """
     global _LAST_SOLVE_ERROR
     _LAST_SOLVE_ERROR = None
@@ -482,7 +538,10 @@ def solve_image_array(
     try:
         fd, tmp_path = tempfile.mkstemp(suffix=".fits", prefix="bs_solve_")
         os.close(fd)
-        fits.PrimaryHDU(data=data).writeto(tmp_path, overwrite=True)
+        hdu = fits.PrimaryHDU(data=data)
+        if bayer:
+            hdu.header["BAYERPAT"] = "CFA"
+        hdu.writeto(tmp_path, overwrite=True)
 
         if solver == "astrometry":
             ok = _run_astrometry_net(tmp_path, ra_deg, dec_deg,
@@ -534,6 +593,55 @@ def solve_image_array(
                 pass
 
 
+# How long centering waits for a moving mount to stop before its goto.
+MOUNT_STILL_TIMEOUT_S = 180.0
+
+
+def _accepts_kwarg(device, method: str, kwarg: str) -> bool:
+    """True when device.method takes *kwarg* (looks through lock proxies)."""
+    target = getattr(device, "_target", device)
+    fn = getattr(target, method, None)
+    if fn is None:
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return kwarg in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _wait_mount_still(telescope, cancel_check=None,
+                      timeout: float = MOUNT_STILL_TIMEOUT_S,
+                      poll_interval: float = 1.0) -> None:
+    """Block until the mount reports Slewing=False (issue #264).
+
+    Cancellable. A mount that keeps moving past *timeout* ends the run with a
+    clear reason instead of a goto the driver would refuse anyway. A driver
+    that cannot report Slewing is not waited on.
+    """
+    deadline = time.monotonic() + timeout
+    logged = False
+    while True:
+        if cancel_check is not None and cancel_check():
+            raise CenteringCancelled("Auto-centering cancelled")
+        try:
+            moving = telescope.is_slewing() is True
+        except Exception as exc:  # noqa: BLE001 - unknown state: don't block
+            logger.debug("Could not read Slewing before centering goto: %s", exc)
+            return
+        if not moving:
+            return
+        if time.monotonic() >= deadline:
+            raise CenteringError(
+                f"Auto-centering stopped: the mount was still moving after "
+                f"{timeout:.0f}s, so its goto could not be sent.")
+        if not logged:
+            logger.info("Mount is still moving — waiting before the centering goto")
+            logged = True
+        time.sleep(poll_interval)
+
+
 def center_on_target_device(
     telescope,
     camera,
@@ -553,6 +661,7 @@ def center_on_target_device(
     cancel_check: Optional[Callable[[], bool]] = None,
     progress_cb: Optional[Callable[[CenterIteration], None]] = None,
     astap_path: Optional[str] = None,
+    sync_on_large_error: bool = False,
 ) -> CenterResult:
     """
     Run the auto-centering loop against live ALPACA Telescope + Camera wrappers.
@@ -567,8 +676,62 @@ def center_on_target_device(
         solver_path = astap_path
     solver_path = resolve_solver_path(solver, solver_path)
 
+    slew_kw = ({"cancel_check": cancel_check}
+               if cancel_check is not None
+               and _accepts_kwarg(telescope, "slew_to_coordinates", "cancel_check")
+               else {})
+
+    def _goto(ra_hours: float, dec_deg: float):
+        # Issue #264: a run started while the mount was still moving failed at
+        # once with Seestar 1279 equipment_is_moving. Wait for the mount to
+        # stop first, and if the driver still says it is moving, wait and
+        # send the goto once more.
+        _wait_mount_still(telescope, cancel_check)
+        try:
+            return telescope.slew_to_coordinates(ra_hours, dec_deg, **slew_kw)
+        except Exception as exc:
+            if isinstance(exc, SlewCancelled):
+                raise CenteringCancelled("Auto-centering cancelled during slew") from exc
+            if not is_equipment_moving_error(exc):
+                raise
+            logger.warning("Goto refused while the mount is moving (%s) — "
+                           "waiting for it to stop and sending it once more", exc)
+        _wait_mount_still(telescope, cancel_check)
+        try:
+            return telescope.slew_to_coordinates(ra_hours, dec_deg, **slew_kw)
+        except SlewCancelled as exc:
+            raise CenteringCancelled("Auto-centering cancelled during slew") from exc
+
     def slew_fn(ra_hours: float, dec_deg: float) -> None:
-        telescope.slew_to_coordinates(ra_hours, dec_deg)
+        # Issue #265: slew_to_coordinates returns False when the mount never
+        # reported Slewing=True and did not move. End the run with the exact
+        # command instead of exposing a frame the mount never went to.
+        started = _goto(ra_hours, dec_deg)
+        quiet_error = None
+        if started is False:
+            # Read this slew's own endpoint now rather than a value shared
+            # across slews, so another move cannot decide this one.
+            try:
+                quiet_error = angular_separation_arcmin(
+                    float(telescope.ra()) * 15.0, float(telescope.dec()),
+                    ra_hours * 15.0, dec_deg)
+            except Exception:
+                quiet_error = None
+        if (started is False and isinstance(quiet_error, (int, float))
+                and quiet_error <= tolerance_arcmin):
+            # Already inside the centering tolerance by the mount's own
+            # reading: the next plate solve verifies the actual field.
+            logger.info(
+                "Slew made no visible adjustment; mount reports %.2f' from the "
+                "command (tolerance %.2f') -- verifying by plate solve",
+                quiet_error, tolerance_arcmin)
+            started = True
+        if started is False:
+            raise SlewNotStarted(
+                f"Slew did not start: commanded RA={ra_hours:.5f} h "
+                f"({ra_hours * 15.0:.5f}°) Dec={dec_deg:.5f}°, but the mount "
+                f"never reported Slewing=True and did not move."
+            )
 
     def capture_fn():
         # A manual exposure leaves its binning on the camera; the -fov hint
@@ -588,10 +751,21 @@ def center_on_target_device(
             raise BlankFrameError(blank)
         return image
 
+    try:
+        from src.telescope_specs import is_bayer_camera
+        bayer = bool(is_bayer_camera(camera))
+    except Exception as exc:
+        logger.debug("Could not read camera sensor type: %s", exc)
+        bayer = False
+    # Only pass the flag when set, so a solve_image_array from an older build
+    # (or a test double) without the keyword keeps working.
+    bayer_kw = {"bayer": True} if bayer else {}
+
     def solve_fn(image, ra_deg, dec_deg):
         solved = solve_image_array(image, ra_deg, dec_deg,
                                    solver=solver, solver_path=solver_path,
-                                   search_radius=search_radius, pixel_scale=pixel_scale)
+                                   search_radius=search_radius, pixel_scale=pixel_scale,
+                                   **bayer_kw)
         # The hint is useless when the mount is far off: search wider (issue
         # #148). A timeout is not retried -- a wider search is only slower.
         if (solved is None and fallback_search_radius > search_radius
@@ -602,7 +776,7 @@ def center_on_target_device(
             solved = solve_image_array(image, ra_deg, dec_deg,
                                        solver=solver, solver_path=solver_path,
                                        search_radius=fallback_search_radius,
-                                       pixel_scale=pixel_scale)
+                                       pixel_scale=pixel_scale, **bayer_kw)
         return solved
 
     return center_on_target(
@@ -612,5 +786,8 @@ def center_on_target_device(
         settle_s=settle_s,
         cancel_check=cancel_check,
         progress_cb=progress_cb,
-        sync_fn=getattr(telescope, "sync_to_coordinates", None),
+        # Sync changes the mount's coordinate frame. Require explicit opt-in
+        # in centering config; offset correction is the safe default.
+        sync_fn=(getattr(telescope, "sync_to_coordinates", None)
+                 if sync_on_large_error else None),
     )

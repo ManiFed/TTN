@@ -7,10 +7,10 @@ the check methods the monitor thread runs, with a programmable telescope.
 
 import time
 import unittest
-from datetime import datetime, timezone
 from unittest.mock import patch
 
-from alpaca.safety_manager import SafetyManager, sun_is_rising
+from alpaca import safety_manager
+from alpaca.safety_manager import SafetyManager
 
 
 class FakeTelescope:
@@ -21,11 +21,11 @@ class FakeTelescope:
         self.reconnectable = False
         self.park_calls = 0
         self.park_raises = False
-        # Mirrors Telescope.park(): "parked", or "tracking_stopped" when the
-        # driver has no Park (Seestar).
-        self.park_result = "parked"
         # Mirrors ALPACA Connected: HTTP can succeed while Value=false.
         self.device_connected = True
+        # Mirrors ALPACA AtPark / Telescope.park() results (#203).
+        self.at_park = False
+        self.park_result = "parked"
         self._c = self  # SafetyManager pings via tel._c.ping()
 
     # AlpacaClient surface
@@ -43,11 +43,20 @@ class FakeTelescope:
     def disconnect(self):
         self.device_connected = False
 
+    def is_parked(self):
+        if not self.reachable or not self.device_connected:
+            raise ConnectionError("telescope unreachable")
+        return self.at_park
+
     def park(self):
         if self.park_raises:
             raise RuntimeError("park command failed")
         self.park_calls += 1
-        return self.park_result
+        if self.park_result == "tracking_stopped":
+            self.at_park = False
+            return "tracking_stopped"
+        self.at_park = True
+        return "parked"
 
 
 def _mgr(tel, **safety_over) -> SafetyManager:
@@ -104,44 +113,39 @@ class DisconnectParkTest(unittest.TestCase):
         tel.park_raises = True
         mgr = _mgr(tel)
         mgr.emergency_park("test failure")
-        status = mgr.status()
-        self.assertFalse(status["safe"])
-        self.assertTrue(status["park_attempted"])   # latched: no retry storm
-        self.assertFalse(status["parked"])           # but the mount never parked
-        self.assertEqual(status["park_state"], "failed")
+        self.assertFalse(mgr.is_safe())          # latch held even though park raised
+        self.assertEqual(mgr.status()["reason"], "test failure")
+        self.assertFalse(mgr.status()["parked"])  # but never claim a parked mount
 
-    def test_parked_false_when_driver_only_stopped_tracking(self):
-        """#273: a Seestar cannot Park, so safety must not claim it did."""
+    def test_tracking_only_park_does_not_claim_parked(self):
+        """A Seestar has no Park; stopping tracking is not a parked mount (#273)."""
         tel = FakeTelescope()
         tel.park_result = "tracking_stopped"
         mgr = _mgr(tel)
         mgr.emergency_park("twilight (evening) — sun -4.2° > threshold -6.0° (civil)")
-        status = mgr.status()
-        self.assertFalse(status["safe"])
-        self.assertFalse(status["parked"])           # agrees with the mount
-        self.assertTrue(status["park_attempted"])
-        self.assertEqual(status["park_state"], "tracking_stopped")
+        self.assertFalse(mgr.is_safe())
+        self.assertFalse(mgr.status()["parked"])
+        self.assertFalse(tel.at_park)
 
-    def test_parked_true_when_mount_really_parks(self):
+    def test_parked_state_follows_mount_after_unpark(self):
         tel = FakeTelescope()
         mgr = _mgr(tel)
-        mgr.emergency_park("twilight (evening)")
-        status = mgr.status()
-        self.assertTrue(status["parked"])
-        self.assertEqual(status["park_state"], "parked")
+        mgr.emergency_park("high wind")
+        self.assertTrue(mgr.status()["parked"])
+        # Someone unparks the mount by hand; the next live heartbeat must agree.
+        tel.at_park = False
+        tel.device_connected = True
+        mgr._run_connection_check()
+        # The atpark refresh is asynchronous; wait for it to finish.
+        for _ in range(200):
+            with mgr._lock:
+                done = mgr._park_refresh_pending is None
+            if done and not mgr.status()["parked"]:
+                break
+            time.sleep(0.01)
+        self.assertFalse(mgr.status()["parked"])
+        self.assertFalse(mgr.is_safe())  # non-unreachable latch is still held
 
-    def test_failed_park_can_be_retried_after_dusk_clear(self):
-        tel = FakeTelescope()
-        tel.park_result = "tracking_stopped"
-        mgr = _mgr(tel)
-        mgr.emergency_park("twilight (evening)")
-        with patch("alpaca.safety_manager._solar_elevation", return_value=-25.0):
-            mgr._run_dawn_clear()
-        self.assertTrue(mgr.is_safe())
-        # A new stop on the next evening must park again, not be swallowed by
-        # the previous attempt latch.
-        mgr.emergency_park("twilight (evening)")
-        self.assertEqual(tel.park_calls, 2)
     def test_emergency_park_is_idempotent(self):
         tel = FakeTelescope()
         mgr = _mgr(tel)
@@ -174,6 +178,7 @@ class DisconnectParkTest(unittest.TestCase):
         # emergency_park disconnects; restore Connected=true to model a live
         # device that already reports connected without needing reconnect.
         tel.device_connected = True
+        tel.at_park = False  # the live mount is not parked
 
         mgr._run_connection_check()
 
@@ -212,38 +217,34 @@ class DisconnectParkTest(unittest.TestCase):
         self.assertTrue(tel.device_connected)
         self.assertEqual(status["reason"], "")
 
-    def test_stop_after_heartbeat_recovery_parks_again(self):
-        """Review #279: recovery must rearm the park latch for the next stop."""
+    def test_stop_after_live_heartbeat_recovery_parks_again(self):
+        """A recovered unreachable stop must not swallow the next stop."""
         tel = FakeTelescope()
         mgr = _mgr(tel)
         mgr.emergency_park("telescope unreachable for 606s (timeout=600s)")
         tel.device_connected = True
-        mgr._run_connection_check()          # heartbeat recovery clears the stop
+        tel.at_park = False
+
+        mgr._run_connection_check()      # live heartbeat clears the latch
         self.assertTrue(mgr.is_safe())
-        self.assertFalse(mgr.status()["park_attempted"])
 
-        with patch("alpaca.safety_manager._solar_elevation", return_value=+5.0):
-            mgr._run_dawn_check()            # next stop must not be swallowed
-
+        mgr.emergency_park("high wind")
         self.assertFalse(mgr.is_safe())
+        self.assertEqual(mgr.status()["reason"], "high wind")
         self.assertEqual(tel.park_calls, 2)
-        self.assertTrue(mgr.status()["park_attempted"])
 
     def test_stop_after_reconnect_recovery_parks_again(self):
         tel = FakeTelescope()
         mgr = _mgr(tel)
         mgr.emergency_park("telescope unreachable for 606s (timeout=600s)")
-        tel.reachable = False
         tel.reconnectable = True
-        mgr._run_connection_check()          # reconnect recovery clears the stop
+
+        mgr._run_connection_check()      # reconnect clears the latch
         self.assertTrue(mgr.is_safe())
-        self.assertFalse(mgr.status()["park_attempted"])
 
-        mgr.emergency_park("high wind")      # next stop must not be swallowed
-
+        mgr.emergency_park("dawn — sun 5.0° > threshold -6.0° (civil)")
         self.assertFalse(mgr.is_safe())
         self.assertEqual(tel.park_calls, 2)
-        self.assertIn("high wind", mgr.status()["reason"])
 
     def test_live_heartbeat_does_not_clear_other_safety_latches(self):
         tel = FakeTelescope()
@@ -257,49 +258,52 @@ class DisconnectParkTest(unittest.TestCase):
         self.assertEqual(mgr.status()["reason"], "high wind")
 
 
+class SunTrendTest(unittest.TestCase):
+    def test_falling_sun_is_setting(self):
+        with patch("alpaca.safety_manager._solar_elevation",
+                   side_effect=[-1.0, -5.0]):
+            self.assertTrue(safety_manager._sun_is_setting(0.0, 0.0, 0.0))
+
+    def test_rising_sun_is_not_setting(self):
+        with patch("alpaca.safety_manager._solar_elevation",
+                   side_effect=[-5.0, -1.0]):
+            self.assertFalse(safety_manager._sun_is_setting(0.0, 0.0, 0.0))
+
+
 class DawnParkTest(unittest.TestCase):
+    def test_evening_twilight_stop_is_not_labelled_dawn(self):
+        tel = FakeTelescope()
+        mgr = _mgr(tel)
+        with patch("alpaca.safety_manager._solar_elevation", return_value=-4.2), \
+             patch("alpaca.safety_manager._sun_is_setting", return_value=True):
+            mgr._run_dawn_check()
+        status = mgr.status()
+        self.assertFalse(status["safe"])
+        self.assertTrue(status["reason"].startswith("twilight (evening)"),
+                        status["reason"])
+        self.assertNotIn("dawn", status["reason"])
+        self.assertIn("-4.2", status["reason"])
+        self.assertEqual(tel.park_calls, 1)
+
+    def test_evening_twilight_latch_autoclears_when_sun_drops(self):
+        tel = FakeTelescope()
+        mgr = _mgr(tel)
+        with patch("alpaca.safety_manager._solar_elevation", return_value=-4.2), \
+             patch("alpaca.safety_manager._sun_is_setting", return_value=True):
+            mgr._run_dawn_check()
+        self.assertFalse(mgr.is_safe())
+        with patch("alpaca.safety_manager._solar_elevation", return_value=-10.0):
+            mgr._run_dawn_clear()
+        self.assertTrue(mgr.is_safe())
+
     def test_sun_above_threshold_parks(self):
         tel = FakeTelescope()
         mgr = _mgr(tel)
-        with patch("alpaca.safety_manager._solar_elevation", return_value=+5.0), \
-                patch("alpaca.safety_manager.sun_is_rising", return_value=True):
+        with patch("alpaca.safety_manager._solar_elevation", return_value=+5.0):
             mgr._run_dawn_check()
         self.assertFalse(mgr.is_safe())
         self.assertTrue(mgr.status()["reason"].startswith("dawn"))
         self.assertEqual(tel.park_calls, 1)
-
-    def test_evening_label_when_sun_is_falling(self):
-        """#273: an evening stop must read "twilight (evening)", not "dawn"."""
-        tel = FakeTelescope()
-        mgr = _mgr(tel)
-        with patch("alpaca.safety_manager._solar_elevation", return_value=-4.2), \
-                patch("alpaca.safety_manager.sun_is_rising", return_value=False):
-            mgr._run_dawn_check()
-        reason = mgr.status()["reason"]
-        self.assertFalse(mgr.is_safe())
-        self.assertTrue(reason.startswith("twilight (evening)"), reason)
-        self.assertIn("-4.2", reason)
-        self.assertEqual(tel.park_calls, 1)
-
-    def test_evening_label_still_autoclears_at_dusk(self):
-        tel = FakeTelescope()
-        mgr = _mgr(tel)
-        with patch("alpaca.safety_manager._solar_elevation", return_value=-4.2), \
-                patch("alpaca.safety_manager.sun_is_rising", return_value=False):
-            mgr._run_dawn_check()
-        self.assertFalse(mgr.is_safe())
-        with patch("alpaca.safety_manager._solar_elevation", return_value=-6.75):
-            mgr._run_dawn_clear()
-        self.assertTrue(mgr.is_safe())
-        self.assertEqual(mgr.status()["reason"], "")
-
-    def test_sun_is_rising_tracks_the_real_sun(self):
-        """Real NOAA math: descending in the evening, climbing in the morning."""
-        austin = (30.27, -97.74)
-        evening = datetime(2026, 12, 11, 0, 30, tzinfo=timezone.utc).timestamp()
-        morning = datetime(2026, 12, 11, 13, 0, tzinfo=timezone.utc).timestamp()
-        self.assertFalse(sun_is_rising(*austin, utc_unix=evening))
-        self.assertTrue(sun_is_rising(*austin, utc_unix=morning))
 
     def test_dawn_latch_autoclears_at_dusk(self):
         tel = FakeTelescope()
@@ -388,5 +392,288 @@ class PointingSafetyTest(unittest.TestCase):
         self.assertTrue(mgr.is_pointing_safe(0.5, 123.0))
 
 
+
+class ParkStateRaceTest(unittest.TestCase):
+    """#273 follow-ups: parked state and shutdown waits around an in-flight park."""
+
+    def test_refresh_is_not_started_during_an_in_flight_park(self):
+        tel = FakeTelescope()
+        tel.at_park = True
+        mgr = _mgr(tel)
+        with mgr._lock:
+            mgr._park_in_flight_count = 1
+            mgr._parked = False
+        mgr._sync_parked_from_mount()
+        self.assertFalse(mgr._park_refresh_pending)
+        time.sleep(0.05)
+        self.assertFalse(mgr.status()["parked"])
+
+    def test_park_completion_invalidates_earlier_refreshes(self):
+        tel = FakeTelescope()
+        mgr = _mgr(tel)
+        before = mgr._park_generation
+        mgr.emergency_park("high wind")
+        self.assertEqual(mgr._park_generation, before + 2)
+        self.assertTrue(mgr.status()["parked"])
+
+    def test_latched_episode_keeps_a_non_clearing_reason(self):
+        mgr = _mgr(FakeTelescope())
+        mgr.emergency_park("high wind")
+        mgr.emergency_park("twilight (evening) — sun -4.2° > threshold -6.0° (civil)")
+        self.assertEqual(mgr.status()["reason"], "high wind")
+
+    def test_cloud_stop_is_not_swallowed_by_an_auto_clearing_stop(self):
+        calls = []
+        tel = FakeTelescope()
+        mgr = _mgr(tel)
+        mgr._on_unsafe = lambda: calls.append(mgr.status()["reason"])
+        evening = "twilight (evening) — sun -4.2° > threshold -6.0° (civil)"
+        mgr.emergency_park(evening)
+        mgr.emergency_park("cloud disconnected for 600 s")
+        self.assertEqual(mgr.status()["reason"], "cloud disconnected for 600 s")
+        self.assertEqual(tel.park_calls, 1)  # no second park
+        for _ in range(200):  # the reason update is published off-thread
+            if calls and calls[-1] == "cloud disconnected for 600 s":
+                break
+            time.sleep(0.01)
+        self.assertEqual(calls[-1], "cloud disconnected for 600 s")
+
+    def test_park_start_keeps_the_last_mount_observation(self):
+        tel = FakeTelescope()
+        tel.park_raises = True
+        mgr = _mgr(tel)
+        with mgr._lock:
+            mgr._parked = True  # a heartbeat already saw atpark=true
+        mgr.emergency_park("test failure")
+        self.assertTrue(mgr.status()["parked"])
+
+    def test_old_telescope_refresh_does_not_block_its_replacement(self):
+        old, new = FakeTelescope(), FakeTelescope()
+        new.at_park = True
+        mgr = _mgr(old)
+        mgr.attach_telescope(new)
+        with mgr._lock:
+            mgr._park_refresh_pending = old  # old read still outstanding
+        mgr._sync_parked_from_mount()
+        for _ in range(200):
+            if mgr.status()["parked"]:
+                break
+            time.sleep(0.01)
+        self.assertTrue(mgr.status()["parked"])
+
+    def test_nested_sigterm_during_own_park_returns_without_exit(self):
+        import threading
+        mgr = _mgr(FakeTelescope())
+        with mgr._lock:
+            mgr._park_owner_threads = mgr._park_owner_threads | {threading.get_ident()}
+        mgr._handle_sigterm(15, None)  # must not raise SystemExit
+        self.assertTrue(mgr._exit_after_park)
+
+    def test_nested_signal_on_park_owner_thread_does_not_wait(self):
+        import threading
+        mgr = _mgr(FakeTelescope())
+        with mgr._lock:
+            mgr._park_latched = True
+            mgr._park_in_flight_count = 1
+            mgr._park_owner_threads = mgr._park_owner_threads | {threading.get_ident()}
+        with patch.object(safety_manager, "_PARK_WAIT_S", 5.0):
+            t0 = time.monotonic()
+            mgr._emergency_park("SIGTERM", wait_if_inflight=True)
+            self.assertLess(time.monotonic() - t0, 1.0)
+
+    def test_signal_waits_for_a_park_on_another_thread(self):
+        mgr = _mgr(FakeTelescope())
+        with mgr._lock:
+            mgr._park_latched = True
+            mgr._park_in_flight_count = 1
+            mgr._park_owner_threads = mgr._park_owner_threads | {-1}
+        with patch.object(safety_manager, "_PARK_WAIT_S", 0.2):
+            t0 = time.monotonic()
+            mgr._emergency_park("SIGTERM", wait_if_inflight=True)
+            self.assertGreaterEqual(time.monotonic() - t0, 0.15)
+
+    def test_failed_park_does_not_assert_an_unparked_mount_after_the_fact(self):
+        tel = FakeTelescope()
+        tel.park_raises = True
+        mgr = _mgr(tel)
+        mgr.emergency_park("test failure")
+        self.assertFalse(mgr.status()["parked"])  # reset at park start only
+        # The mount parked anyway; the next refresh is allowed to record it.
+        tel.at_park = True
+        tel.device_connected = True
+        mgr._sync_parked_from_mount()
+        for _ in range(50):
+            if mgr.status()["parked"]:
+                break
+            time.sleep(0.01)
+        self.assertTrue(mgr.status()["parked"])
+
+    def test_late_reason_update_does_not_fire_after_reset(self):
+        import threading
+        calls = []
+        gate = threading.Event()
+        real_start = threading.Thread.start
+
+        def delayed_start(t):
+            if t.name == "safety-reason-update":
+                def run():
+                    gate.wait(5)
+                    t._target(*t._args, **t._kwargs)
+                return real_start(threading.Thread(target=run, daemon=True))
+            return real_start(t)
+
+        mgr = _mgr(FakeTelescope())
+        mgr._on_unsafe = lambda: calls.append(mgr.status()["reason"])
+        mgr.emergency_park("twilight (evening) — sun -4.2° > threshold -6.0° (civil)")
+        n_before = len(calls)
+        wrappers = []
+        real_thread = threading.Thread
+
+        def delayed_start2(t):
+            if t.name == "safety-reason-update":
+                def run():
+                    gate.wait(5)
+                    t._target(*t._args, **t._kwargs)
+                w = real_thread(target=run, daemon=True)
+                wrappers.append(w)
+                return real_start(w)
+            return real_start(t)
+
+        with patch.object(threading.Thread, "start", delayed_start2):
+            mgr.emergency_park("cloud disconnected for 600 s")
+        mgr.reset()
+        gate.set()
+        self.assertEqual(len(wrappers), 1)
+        wrappers[0].join(5)
+        self.assertFalse(wrappers[0].is_alive())
+        self.assertTrue(mgr.is_safe())
+        self.assertEqual(len(calls), n_before)
+
+    def test_shutdown_wait_covers_park_and_atpark_budgets(self):
+        self.assertGreaterEqual(safety_manager._PARK_WAIT_S, 360.0)
+
+class ParkOutcomeStatusTest(unittest.TestCase):
+    """#273/#279: status names the park outcome, not just a latch."""
+
+    def test_status_reports_tracking_stopped_outcome(self):
+        tel = FakeTelescope()
+        tel.park_result = "tracking_stopped"
+        mgr = _mgr(tel)
+        mgr.emergency_park("twilight (evening) — sun -4.2° > threshold -6.0° (civil)")
+        status = mgr.status()
+        self.assertFalse(status["parked"])
+        self.assertTrue(status["park_attempted"])
+        self.assertEqual(status["park_state"], "tracking_stopped")
+
+    def test_status_reports_parked_outcome(self):
+        tel = FakeTelescope()
+        mgr = _mgr(tel)
+        mgr.emergency_park("twilight (evening)")
+        status = mgr.status()
+        self.assertTrue(status["parked"])
+        self.assertEqual(status["park_state"], "parked")
+
+    def test_status_reports_failed_outcome(self):
+        tel = FakeTelescope()
+        tel.park_raises = True
+        mgr = _mgr(tel)
+        mgr.emergency_park("test failure")
+        status = mgr.status()
+        self.assertTrue(status["park_attempted"])
+        self.assertFalse(status["parked"])
+        self.assertEqual(status["park_state"], "failed")
+
+    def test_duplicate_trigger_keeps_the_first_outcome(self):
+        tel = FakeTelescope()
+        tel.park_result = "tracking_stopped"
+        mgr = _mgr(tel)
+        mgr.emergency_park("twilight (evening)")
+        tel.park_result = "parked"
+        mgr.emergency_park("cloud disconnect")
+        self.assertEqual(tel.park_calls, 1)
+        self.assertEqual(mgr.status()["park_state"], "tracking_stopped")
+
+    def test_outcome_clears_with_the_latch(self):
+        tel = FakeTelescope()
+        tel.park_result = "tracking_stopped"
+        mgr = _mgr(tel)
+        mgr.emergency_park("twilight (evening)")
+        with patch("alpaca.safety_manager._solar_elevation", return_value=-25.0):
+            mgr._run_dawn_clear()
+        status = mgr.status()
+        self.assertTrue(status["safe"])
+        self.assertFalse(status["park_attempted"])
+        self.assertIsNone(status["park_state"])
+        mgr.reset()
+        self.assertIsNone(mgr.status()["park_state"])
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class ParkEpisodeFollowupTest(unittest.TestCase):
+    def test_upgrade_notice_survives_normal_park_completion(self):
+        import threading
+        calls = []
+        gate = threading.Event()
+        real_start = threading.Thread.start
+        wrappers = []
+
+        def delayed_start(t):
+            if t.name == "safety-reason-update":
+                def run():
+                    gate.wait(5)
+                    t._target(*t._args, **t._kwargs)
+                w = threading.Thread(target=run, daemon=True)
+                wrappers.append(w)
+                return real_start(w)
+            return real_start(t)
+
+        mgr = _mgr(FakeTelescope())
+        mgr._on_unsafe = lambda: calls.append(mgr.status()["reason"])
+        mgr.emergency_park("twilight (evening) — sun -4.2° > threshold -6.0° (civil)")
+        with mgr._lock:
+            mgr._park_in_flight_count = 1  # park still running when cloud times out
+        with patch.object(threading.Thread, "start", delayed_start):
+            mgr.emergency_park("cloud disconnected for 600 s")
+        with mgr._lock:
+            mgr._park_in_flight_count = 0
+            mgr._park_generation += 1  # normal park completion bumps this
+        gate.set()
+        self.assertEqual(len(wrappers), 1)
+        wrappers[0].join(5)
+        self.assertFalse(wrappers[0].is_alive())
+        self.assertIn("cloud disconnected for 600 s", calls)
+
+    def test_shutdown_waits_for_outstanding_park_after_reset(self):
+        import threading
+        mgr = _mgr(FakeTelescope())
+        mgr.emergency_park("cloud disconnected for 600 s")
+        with mgr._lock:
+            mgr._park_in_flight_count = 1  # original park still finishing
+        mgr.reset()
+        released = threading.Event()
+
+        def finish():
+            time.sleep(0.3)
+            with mgr._park_condition:
+                # Mark completion before the waiter can observe the count.
+                released.set()
+                mgr._park_in_flight_count = 0
+                mgr._park_condition.notify_all()
+
+        threading.Thread(target=finish, daemon=True).start()
+        mgr._emergency_park("SIGTERM", wait_if_inflight=True)
+        self.assertTrue(released.is_set(), "shutdown returned before the earlier park finished")
+
+    def test_nested_signal_check_does_not_need_the_lock(self):
+        import threading
+        mgr = _mgr(FakeTelescope())
+        mgr._park_owner_threads = mgr._park_owner_threads | {threading.get_ident()}
+        mgr._lock.acquire()  # the interrupted frame holds the lock
+        try:
+            # Called on the owning thread itself, as a nested signal would be.
+            self.assertTrue(mgr._signal_interrupts_own_park())
+        finally:
+            mgr._lock.release()
