@@ -70,8 +70,8 @@ are open, most with a fix PR awaiting review:
 
 | Issue | Problem | Fix PR |
 |---|---|---|
-| [#256](https://github.com/ManiFed/TTN/issues/256) | Self-update can leave the installed app missing | [#315](https://github.com/ManiFed/TTN/pull/315) |
-| [#257](https://github.com/ManiFed/TTN/issues/257) | Keychain read of the cloud API key denied on a non-admin launch | [#316](https://github.com/ManiFed/TTN/pull/316) |
+| [#256](https://github.com/ManiFed/TTN/issues/256) | Self-update can leave the installed app missing | [#315](https://github.com/ManiFed/TTN/pull/315), [#322](https://github.com/ManiFed/TTN/pull/322) |
+| [#257](https://github.com/ManiFed/TTN/issues/257) | Keychain read of the cloud API key denied on a non-admin launch | [#316](https://github.com/ManiFed/TTN/pull/316), [#322](https://github.com/ManiFed/TTN/pull/322) (no keychain at all) |
 | [#258](https://github.com/ManiFed/TTN/issues/258) | Pending tonight decision refuses manual MCP slews | [#309](https://github.com/ManiFed/TTN/pull/309) |
 | [#259](https://github.com/ManiFed/TTN/issues/259) | Cloud interrupt plan restarts after `node_schedule_abort` | [#308](https://github.com/ManiFed/TTN/pull/308) |
 | [#260](https://github.com/ManiFed/TTN/issues/260) | Stack export named for a target the mount had left | [#310](https://github.com/ManiFed/TTN/pull/310) |
