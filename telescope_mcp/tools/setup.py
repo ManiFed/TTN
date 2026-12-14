@@ -64,11 +64,8 @@ def _ensure_star_catalog(result: dict) -> None:
     """Install the bundled D05 catalog now, in line with the connect flow.
 
     There's no separate setup UI here -- this whole install is driven
-    through a live conversation with Claude. The one moment a macOS admin
-    password prompt might appear is right after reporting the telescope is
-    connected, since that's when the conversation already has the user's
-    attention to explain it -- not as a step someone has to remember to ask
-    for separately later.
+    through a live conversation with Claude. The catalog goes into the
+    member's own Library folder, so no password prompt appears.
     """
     if catalog_installed():
         return
@@ -76,9 +73,8 @@ def _ensure_star_catalog(result: dict) -> None:
     if catalog_result.get("installed"):
         result["detail"] += (
             "\n\nAlso installed the ASTAP star database (D05) needed for "
-            "accurate plate solving from a copy bundled in the app -- you "
-            "may have just seen a macOS admin password prompt for that, "
-            "which is expected. Denser catalogs (D20/D50/D80) are available "
+            "accurate plate solving from a copy bundled in the app. "
+            "Denser catalogs (D20/D50/D80) are available "
             "later via install_star_catalog if a narrow field of view needs "
             "them."
         )

@@ -11,7 +11,7 @@ import pathlib
 import unittest
 from unittest.mock import patch
 
-from src import telemetry
+from src import credential_store, telemetry
 from src.cloud_communicator import CloudCommunicator, keyring
 from tests.gauntlet.fakecloud import FakeCloud
 from tests.gauntlet.util import TempCwdTestCase
@@ -55,21 +55,23 @@ class CloudCommGauntletTest(TempCwdTestCase):
         state = json.loads(pathlib.Path("data", "cloud_state.json").read_text())
         self.assertEqual(state["node_id"], "node_test01")
         self.assertNotIn("api_key", state)
-        # Credentials are restored from the system keyring, not a state file.
+        # Credentials are restored from the node's own encrypted file, not
+        # the state file and not the keychain.
         self.fake.clear()
         comm2 = self._comm()
         self.assertTrue(comm2._ensure_registered())
         self.assertEqual(self.fake.paths("/register"), [])
 
-    def test_keyring_failure_never_writes_api_key_to_state_file(self):
+    def test_credentials_never_touch_the_keychain_or_the_state_file(self):
         comm = self._comm()
         with patch.object(
             keyring, "set_password",
             side_effect=keyring.errors.KeyringError(
                 "Can't store password on keychain: (-61, 'Unknown Error')"
             ),
-        ):
+        ) as put:
             comm.install_credentials("node_test01", "secret-api-key")
+        put.assert_not_called()
 
         state = json.loads(pathlib.Path("data", "cloud_state.json").read_text())
         self.assertEqual(state["node_id"], "node_test01")
@@ -78,8 +80,7 @@ class CloudCommGauntletTest(TempCwdTestCase):
         self.assertTrue(pathlib.Path("data", "credentials.enc").exists())
         self.assertEqual(comm.status.get("credential_store_backend"), "encrypted_file")
         self.assertTrue(comm.status.get("credential_store_ok"))
-        self.assertIsNotNone(comm.status.get("credential_store_error"))
-        self.assertIn("-61", str(comm.status.get("credential_store_error")))
+        self.assertIsNone(comm.status.get("credential_store_error"))
 
         with patch.object(
             keyring, "get_password", return_value=None,
@@ -123,11 +124,12 @@ class CloudCommGauntletTest(TempCwdTestCase):
                           side_effect=lambda svc, acct: keystore.pop((svc, acct), None)):
             comm = self._comm()
             self.assertTrue(comm._ensure_registered())
-            self.assertTrue(keystore)
+            self.assertEqual(keystore, {})  # nothing goes to the keychain
+            self.assertTrue(pathlib.Path("data", "credentials.enc").exists())
             # Simulate a pre-recovery-token node: no recovery_token on file,
             # so rekey isn't an option and the fallback path is what's tested.
             comm._recovery_token = ""
-            keystore.pop(("the-telescope-node", "cloud-recovery-token"), None)
+            credential_store.delete_password("cloud-recovery-token")
 
             self.fake.mode = "unauthorized"
             with self.assertRaises(RuntimeError):
@@ -136,7 +138,7 @@ class CloudCommGauntletTest(TempCwdTestCase):
             self.assertEqual(comm._node_id, "")
             self.assertEqual(comm._api_key, "")
             self.assertFalse(comm.status["registered"])
-            self.assertEqual(keystore, {})
+            self.assertIsNone(credential_store.get_password("cloud-api-key"))
             state = json.loads(pathlib.Path("data", "cloud_state.json").read_text())
             self.assertEqual(state["node_id"], "")
             self.assertGreaterEqual(telemetry.counters().get("credentials_rejected", 0), 1)
@@ -188,9 +190,9 @@ class CloudCommGauntletTest(TempCwdTestCase):
             self.assertEqual(len(self.fake.paths("/rekey")), 1)
             self.assertGreaterEqual(telemetry.counters().get("credentials_rekeyed", 0), 1)
 
-            # The rotated recovery_token survived too, in the keyring.
+            # The rotated recovery_token survived too, in the file store.
             self.assertEqual(
-                keystore.get(("the-telescope-node", "cloud-recovery-token")),
+                credential_store.get_password("cloud-recovery-token"),
                 "recovery_test01_rotated")
 
             # And the very next heartbeat goes through cleanly on the healed
@@ -347,54 +349,51 @@ class CredentialStoreFallbackTest(TempCwdTestCase):
         telemetry.reset_for_tests()
         # Reset module latches between tests.
         from src import credential_store as cs
-        cs._backend = "keyring"
-        cs._last_error = None
+        cs.reset_for_tests()
 
     def tearDown(self):
         telemetry.reset_for_tests()
         super().tearDown()
 
-    def test_minus_61_falls_back_to_encrypted_file(self):
+    def test_secrets_go_to_the_file_never_the_keychain(self):
         from src import credential_store as cs
-        with patch.object(
-            keyring, "set_password",
-            side_effect=keyring.errors.KeyringError(
-                "Can't store password on keychain: (-61, 'Unknown Error')"
-            ),
-        ):
+        with patch.object(keyring, "set_password") as put:
             backend = cs.set_password("cloud-api-key", "sekret")
+        put.assert_not_called()
         self.assertEqual(backend, "encrypted_file")
         with patch.object(keyring, "get_password", return_value=None):
             self.assertEqual(cs.get_password("cloud-api-key"), "sekret")
         snap = cs.status_snapshot()
         self.assertEqual(snap["credential_store_backend"], "encrypted_file")
         self.assertTrue(snap["credential_store_ok"])
-        self.assertIn("-61", snap["credential_store_error"] or "")
 
-    def test_get_password_prefers_fallback_when_keychain_is_stale(self):
-        """Failed keychain rotation leaves old keychain value; prefer file copy."""
+    def test_file_copy_wins_over_a_stale_keychain_copy(self):
         from src import credential_store as cs
-        with patch.object(
-            keyring, "set_password",
-            side_effect=keyring.errors.KeyringError(
-                "Can't store password on keychain: (-61, 'Unknown Error')"
-            ),
-        ):
-            self.assertEqual(cs.set_password("cloud-api-key", "new-sekret"), "encrypted_file")
+        self.assertEqual(cs.set_password("cloud-api-key", "new-sekret"), "encrypted_file")
         with patch.object(keyring, "get_password", return_value="old-sekret"):
             self.assertEqual(cs.get_password("cloud-api-key"), "new-sekret")
         self.assertEqual(cs.backend(), "encrypted_file")
 
-    def test_malformed_credential_key_does_not_fail_keyring_write(self):
-        """Best-effort encrypted mirror must swallow Fernet ValueError."""
+    def test_malformed_credential_key_is_replaced(self):
+        """A corrupt key file is set aside rather than failing every save."""
         from src import credential_store as cs
         from pathlib import Path
         key_path = Path("data/.node_credential_key")
         key_path.parent.mkdir(exist_ok=True)
         key_path.write_bytes(b"not-a-valid-fernet-key\n")
-        with patch.object(keyring, "set_password", return_value=None):
-            backend = cs.set_password("cloud-api-key", "sekret")
-        self.assertEqual(backend, "keyring")
+        self.assertEqual(cs.set_password("cloud-api-key", "sekret"), "encrypted_file")
+        self.assertEqual(cs.get_password("cloud-api-key"), "sekret")
+        self.assertTrue(list(Path("data").glob(".node_credential_key.corrupt-*")))
+
+    def test_unwritable_store_is_reported_not_hidden(self):
+        from src import credential_store as cs
+        with patch.object(cs, "_write_file_store", side_effect=OSError("disk full")):
+            with self.assertRaises(keyring.errors.KeyringError):
+                cs.set_password("cloud-api-key", "sekret")
+        snap = cs.status_snapshot()
+        self.assertEqual(snap["credential_store_backend"], "memory")
+        self.assertFalse(snap["credential_store_ok"])
+        self.assertIn("disk full", snap["credential_store_error"])
 
     def test_is_keychain_denied_detects_minus_61(self):
         from src.credential_store import is_keychain_denied

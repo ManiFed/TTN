@@ -55,7 +55,8 @@ class PostinstallTest(unittest.TestCase):
         """It opened the retired desktop app once. The only thing it may open
         is the one-time assistant, which deletes itself."""
         opened = re.findall(r"/usr/bin/open\s+(\S+)", POSTINSTALL)
-        self.assertEqual(opened, ['"${SETUP_APP}";'])
+        # Once per branch: run as the member (per-user install) or as root.
+        self.assertEqual(set(opened), {'"${SETUP_APP}";'})
         self.assertNotIn('echo "Desktop app:', POSTINSTALL)
 
     def test_the_closing_summary_says_what_to_say(self):

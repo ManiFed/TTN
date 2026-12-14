@@ -70,8 +70,8 @@ are open, most with a fix PR awaiting review:
 
 | Issue | Problem | Fix PR |
 |---|---|---|
-| [#256](https://github.com/ManiFed/TTN/issues/256) | Self-update can leave the installed app missing | [#315](https://github.com/ManiFed/TTN/pull/315) |
-| [#257](https://github.com/ManiFed/TTN/issues/257) | Keychain read of the cloud API key denied on a non-admin launch | [#316](https://github.com/ManiFed/TTN/pull/316) |
+| [#256](https://github.com/ManiFed/TTN/issues/256) | Self-update can leave the installed app missing | [#315](https://github.com/ManiFed/TTN/pull/315), [#322](https://github.com/ManiFed/TTN/pull/322) |
+| [#257](https://github.com/ManiFed/TTN/issues/257) | Keychain read of the cloud API key denied on a non-admin launch | [#316](https://github.com/ManiFed/TTN/pull/316), [#322](https://github.com/ManiFed/TTN/pull/322) (no keychain at all) |
 | [#258](https://github.com/ManiFed/TTN/issues/258) | Pending tonight decision refuses manual MCP slews | [#309](https://github.com/ManiFed/TTN/pull/309) |
 | [#259](https://github.com/ManiFed/TTN/issues/259) | Cloud interrupt plan restarts after `node_schedule_abort` | [#308](https://github.com/ManiFed/TTN/pull/308) |
 | [#260](https://github.com/ManiFed/TTN/issues/260) | Stack export named for a target the mount had left | [#310](https://github.com/ManiFed/TTN/pull/310) |
@@ -110,8 +110,8 @@ proposal (`tonight_accept`, `tonight_decline`, `stand_down`), light curves,
 network status, and admin/fleet-integrity checks.
 
 On a member's Mac there is nothing to set up by hand: the installer runs
-`scripts/register_mcp_client.py`, which adds the packaged agent (`--mcp`) to
-Claude Desktop's config. `TelescopeNetNode --doctor` checks the chain when the
+`TelescopeNetNode --register-mcp`, which adds the packaged agent (`--mcp`), at
+its real installed path, to Claude Desktop's config. `TelescopeNetNode --doctor` checks the chain when the
 tools do not appear. Full details, configuration variables and safety rails are
 in [telescope_mcp/README.md](telescope_mcp/README.md).
 
@@ -586,16 +586,46 @@ Linux (`build/linux/`) installer scripts are kept but are not built, released,
 or supported. Signing and notarization are described in
 [build/macos/SIGNING.md](build/macos/SIGNING.md).
 
-**macOS (.pkg)**
-- Installs `/Applications/TelescopeNetNode.app` and `/Applications/Telescope Net Setup.app`
-- Installs a per-user launch agent → `~/Library/LaunchAgents/com.telescopenet.nodeagent.plist` (starts at login)
-- Registers the MCP server with Claude Desktop
-- Opens **Telescope Net Setup** on a computer that is not set up yet
-- Data: `~/Library/Application Support/TelescopeNet/NodeAgent/`
+**macOS (.pkg) — no administrator password, ever**
+
+The package installs for the current user only (`<domains enable_currentUserHome="true" enable_localSystem="false"/>`
+in `distribution.xml`), so it works on a standard (non-admin) account and Installer never asks for an
+admin name and password. Install steps for a member:
+
+1. Download `TelescopeNetNode-X.Y.Z-macOS.pkg` from the latest release and open it.
+2. Click **Continue** → **Install**. Installer shows "Install for me only"; there is no password prompt.
+3. **Telescope Net Setup** opens and takes you through the rest. Quit and reopen Claude Desktop, then say
+   *connect my telescope*.
+
+What it puts where (all inside your home folder):
+
+- App: `~/Applications/TelescopeNetNode.app` (and `~/Applications/Telescope Net Setup.app`, which trashes itself when done)
+- Launch agent: `~/Library/LaunchAgents/com.telescopenet.nodeagent.plist` (starts at login), pointing at wherever the app was installed
+- Data and config: `~/Library/Application Support/TelescopeNet/NodeAgent/`
+- Cloud credentials: `…/NodeAgent/data/credentials.enc` (encrypted, `0600`, folder `0700`). They are **not** kept in the
+  macOS keychain, so no "wants to use the System keychain" or "wants to use your confidential information" dialog can
+  appear. A key an older release left in the keychain is moved into this file once, silently (keychain dialogs are
+  switched off for the process; if macOS refuses, the node says so and you link it again)
+- Star catalog: `~/Library/Application Support/TelescopeNet/astap/` (ASTAP is always given this folder with `-d`)
+- MCP: registered with Claude Desktop using the app's real path; an existing hand-made Claude Code
+  (`~/.claude.json`) `telescope-net` entry is repointed too. The running agent re-checks every five minutes, so the
+  configs follow the app if it ever moves
+
+Upgrading from an older system-wide install: the old `/Applications/TelescopeNetNode.app` is removed automatically
+when your account may do that without a password (an admin account, with the bundle owned by you). Otherwise it is
+left in place, unused (nothing points at it any more), and you can drag it to the Trash whenever convenient. A
+pre-July-2026 `/Library/LaunchDaemons` service can only be removed by an administrator (`sudo bash build/macos/uninstall.sh`).
+
+Uninstall (no password): `bash build/macos/uninstall.sh`.
 
 Releases are built by `.github/workflows/release.yml`. The packaged agent updates
 itself in daylight when nothing is observing (`src/self_update.py`), checking the
-published SHA-256 of the new bundle.
+published SHA-256, version, signing team and a `--version` start-up check of the new
+bundle. It unpacks into a fresh, uniquely named staging folder inside its own bundle,
+swaps `Contents` with a same-directory rename, rolls back automatically if the new
+version does not stay up, and only one node process may update at a time. If the app
+ever goes missing and its folder is yours to write (`~/Applications`), the agent puts
+a verified copy of the latest release back at the same path within ten minutes (#256).
 
 ---
 ## Cloud API Reference
@@ -823,7 +853,7 @@ The ALPACA server responded but the device isn't initialised inside the Seestar 
 
 ### Plate solve fails
 - ASTAP not in PATH — set `photometry.astap_path` to the full binary path
-- Star database not installed — download a catalogue from the ASTAP site
+- Star database not installed — ask Claude to run `install_star_catalog` (it installs into `~/Library/Application Support/TelescopeNet/astap/`, no password)
 - Increase `astap_search_radius` if the image is very wide field
 
 ### AAVSO submission rejected

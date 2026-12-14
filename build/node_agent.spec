@@ -208,6 +208,11 @@ hidden_imports = [
     "src.fits_export",
     "src.geolocation",
     "src.sleep_prevention",
+    # Imported lazily (doctor, installer paths); listed so a frozen build
+    # can always find where it is installed and its credential store.
+    "src.install_location",
+    "src.credential_store",
+    "src.self_update",
 
     # ── standard library modules PyInstaller sometimes misses ─────────────────
     "logging.handlers",

@@ -10,7 +10,10 @@
 #   scripts/check_installed_build.sh
 set -euo pipefail
 
-APP="/Applications/TelescopeNetNode.app/Contents/MacOS/TelescopeNetNode"
+APP="$HOME/Applications/TelescopeNetNode.app/Contents/MacOS/TelescopeNetNode"
+if [ ! -f "$APP" ]; then
+    APP="/Applications/TelescopeNetNode.app/Contents/MacOS/TelescopeNetNode"
+fi
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 
 if [ ! -f "${APP}" ]; then

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Optional
 
 SOLVER_DIRS = (
+    str(Path.home() / "Applications/ASTAP.app/Contents/MacOS"),
     "/Applications/ASTAP.app/Contents/MacOS",
     "/usr/local/bin", "/opt/homebrew/bin", "/opt/astap", "/usr/local/opt/astap",
 )

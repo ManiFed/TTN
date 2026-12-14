@@ -12,9 +12,10 @@
     account. A per-user LaunchAgent runs in that session and has normal
     keychain access, so credentials actually survive a restart.
 
-    __HOME__ and __USER__ are substituted by postinstall.sh with the real
-    console user's home directory and username at install time (a static
-    plist can't reference $HOME).
+    __HOME__ and __APP__ are substituted by postinstall.sh with the member's
+    home directory and the app's real location at install time (a static
+    plist can't reference $HOME). Current installs put the app in
+    ~/Applications, so nothing here needs an administrator.
 
     To control manually (as the signed-in user, no sudo):
         launchctl bootout  gui/$(id -u) ~/Library/LaunchAgents/com.telescopenet.nodeagent.plist
@@ -27,7 +28,7 @@
 
     <key>ProgramArguments</key>
     <array>
-        <string>/Applications/TelescopeNetNode.app/Contents/MacOS/TelescopeNetNode</string>
+        <string>__APP__/Contents/MacOS/TelescopeNetNode</string>
         <string>--no-browser</string>
         <string>--data-dir</string>
         <string>__HOME__/Library/Application Support/TelescopeNet/NodeAgent</string>

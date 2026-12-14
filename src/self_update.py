@@ -11,11 +11,19 @@ the agent updates itself:
      release published, unpacks it, and checks it: right version, same code
      signing team as the running app (when signed), and the new binary runs
      `--version` successfully.
-  3. It swaps the bundle's Contents directory in place (the installer makes
-     the bundle owned by the member, so no password is needed) and exits;
-     launchd's KeepAlive starts the new version.
+  3. It swaps the bundle's Contents directory in place and exits; launchd's
+     KeepAlive starts the new version. The installer puts the app in the
+     member's own ~/Applications (or, for older installs, makes the
+     /Applications bundle theirs), so no password is ever needed. The new
+     build is unpacked into a fresh, uniquely named staging folder inside the
+     bundle, so the final swap is a same-directory rename, and only one node
+     process at a time may update (a lock file in the data directory).
   4. If the new version keeps failing to start, the next start rolls back to
      the previous Contents and never retries that version.
+  5. If the installed app has gone missing (issue #256) and its folder is the
+     member's to write, the agent puts a verified copy of the newest release
+     back at the same path, so the Claude MCP, which starts the node from that
+     path, works again without anyone reinstalling.
 
 Every outcome is a telemetry event; failures are error severity, so they
 reach the cloud as incidents.
@@ -29,8 +37,10 @@ import logging
 import os
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -39,6 +49,8 @@ from src import app_version, telemetry
 logger = logging.getLogger("self_update")
 
 CHECK_INTERVAL_S = 6 * 3600
+#: How often the installed app is checked for being launchable (#256).
+BUNDLE_CHECK_INTERVAL_S = 10 * 60
 FIRST_CHECK_DELAY_S = 15 * 60
 #: Uptime after which a freshly installed version counts as healthy.
 HEALTHY_AFTER_S = 10 * 60
@@ -48,10 +60,17 @@ MAX_DOWNLOAD_BYTES = 600 * 1024 * 1024
 
 PENDING_FILE = "update_pending.json"
 SKIP_FILE = "update_skip.json"
+LOCK_FILE = "update.lock"
+#: Prefix of the per-attempt staging folder inside the bundle.
+STAGING_PREFIX = ".update-staging-"
 
 
 class BundleUnavailable(RuntimeError):
     """The installed app cannot be updated in place; nothing was changed."""
+
+
+class UpdateLocked(RuntimeError):
+    """Another node process is updating this install right now."""
 
 
 def _sha256(path: Path) -> str:
@@ -128,6 +147,48 @@ class SelfUpdater:
         except FileNotFoundError:
             pass
 
+    @contextmanager
+    def _exclusive_or_wait(self, timeout_s: float = 30.0):
+        """Like _exclusive, but wait a little for another process to finish."""
+        deadline = time.monotonic() + timeout_s
+        while True:
+            try:
+                with self._exclusive():
+                    yield
+                return
+            except UpdateLocked:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.5)
+
+    @contextmanager
+    def _exclusive(self):
+        """Hold the install lock, or raise UpdateLocked.
+
+        The LaunchAgent service and a second copy of the agent (a Finder
+        launch, an MCP start) can each run this updater. Two of them working
+        on one bundle is how one process's cleanup can delete the other's
+        staging folder mid-update (#256), so only one may touch it at a time.
+        """
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        fh = open(self.data_dir / LOCK_FILE, "a+")
+        try:
+            try:
+                import fcntl
+            except ImportError:  # not macOS/Linux: no other process to race
+                yield
+                return
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise UpdateLocked("another node process is updating") from exc
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            fh.close()
+
     # ── startup / health ───────────────────────────────────────────────────
 
     def on_startup(self) -> str:
@@ -172,7 +233,7 @@ class SelfUpdater:
                                     "reason": reason})
             return
         failed = self.app / "Contents.failed"
-        with self._bundle_lock:
+        with self._bundle_lock, self._exclusive_or_wait():
             shutil.rmtree(failed, ignore_errors=True)
             (self.app / "Contents").rename(failed)
             try:
@@ -253,6 +314,7 @@ class SelfUpdater:
             return "verifying"
         if not self._can_update_now():
             return "busy"
+        self._clean_stale_staging()
         info = self._fetch_versions() or {}
         latest = str(info.get("latest") or "")
         if not app_version.is_newer(latest, self.current):
@@ -264,7 +326,10 @@ class SelfUpdater:
         if not url or len(expected) != 64:
             return "no_asset"
         try:
-            self._install(url, expected, latest)
+            with self._exclusive():
+                self._install(url, expected, latest)
+        except UpdateLocked:
+            return "busy"
         except Exception as exc:
             logger.warning("Self-update to %s failed: %s", latest, exc)
             stage = "preflight" if isinstance(exc, BundleUnavailable) else "install"
@@ -277,12 +342,25 @@ class SelfUpdater:
             return "failed"
         return "installed"
 
+    def _clean_stale_staging(self) -> None:
+        """Remove staging folders a crashed earlier attempt left behind."""
+        if self.app is None or not self.app.is_dir():
+            return
+        try:
+            with self._exclusive():
+                for leftover in self.app.glob(STAGING_PREFIX + "*"):
+                    shutil.rmtree(leftover, ignore_errors=True)
+                shutil.rmtree(self.app / ".update-staging", ignore_errors=True)
+        except (UpdateLocked, OSError):
+            pass
+
     def _install(self, url: str, expected_sha: str, version: str) -> None:
-        # Staged inside the bundle so the final swap is a same-directory rename.
+        # Staged inside the bundle so the final swap is a same-directory
+        # rename. A fresh, uniquely named folder per attempt: it is created
+        # atomically (so this fails here, before anything is changed, if the
+        # bundle is gone) and no other attempt's cleanup can remove it (#256).
         self._preflight()
-        staging = self.app / ".update-staging"
-        shutil.rmtree(staging, ignore_errors=True)
-        staging.mkdir()
+        staging = Path(tempfile.mkdtemp(prefix=STAGING_PREFIX, dir=self.app))
         try:
             archive = staging / "update.zip"
             self._download(url, archive)
@@ -345,6 +423,101 @@ class SelfUpdater:
                                   f"failed: {restore_exc}") from exc
                 raise
 
+    # ── putting a missing app back (#256) ─────────────────────────────────
+
+    def can_repair(self) -> bool:
+        """Whether a missing app could be put back without a password."""
+        if self.app is None or app_version.parse(self.current) is None:
+            return False
+        parent = self.app.parent
+        return parent.is_dir() and os.access(parent, os.W_OK | os.X_OK)
+
+    def repair(self) -> str:
+        """Put a verified copy of the newest release back where the app was.
+
+        Only when the bundle is missing or has no executable, and only where
+        the member can write without a password (a user-level install in
+        ~/Applications). Nothing is restarted: this process keeps running, and
+        the next launch -- by launchd or by Claude starting the MCP -- finds a
+        working app at the path every config points to.
+        """
+        problem = self.bundle_problem()
+        if not problem:
+            return "ok"
+        if not self.can_repair():
+            return "cannot_repair"
+        if not self._enabled():
+            return "disabled"
+        info = self._fetch_versions() or {}
+        latest = str(info.get("latest") or "")
+        url = str(info.get("node_macos_update_url") or "")
+        expected = str(info.get("node_macos_update_sha256") or "").lower()
+        if app_version.parse(latest) is None or not url or len(expected) != 64:
+            return "no_asset"
+        try:
+            with self._exclusive():
+                self._repair(url, expected, latest)
+        except UpdateLocked:
+            return "busy"
+        except Exception as exc:
+            logger.warning("Could not put the missing app back: %s", exc)
+            telemetry.event("app_repair_failed", severity="error",
+                            detail={"app": str(self.app), "to": latest,
+                                    "error": str(exc)[:300]})
+            return "failed"
+        self.problem = None
+        logger.warning("Installed app was missing; restored %s at %s",
+                       latest, self.app)
+        telemetry.event("app_repaired", severity="warning",
+                        detail={"app": str(self.app), "version": latest,
+                                "was": problem})
+        return "repaired"
+
+    def _repair(self, url: str, expected_sha: str, version: str) -> None:
+        parent = self.app.parent
+        staging = Path(tempfile.mkdtemp(prefix=f".{self.app.name}.repair-",
+                                        dir=parent))
+        try:
+            archive = staging / "update.zip"
+            self._download(url, archive)
+            got = _sha256(archive)
+            if got != expected_sha:
+                raise ValueError(f"checksum mismatch ({got[:12]}…)")
+            self._run(["/usr/bin/ditto", "-x", "-k", str(archive), str(staging)],
+                      check=True, capture_output=True, timeout=600)
+            new_app = staging / self.app.name
+            if app_version.bundle_version(new_app) != version:
+                raise ValueError("downloaded bundle has the wrong version")
+            exe = new_app / "Contents" / "MacOS" / self.app.stem
+            if not exe.is_file():
+                raise ValueError("downloaded bundle has no executable")
+            proc = self._run([str(exe), "--version"], capture_output=True,
+                             text=True, timeout=180)
+            if proc.returncode != 0 or version not in (proc.stdout or ""):
+                raise ValueError("downloaded version failed its start-up check")
+            with self._bundle_lock:
+                if self.app.exists():
+                    # A bundle with no executable: keep it aside, never delete
+                    # something we did not create until the new one is in.
+                    broken = parent / f".{self.app.name}.broken"
+                    shutil.rmtree(broken, ignore_errors=True)
+                    self.app.rename(broken)
+                    try:
+                        new_app.rename(self.app)
+                    except OSError:
+                        broken.rename(self.app)
+                        raise
+                    shutil.rmtree(broken, ignore_errors=True)
+                else:
+                    new_app.rename(self.app)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        # No update-pending marker: this process keeps running its own
+        # version, and a marker for a different one would block every later
+        # update check until a restart. The restored build was already
+        # verified (checksum, version, --version) and is what launchd or
+        # Claude starts next; the normal updater takes over from there.
+
     # ── background loop ────────────────────────────────────────────────────
 
     def start(self) -> None:
@@ -363,11 +536,15 @@ class SelfUpdater:
             logger.warning("Could not finalise update: %s", exc)
         if self._stop.wait(max(0, FIRST_CHECK_DELAY_S - HEALTHY_AFTER_S)):
             return
+        next_update = 0.0
         while not self._stop.is_set():
             try:
-                self.check_bundle()
-                outcome = self.check_and_install()
-                logger.info("Self-update check: %s", outcome)
+                if self.check_bundle():
+                    logger.warning("Installed app repair: %s", self.repair())
+                if time.monotonic() >= next_update:
+                    next_update = time.monotonic() + CHECK_INTERVAL_S
+                    outcome = self.check_and_install()
+                    logger.info("Self-update check: %s", outcome)
             except Exception as exc:
                 logger.warning("Self-update check failed: %s", exc)
-            self._stop.wait(CHECK_INTERVAL_S)
+            self._stop.wait(BUNDLE_CHECK_INTERVAL_S)

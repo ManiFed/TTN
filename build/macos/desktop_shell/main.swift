@@ -106,7 +106,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         // Prefer launchd service; fall back to launching the bundled agent app.
         let openAgent = Process()
         openAgent.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        openAgent.arguments = ["-a", "/Applications/TelescopeNetNode.app", "--args", "--no-browser"]
+        // Current installs live in ~/Applications (no admin needed); older ones
+        // in /Applications.
+        let userApp = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Applications/TelescopeNetNode.app").path
+        let agentApp = FileManager.default.fileExists(atPath: userApp)
+            ? userApp : "/Applications/TelescopeNetNode.app"
+        openAgent.arguments = ["-a", agentApp, "--args", "--no-browser"]
         openAgent.standardOutput = FileHandle.nullDevice
         openAgent.standardError = FileHandle.nullDevice
         try? openAgent.run()

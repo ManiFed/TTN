@@ -84,6 +84,17 @@ _PRESENCE: dict[str, dict[str, Path]] = {
 }
 
 
+#: Claude Code keeps MCP servers in one big file of its own. We never add an
+#: entry there (that is the member's choice), but an entry they made by hand
+#: that points at a packaged agent which has since moved -- /Applications to
+#: ~/Applications, or a renamed copy -- is repointed at the running one, or
+#: "Failed to connect ... ENOENT" is all they get (issue #256).
+CLAUDE_CODE_CONFIG = "~/.claude.json"
+#: Only commands that are a packaged agent are ever repointed; a source
+#: checkout's interpreter command is left exactly as the member wrote it.
+_PACKAGED_SUFFIX = "/Contents/MacOS/TelescopeNetNode"
+
+
 #: What to tell someone whose assistant cannot do this.
 REMOTE_ONLY_NOTE = (
     "ChatGPT on the web or a phone connects only to remote servers on the "
@@ -146,6 +157,10 @@ def register_all(command: str, data_dir: str,
         if ok:
             done.append(extra)
 
+    code_ok, code_message = repoint_claude_code(command)
+    if code_message:
+        (done if code_ok else failed).append(f"Claude Code: {code_message}")
+
     present = installed_clients()
     lines = [f"Registered with {len(done)} assistant config(s)."]
     if present:
@@ -158,6 +173,51 @@ def register_all(command: str, data_dir: str,
     if extra:
         lines.append(extra)
     return bool(done), "\n".join(lines)
+
+
+def _telescope_entries(data: dict) -> list[dict]:
+    """Every telescope-net server entry in a Claude Code config."""
+    found = []
+    servers = data.get("mcpServers")
+    if isinstance(servers, dict) and isinstance(servers.get(SERVER_KEY), dict):
+        found.append(servers[SERVER_KEY])
+    projects = data.get("projects")
+    if isinstance(projects, dict):
+        for project in projects.values():
+            servers = project.get("mcpServers") if isinstance(project, dict) else None
+            if isinstance(servers, dict) and isinstance(servers.get(SERVER_KEY), dict):
+                found.append(servers[SERVER_KEY])
+    return found
+
+
+def repoint_claude_code(command: str, path: Path | None = None) -> tuple[bool, str]:
+    """Point existing Claude Code telescope entries at ``command``.
+
+    Returns (ok, message); the message is empty when there was nothing to do.
+    Never creates an entry, never touches a non-packaged command, and never
+    rewrites a file it cannot parse.
+    """
+    if not str(command).endswith(_PACKAGED_SUFFIX):
+        return True, ""
+    path = path or Path(os.path.expanduser(CLAUDE_CODE_CONFIG))
+    if not path.exists():
+        return True, ""
+    data, error = load(path)
+    if error:
+        return False, error
+    stale = [e for e in _telescope_entries(data)
+             if str(e.get("command", "")).endswith(_PACKAGED_SUFFIX)
+             and e.get("command") != command]
+    if not stale:
+        return True, ""
+    for e in stale:
+        e["command"] = command
+    try:
+        write(path, data)
+    except OSError as exc:
+        return False, f"Could not write {path}: {exc}"
+    return True, (f"Pointed {len(stale)} telescope-net entr"
+                  f"{'y' if len(stale) == 1 else 'ies'} in {path} at {command}.")
 
 
 def remove_all() -> tuple[bool, str]:
@@ -198,7 +258,27 @@ def write(path: Path, data: dict) -> None:
     if path.exists():
         shutil.copy2(path, path.with_suffix(path.suffix + ".backup"))
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    try:
+        tmp.unlink()
+    except FileNotFoundError:
+        pass
+    # Created 0600 from the start (never briefly readable under a 022 umask:
+    # ~/.claude.json holds the member's sign-in), then given the original
+    # file's own permissions before it replaces it.
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, indent=2) + "\n")
+        if path.exists():
+            shutil.copymode(path, tmp)
+        else:
+            os.chmod(tmp, 0o644)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
     os.replace(tmp, path)          # atomic: never a half-written config
 
 
@@ -288,6 +368,12 @@ def ensure_registered(command: str, data_dir: str,
     what is missing; never rewrites a config it cannot parse, and never argues
     with a member who has opted out.
     """
+    try:
+        code_ok, code_message = repoint_claude_code(command)
+        if code_message:
+            logger.info("Claude Code config: %s", code_message)
+    except Exception as exc:  # never let Claude Code's file stop Desktop's
+        logger.debug("Claude Code repoint failed: %s", exc)
     path = config_path()
     if opted_out(path):
         return False
