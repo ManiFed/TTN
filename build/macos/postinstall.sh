@@ -100,8 +100,11 @@ if [ -f "${OLD_PLIST}" ]; then
         rm -f "${OLD_PLIST}"
     else
         echo "NOTE: an old system-wide service (${OLD_PLIST}) from 2026-07 or"
-        echo "      earlier is still present. It is not used; an administrator"
-        echo "      can remove it with: sudo bash uninstall.sh"
+        echo "      earlier is still installed. It can only be stopped by an"
+        echo "      administrator, and while it runs it holds port 5173, so the"
+        echo "      new per-user service cannot start. Ask an administrator to"
+        echo "      run:  sudo bash build/macos/uninstall.sh   (then re-open"
+        echo "      this installer)."
     fi
 fi
 # Carry over node_id/pair_token/config from that install (readable by all).

@@ -413,6 +413,9 @@ class RepairTest(_UpdaterBase):
         self.assertIn("app_repaired", [n for n, _ in self.events])
         self.assertEqual(list(self.app.parent.glob(".*repair-*")), [])
         self.assertEqual(self.restarts, 0, "repair never restarts the node")
+        # A newer restored build must not park every later update check.
+        self.assertEqual(upd._read(self_update.PENDING_FILE), {})
+        self.assertNotEqual(upd.check_and_install(), "verifying")
 
     def test_app_without_executable_is_replaced(self):
         (self.app / "Contents" / "MacOS" / "TelescopeNetNode").unlink()

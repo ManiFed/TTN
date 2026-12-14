@@ -258,11 +258,27 @@ def write(path: Path, data: dict) -> None:
     if path.exists():
         shutil.copy2(path, path.with_suffix(path.suffix + ".backup"))
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    if path.exists():
-        # Keep the file's own permissions: ~/.claude.json is 0600 and holds
-        # the member's sign-in, so a rewrite must not make it world-readable.
-        shutil.copymode(path, tmp)
+    try:
+        tmp.unlink()
+    except FileNotFoundError:
+        pass
+    # Created 0600 from the start (never briefly readable under a 022 umask:
+    # ~/.claude.json holds the member's sign-in), then given the original
+    # file's own permissions before it replaces it.
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, indent=2) + "\n")
+        if path.exists():
+            shutil.copymode(path, tmp)
+        else:
+            os.chmod(tmp, 0o644)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
     os.replace(tmp, path)          # atomic: never a half-written config
 
 

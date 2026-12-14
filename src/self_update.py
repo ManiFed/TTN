@@ -512,10 +512,11 @@ class SelfUpdater:
                     new_app.rename(self.app)
         finally:
             shutil.rmtree(staging, ignore_errors=True)
-        if version != self.current:
-            self._write(PENDING_FILE, {"from": self.current, "to": version,
-                                       "attempts": 0, "at": time.time(),
-                                       "repaired": True})
+        # No update-pending marker: this process keeps running its own
+        # version, and a marker for a different one would block every later
+        # update check until a restart. The restored build was already
+        # verified (checksum, version, --version) and is what launchd or
+        # Claude starts next; the normal updater takes over from there.
 
     # ── background loop ────────────────────────────────────────────────────
 

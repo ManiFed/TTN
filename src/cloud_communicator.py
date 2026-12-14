@@ -553,9 +553,7 @@ class CloudCommunicator:
         # keychain, so no dialog), which keeps the same node id across restarts.
         if self._api_key:
             try:
-                backend = credential_store.set_password(
-                    _KEYRING_ACCOUNT, self._api_key)
-                logger.debug("Cloud API key saved (%s)", backend)
+                credential_store.set_password(_KEYRING_ACCOUNT, self._api_key)
             except keyring.errors.KeyringError as exc:
                 logger.error(
                     "Could not persist cloud API key to keyring or encrypted "

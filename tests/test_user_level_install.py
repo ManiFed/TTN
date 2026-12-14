@@ -55,6 +55,23 @@ class ClaudeCodeRepointTest(unittest.TestCase):
         # The member's sign-in file stays private.
         self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
 
+    def test_rewrite_is_never_readable_by_others_even_with_a_loose_umask(self):
+        self.write({"mcpServers": {"telescope-net": {"command": OLD}}})
+        seen = []
+        real_replace = os.replace
+
+        def spy(src, dst):
+            seen.append(stat.S_IMODE(os.stat(src).st_mode))
+            return real_replace(src, dst)
+
+        old_umask = os.umask(0o022)
+        try:
+            with patch.object(reg.os, "replace", spy):
+                reg.repoint_claude_code(NEW, self.path)
+        finally:
+            os.umask(old_umask)
+        self.assertEqual(seen, [0o600])
+
     def test_nothing_is_added_when_the_member_never_configured_it(self):
         self.write({"mcpServers": {"other": {"command": "/bin/other"}}})
         before = self.path.read_text()
