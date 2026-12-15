@@ -1,0 +1,16 @@
+{
+  "latitude": 40.71,
+  "longitude": -74.01,
+  "web_pin": "",
+  "start_mode": "manual",
+  "seestar": {
+    "host": "",
+    "auto_power_on": false,
+    "press_ms": 1000
+  },
+  "leds": {
+    "count": 60,
+    "brightness": 0.33
+  },
+  "battery_low_reads_low": true
+}

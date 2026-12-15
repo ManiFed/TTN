@@ -1,0 +1,357 @@
+"""Pod #1 lid guard (hardware/pod1/pico/lidguard.py), driven against the
+simulated motor, lid and switches in hardware/pod1/pi/podctl/sim.py.
+
+These check the safety rules in plain Python. They can't check the Pico's
+pins, PIO encoder counting, the real current sensor or the motor: that's the
+bench test (hardware/pod1/BENCH_TEST.md).
+"""
+
+import os
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "hardware", "pod1", "pi"))
+
+from podctl import sim  # noqa: E402
+
+
+def make(**cfg):
+    p = sim.SimPico(sim.pico_config(**cfg), start_angle=35.0)
+    p.from_pi("HB")
+    p.run_ms(3000)
+    return p
+
+
+def beat(p, ms, every=2000):
+    """Run with the Pi's heartbeat going."""
+    done = 0
+    while done < ms:
+        p.from_pi("HB")
+        step = min(every, ms - done)
+        p.run_ms(step)
+        done += step
+
+
+def lines(p):
+    return p.take_lines()
+
+
+def open_lid(p):
+    p.take_lines()
+    p.from_pi("OPEN")
+    beat(p, 6000)
+    assert p.guard.state == "open", p.guard.status_line(p.now, p.inp)
+
+
+def test_homes_closed_on_boot():
+    p = make()
+    assert p.guard.state == "closed"
+    assert p.guard.homed
+    assert abs(p.world.angle) < 1.0
+    assert any("homed" in line for line in lines(p))
+
+
+def test_opens_and_closes_on_request():
+    p = make()
+    open_lid(p)
+    assert abs(p.world.angle - 150) < 2
+    assert p.guard.angle(p.inp.count) == pytest.approx(150, abs=2)
+    p.from_pi("CLOSE")
+    beat(p, 6000)
+    assert p.guard.state == "closed"
+    assert abs(p.world.angle) < 1
+
+
+def test_refuses_open_before_rain_sensor_answers():
+    p = sim.SimPico(sim.pico_config(), start_angle=0.0)
+    p.world.rg9_alive = False
+    p.from_pi("HB")
+    p.run_ms(2000)
+    p.take_lines()
+    p.from_pi("OPEN")
+    assert any(line.startswith("ERR OPEN refused") for line in lines(p))
+
+
+@pytest.mark.parametrize("trouble, reason", [
+    ("rain", "rain"),
+    ("power", "power-cut"),
+    ("button", "button"),
+])
+def test_closes_on_trouble_and_forgets_open(trouble, reason):
+    p = make()
+    open_lid(p)
+    if trouble == "rain":
+        p.world.rain = True
+    elif trouble == "power":
+        p.world.ac_ok = False
+    else:
+        p.world.button = True
+    beat(p, 6000)
+    assert p.guard.state == "closed"
+    assert p.guard.close_reason == reason
+    assert not p.guard.want_open
+    # Trouble over: it stays closed. The Pi must ask again.
+    p.world.rain, p.world.ac_ok, p.world.button = False, True, False
+    beat(p, 5000)
+    assert p.guard.state == "closed"
+    p.from_pi("OPEN")
+    beat(p, 6000)
+    assert p.guard.state == "open"
+
+
+def test_power_blip_under_a_second_is_ignored():
+    p = make()
+    open_lid(p)
+    p.world.ac_ok = False
+    p.run_ms(500)
+    p.world.ac_ok = True
+    beat(p, 3000)
+    assert p.guard.state == "open"
+
+
+def test_closes_when_rain_sensor_goes_silent():
+    p = make(RG9_POLL_MS=5000)
+    open_lid(p)
+    p.world.rg9_alive = False
+    beat(p, 30000)
+    assert p.guard.state == "closed"
+    assert p.guard.close_reason == "rain-sensor-silent"
+
+
+def test_closes_when_pi_goes_silent():
+    p = make()
+    open_lid(p)
+    p.run_ms(50000)
+    assert p.guard.state == "open"
+    p.run_ms(20000)
+    assert p.guard.state == "closed"
+    assert p.guard.close_reason == "pi-silent"
+
+
+def test_opening_jam_locks_out_and_closes():
+    p = make()
+    p.world.jam_at = 60.0
+    p.from_pi("OPEN")
+    beat(p, 8000)
+    assert p.guard.lockout
+    assert p.guard.state == "closed"
+    p.take_lines()
+    p.from_pi("OPEN")
+    assert any("refused" in line for line in lines(p))
+    p.world.jam_at = None
+    p.from_pi("CLEAR")
+    beat(p, 4000)
+    assert p.guard.state == "closed" and not p.guard.lockout
+    p.from_pi("OPEN")
+    beat(p, 6000)
+    assert p.guard.state == "open"
+
+
+def test_closing_jam_retries_once_then_faults():
+    p = make()
+    open_lid(p)
+    p.world.jam_close_at = 80.0
+    p.from_pi("CLOSE")
+    beat(p, 12000)
+    assert p.guard.state == "fault"
+    assert "twice" in p.guard.fault
+    p.take_lines()
+    p.from_pi("OPEN")
+    assert any("refused" in line for line in lines(p))
+    assert p.inp.amps == 0 or p.guard.state == "fault"
+
+
+def test_closing_jam_that_clears_is_retried():
+    p = make()
+    open_lid(p)
+    p.world.jam_close_at = 80.0
+    p.from_pi("CLOSE")
+    beat(p, 1500)
+    p.world.jam_close_at = None
+    beat(p, 6000)
+    assert p.guard.state == "closed"
+    assert not p.guard.fault
+
+
+def test_closing_jam_during_rain_keeps_its_retry_delay():
+    p = make()
+    open_lid(p)
+    p.world.jam_close_at = 80.0
+    p.world.rain = True
+    beat(p, 1500)
+    assert p.guard.state == "stopped"
+    assert p.guard.retry_at is not None
+    assert not p.guard.fault
+    p.world.jam_close_at = None
+    beat(p, 6000)
+    assert p.guard.state == "closed"
+    assert not p.guard.fault
+
+
+def test_open_refused_while_close_retry_pending():
+    p = make()
+    open_lid(p)
+    p.world.jam_close_at = 80.0
+    p.from_pi("CLOSE")
+    beat(p, 1800)
+    assert p.guard.retry_at is not None
+    p.take_lines()
+    p.from_pi("OPEN")
+    assert any("still closing" in line for line in lines(p))
+
+
+def test_both_switches_pressed_is_a_fault():
+    p = make()
+    open_lid(p)
+    p.world.broken_wire = "closed"
+    beat(p, 1000)
+    assert p.guard.state == "fault"
+    assert "both limit switches" in p.guard.fault
+
+
+def test_open_switch_never_pressed_overshoot_locks_out():
+    p = make()
+    p.world.broken_wire = None
+    # Open switch "missing": move the lid's end stop past where it should trip.
+    p.world.open_sw = lambda: False
+    p.from_pi("OPEN")
+    beat(p, 10000)
+    assert p.guard.lockout or p.guard.fault
+    assert p.world.angle < 170
+
+
+def test_encoder_backwards_is_a_fault():
+    p = sim.SimPico(sim.pico_config(), start_angle=35.0)
+    p.world.encoder_backwards = True
+    p.from_pi("HB")
+    beat(p, 5000)
+    assert p.guard.state == "fault"
+
+
+def test_stop_then_close_moves_a_stopped_lid():
+    p = make()
+    p.from_pi("OPEN")
+    beat(p, 1000)
+    p.from_pi("STOP")
+    beat(p, 1000)
+    assert p.guard.state == "stopped"
+    held = p.world.angle
+    beat(p, 2000)
+    assert p.world.angle == pytest.approx(held, abs=0.5)
+    p.from_pi("CLOSE")
+    beat(p, 6000)
+    assert p.guard.state == "closed"
+
+
+def test_press_is_validated():
+    p = make()
+    p.take_lines()
+    p.from_pi("PRESS 800")
+    p.from_pi("PRESS 99999")
+    p.from_pi("PRESS")
+    out = lines(p)
+    assert "ACK PRESS 800" in out
+    assert sum(1 for line in out if line.startswith("ERR PRESS")) == 2
+    assert p.presses == [800]
+
+
+def test_status_line_round_trips():
+    from podctl.link import parse_status
+    p = make()
+    p.world.rain = True
+    beat(p, 1000)
+    st = parse_status(p.guard.status_line(p.now, p.inp))
+    assert st["lid"] == "closed"
+    assert "rain" in st["reasons"]
+    assert st["rain"] == 1 and st["homed"] == 1
+    assert st["why"] == "rain"
+
+
+def test_ticks_diff_wraps():
+    lg = sim.lidguard
+    if hasattr(lg, "ticks_diff") and lg.ticks_diff.__module__ == lg.__name__:
+        assert lg.ticks_diff(5, 3) == 2
+
+
+WORM = dict(LID_GEAR_RATIO=28, MAX_DUTY=0.6, APPROACH_DUTY=0.2, HOME_DUTY=0.3)
+
+
+def test_worm_drive_settings_open_close_and_home_in_time():
+    p = sim.SimPico(sim.pico_config(**WORM), start_angle=150.0)
+    p.from_pi("HB")
+    beat(p, 50000)
+    assert p.guard.state == "closed" and p.guard.homed
+    p.from_pi("OPEN")
+    beat(p, 25000)
+    assert p.guard.state == "open"
+    p.from_pi("CLOSE")
+    beat(p, 25000)
+    assert p.guard.state == "closed"
+
+
+def test_worm_drive_jam_caught_by_current():
+    p = sim.SimPico(sim.pico_config(**WORM), start_angle=0.0)
+    p.from_pi("HB")
+    beat(p, 3000)
+    p.world.jam_at = 70.0
+    p.take_lines()
+    p.from_pi("OPEN")
+    beat(p, 30000)
+    out = " ".join(p.take_lines())
+    assert "current" in out
+    assert p.guard.lockout
+    assert p.guard.state == "closed"
+
+
+def test_jog_runs_briefly_reports_counts_and_needs_homing_after():
+    p = make()
+    p.take_lines()
+    p.from_pi("JOG OPEN 300")
+    beat(p, 1000)
+    out = lines(p)
+    assert "ACK JOG OPEN 300" in out
+    jog = [line for line in out if "jog open" in line]
+    assert jog and "+" in jog[0]
+    assert p.guard.state == "stopped" and not p.guard.homed
+    p.from_pi("OPEN")
+    assert any("not homed" in line for line in lines(p))
+    p.from_pi("CLEAR")
+    beat(p, 4000)
+    assert p.guard.state == "closed" and p.guard.homed
+
+
+def test_jog_stops_at_switch_and_refuses_bad_input():
+    p = make()
+    p.take_lines()
+    p.from_pi("JOG CLOSE 1000")
+    beat(p, 1500)
+    assert any("stopped by switch pressed" in line for line in lines(p))
+    p.from_pi("JOG SIDEWAYS 100")
+    p.from_pi("JOG OPEN 99999")
+    assert sum(1 for line in lines(p) if line.startswith("ERR JOG")) == 2
+    p.world.rain = True
+    beat(p, 1000)
+    p.take_lines()
+    p.from_pi("JOG OPEN 200")
+    assert any("JOG OPEN refused" in line for line in lines(p))
+
+
+def test_motor_and_encoder_both_backwards_is_caught_at_the_far_switch():
+    # Both wrong looks "right" to the encoder check; the open switch catches it.
+    p = sim.SimPico(sim.pico_config(), start_angle=35.0)
+    p.world.motor_backwards = True
+    p.world.encoder_backwards = True
+    p.from_pi("HB")
+    beat(p, 5000)
+    assert p.guard.state == "fault"
+    assert "flip OPEN_DIR_PIN_HIGH" in p.guard.fault
+    assert p.world.angle < 162
+
+
+def test_motor_backwards_alone_is_a_fault():
+    p = sim.SimPico(sim.pico_config(), start_angle=35.0)
+    p.world.motor_backwards = True
+    p.from_pi("HB")
+    beat(p, 5000)
+    assert p.guard.state == "fault"

@@ -1,0 +1,19 @@
+# systemd unit for the pod controller on the Pi 3B.
+# Install:  sudo cp pod.service /etc/systemd/system/
+#           sudo systemctl enable --now pod
+# Logs:     journalctl -u pod -f
+[Unit]
+Description=Telescope Net pod controller
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Root is needed for the LED strip (rpi_ws281x) and for the clean shutdown.
+User=root
+WorkingDirectory=/home/pi/TTN/hardware/pod1/pi
+ExecStart=/home/pi/pod-venv/bin/python -m podctl --config /home/pi/pod.json
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
