@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Telescope Net pod</title>
+<style>
+  :root { --bg:#0b0f17; --card:#151b27; --line:#263044; --text:#e7ecf5; --dim:#8a96ad;
+          --cyan:#38e1ff; --ok:#46d38a; --warn:#f6b44a; --bad:#ff5d6c; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+         background:var(--bg); color:var(--text); }
+  header { padding:18px 20px 8px; display:flex; align-items:baseline; gap:12px; flex-wrap:wrap; }
+  h1 { font-size:20px; margin:0; letter-spacing:.3px; }
+  .tag { font-size:12px; color:var(--dim); border:1px solid var(--line); border-radius:99px; padding:2px 10px; }
+  .tag.sim { color:var(--cyan); border-color:var(--cyan); }
+  main { padding:8px 20px 40px; display:grid; gap:14px; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; }
+  .card h2 { font-size:13px; text-transform:uppercase; letter-spacing:.8px; color:var(--dim); margin:0 0 10px; }
+  .big { font-size:28px; font-weight:650; }
+  .row { display:flex; justify-content:space-between; gap:10px; padding:4px 0; border-bottom:1px solid #1d2535; }
+  .row:last-child { border-bottom:0; }
+  .row span:first-child { color:var(--dim); }
+  .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); }
+  button { background:#1f2738; color:var(--text); border:1px solid var(--line); border-radius:10px;
+           padding:9px 14px; font:inherit; cursor:pointer; margin:3px 3px 3px 0; }
+  button:hover { border-color:var(--cyan); }
+  button.primary { background:var(--cyan); color:#00222b; border-color:var(--cyan); font-weight:600; }
+  button.danger { border-color:var(--bad); color:var(--bad); }
+  button.on { border-color:var(--warn); color:var(--warn); }
+  .lid { height:120px; display:flex; align-items:flex-end; justify-content:center; margin:6px 0 4px; }
+  .lid svg { width:200px; height:120px; }
+  #msg { min-height:20px; color:var(--warn); margin-top:6px; }
+  ul.log { list-style:none; padding:0; margin:0; max-height:220px; overflow:auto; font-size:13px; }
+  ul.log li { padding:3px 0; border-bottom:1px solid #1d2535; }
+  ul.log time { color:var(--dim); margin-right:8px; }
+  .strip { display:flex; gap:2px; margin-top:8px; }
+  .strip i { flex:1; height:10px; border-radius:3px; background:#000; }
+  label { color:var(--dim); font-size:13px; }
+  input[type=range] { width:100%; }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Telescope Net pod</h1>
+  <span class="tag" id="modeTag">…</span>
+  <span class="tag sim hidden" id="simTag">simulator</span>
+  <span class="tag" id="linkTag">…</span>
+</header>
+<main>
+  <section class="card">
+    <h2>Lid</h2>
+    <div class="lid"><svg viewBox="0 0 200 120">
+      <rect x="20" y="70" width="160" height="45" rx="6" fill="#222b3d" stroke="#38e1ff" stroke-opacity=".5"/>
+      <g id="lidArm"><rect x="20" y="62" width="160" height="10" rx="4" fill="#38e1ff"/></g>
+      <circle cx="180" cy="67" r="4" fill="#8a96ad"/>
+    </svg></div>
+    <div class="big" id="lidState">…</div>
+    <div id="lidWhy" class="warn"></div>
+    <div style="margin-top:10px">
+      <button class="primary" data-act="open">Open</button>
+      <button data-act="close">Close</button>
+      <button data-act="stop">Stop</button>
+      <button class="danger" data-act="clear" title="Clears a fault or lockout, then closes to find home">Clear</button>
+    </div>
+    <div>
+      <button data-act="manual">Manual</button>
+      <button data-act="auto">Auto</button>
+      <button data-act="demo">NEAF demo</button>
+    </div>
+    <div id="msg"></div>
+  </section>
+
+  <section class="card">
+    <h2>Safety (lid guard)</h2>
+    <div id="safety"></div>
+  </section>
+
+  <section class="card">
+    <h2>Sky and weather</h2>
+    <div id="weather"></div>
+  </section>
+
+  <section class="card">
+    <h2>Inside the box</h2>
+    <div id="inside"></div>
+    <div style="margin-top:8px">
+      <label>Seestar power button press (ms)</label><br>
+      <input id="pressMs" type="number" value="1000" min="100" max="5000" step="100" style="width:90px">
+      <button data-act="press">Press</button>
+    </div>
+    <div style="margin-top:6px">
+      <label>Relays (bench test)</label><br>
+      <span id="relays"></span>
+    </div>
+    <div style="margin-top:6px">
+      <label>Lights (bench test)</label><br>
+      <select id="scene">
+        <option value="">automatic</option><option>starting</option><option>closed</option>
+        <option>moving</option><option>observing</option><option>paused</option>
+        <option>rain</option><option>power</option><option>fault</option><option>demo</option>
+      </select>
+      <div class="strip" id="strip"></div>
+    </div>
+  </section>
+
+  <section class="card hidden" id="simCard">
+    <h2>Simulator: make things happen</h2>
+    <div id="simButtons"></div>
+    <div style="margin-top:8px">
+      <label>Cloud <b id="cloudV"></b>%</label><input type="range" id="cloud" min="0" max="100">
+      <label>Rain chance next hour <b id="rainPctV"></b>%</label><input type="range" id="rainPct" min="0" max="100">
+      <label>Gusts <b id="gustV"></b> km/h</label><input type="range" id="gust" min="0" max="80">
+      <label>Inside temp <b id="tV"></b> °C, humidity <b id="rhV"></b>%</label>
+      <input type="range" id="tIn" min="-15" max="55"><input type="range" id="rhIn" min="10" max="100">
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>What happened</h2>
+    <ul class="log" id="log"></ul>
+  </section>
+</main>
+
+<script>
+let pin = localStorage.getItem("podPin") || "";
+let lastSim = null;
+const $ = id => document.getElementById(id);
+const row = (k, v, cls) => `<div class="row"><span>${k}</span><span class="${cls||""}">${v}</span></div>`;
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const hhmm = t => new Date(t * 1000).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit", second:"2-digit"});
+
+async function post(path, body) {
+  const r = await fetch(path, {method:"POST", headers:{"Content-Type":"application/json","X-Pod-Pin":pin},
+                               body: JSON.stringify(body)});
+  if (r.status === 403) {
+    pin = prompt("Pod PIN") || "";
+    localStorage.setItem("podPin", pin);
+    return {ok:false, message:"Enter the PIN and try again"};
+  }
+  return r.json();
+}
+
+document.querySelectorAll("button[data-act]").forEach(b => b.onclick = async () => {
+  const body = {action: b.dataset.act};
+  if (body.action === "press") body.ms = +$("pressMs").value;
+  const r = await post("/api/action", body);
+  $("msg").textContent = r.message || "";
+  refresh();
+});
+$("scene").onchange = async () => { await post("/api/action", {action:"scene", name:$("scene").value}); };
+
+function relayButtons(s) {
+  const names = ["seestar","fan","spare"];
+  $("relays").innerHTML = names.map(n => {
+    const on = s.relays && s.relays[n];
+    const ov = s.relay_override && s.relay_override[n];
+    return `<button class="${on?"on":""}" data-relay="${n}">${n}: ${on?"on":"off"}${ov===null?" (auto)":""}</button>`;
+  }).join("");
+  $("relays").querySelectorAll("button").forEach(b => b.onclick = async () => {
+    const n = b.dataset.relay, ov = s.relay_override[n];
+    const next = ov === null ? "on" : ov === true ? "off" : "auto";
+    await post("/api/action", {action:"relay", name:n, value: next === "auto" ? "" : next});
+    refresh();
+  });
+}
+
+const SIM_TOGGLES = [
+  ["rain", "Rain"], ["power_cut", "Wall power cut"], ["rain_sensor_unplugged", "Unplug rain sensor"],
+  ["pi_frozen", "Freeze the Pi"], ["button", "Hold close button"], ["battery_low", "Battery low"],
+];
+function simUI(sim) {
+  $("simCard").classList.remove("hidden");
+  $("simTag").classList.remove("hidden");
+  let html = SIM_TOGGLES.map(([k, label]) =>
+    `<button class="${sim[k]?"on":""}" data-sim="${k}">${label}${sim[k]?" ✓":""}</button>`).join("");
+  html += `<button class="${sim.jam_at!==null?"on":""}" data-jam>Jam the lid at 60°${sim.jam_at!==null?" ✓":""}</button>`;
+  html += `<button class="${sim.broken_wire?"on":""}" data-wire>Break closed-switch wire${sim.broken_wire?" ✓":""}</button>`;
+  $("simButtons").innerHTML = html;
+  $("simButtons").querySelectorAll("[data-sim]").forEach(b => b.onclick = async () => {
+    await post("/api/sim", {[b.dataset.sim]: !sim[b.dataset.sim]}); refresh(); });
+  $("simButtons").querySelector("[data-jam]").onclick = async () => {
+    await post("/api/sim", {jam_at: sim.jam_at === null ? 60 : ""}); refresh(); };
+  $("simButtons").querySelector("[data-wire]").onclick = async () => {
+    await post("/api/sim", {broken_wire: sim.broken_wire ? "" : "closed"}); refresh(); };
+  if (!lastSim) {
+    $("cloud").value = sim.cloud; $("rainPct").value = sim.rain_pct; $("gust").value = sim.gust;
+    if (sim.inside) { $("tIn").value = sim.inside[0]; $("rhIn").value = sim.inside[1]; }
+  }
+  $("cloudV").textContent = $("cloud").value; $("rainPctV").textContent = $("rainPct").value;
+  $("gustV").textContent = $("gust").value; $("tV").textContent = $("tIn").value; $("rhV").textContent = $("rhIn").value;
+  $("strip").innerHTML = (sim.leds || []).map(c => `<i style="background:${c}"></i>`).join("");
+  lastSim = sim;
+}
+["cloud","rainPct","gust"].forEach(id => $(id).onchange = () =>
+  post("/api/sim", {cloud:+$("cloud").value, rain_pct:+$("rainPct").value, gust:+$("gust").value}));
+["tIn","rhIn"].forEach(id => $(id).onchange = () => post("/api/sim", {inside:[+$("tIn").value, +$("rhIn").value]}));
+
+function render(s) {
+  const p = s.pico;
+  $("modeTag").textContent = "mode: " + (s.mode === "demo" ? "NEAF demo" : s.mode);
+  $("linkTag").textContent = p ? "lid guard connected" : "lid guard not answering";
+  $("linkTag").className = "tag " + (p ? "ok" : "bad");
+  const angle = p && p.angle !== null ? p.angle : (p && p.lid === "closed" ? 0 : 0);
+  $("lidArm").setAttribute("transform", `rotate(${-Math.min(angle, 160)} 180 67)`);
+  $("lidState").textContent = p ? (p.lid + (p.angle !== null ? ` · ${p.angle.toFixed(0)}°` : "")) : "unknown";
+  let why = "";
+  if (p && p.fault) why = "Fault: " + p.fault + ". Fix it, then press Clear.";
+  else if (p && p.lockout) why = "Opening blocked: " + p.lockout + ". Press Clear when sorted.";
+  else if (s.not_open_because) why = "Staying closed: " + s.not_open_because;
+  else if (s.observing_ok) why = "";
+  $("lidWhy").textContent = why;
+
+  if (p) {
+    const reasons = p.reasons.length ? p.reasons.join(", ") : "none";
+    $("safety").innerHTML =
+      row("Close reasons now", esc(reasons), p.reasons.length ? "bad" : "ok") +
+      row("Rain (sensor pin / serial)", `${p.rainpin ? "wet" : "dry"} / ${p.rg9}`, p.rain ? "bad" : "ok") +
+      row("Wall power", p.ac ? "on" : "off", p.ac ? "ok" : "bad") +
+      row("Pi heartbeat", p.pi ? "alive" : "silent", p.pi ? "ok" : "bad") +
+      row("Limit switches (closed / open)", `${p.csw ? "pressed" : "free"} / ${p.osw ? "pressed" : "free"}`) +
+      row("Motor current", p.amps.toFixed(2) + " A") +
+      row("Homed", p.homed ? "yes" : "no", p.homed ? "ok" : "warn") +
+      row("Last close by", esc(p.last_close || "none"));
+  } else {
+    $("safety").innerHTML = row("Lid guard", "not answering on the serial wire", "bad");
+  }
+
+  const w = s.weather || {};
+  $("weather").innerHTML =
+    row("Sun", s.sun_alt === null ? "set your location" : `${s.sun_alt}° ${s.night ? "(night)" : "(day)"}`) +
+    row("Cloud now", w.cloud === null || w.cloud === undefined ? "?" : w.cloud + "%") +
+    row("Rain chance next hour", w.rain_pct === null || w.rain_pct === undefined ? "?" : w.rain_pct + "%") +
+    row("Gusts", w.gust === null || w.gust === undefined ? "?" : w.gust + " km/h") +
+    row("Forecast age", w.age_min === null || w.age_min === undefined ? "none yet" : w.age_min + " min") +
+    row("Verdict", w.close ? "close" : w.pause ? "pause" : w.ok_to_open ? "fine" : "don't open",
+        w.close ? "bad" : w.ok_to_open ? "ok" : "warn") +
+    (w.reasons && w.reasons.length ? row("Why", esc(w.reasons.join("; "))) : "") +
+    (s.weather_error ? row("Weather error", esc(s.weather_error), "warn") : "");
+
+  const i = s.inside;
+  $("inside").innerHTML =
+    (i ? row("Temperature", i.temp_c.toFixed(1) + " °C") + row("Humidity", i.rh.toFixed(0) + "%") +
+         row("Dew point", i.dew_c + " °C") : row("Sensor", "no reading", "warn")) +
+    (s.inside_problems.length ? row("Problems", esc(s.inside_problems.join(", ")), "bad") : "") +
+    row("Battery", s.battery_low ? "LOW" : "fine", s.battery_low ? "bad" : "ok") +
+    row("Seestar answering", s.seestar_reachable === null ? "not checked" : s.seestar_reachable ? "yes" : "no") +
+    row("Lights", s.lights);
+  relayButtons(s);
+
+  const log = [...(s.alerts || []).map(a => [a.time, a.text, "warn"]),
+               ...(s.events || []).map(e => [e.time, e.text, ""])].sort((a, b) => b[0] - a[0]).slice(0, 30);
+  $("log").innerHTML = log.map(([t, x, c]) => `<li class="${c}"><time>${hhmm(t)}</time>${esc(x)}</li>`).join("");
+  if (s.sim) simUI(s.sim);
+}
+
+async function refresh() {
+  try { render(await (await fetch("/api/status")).json()); }
+  catch (e) { $("linkTag").textContent = "page can't reach the pod"; $("linkTag").className = "tag bad"; }
+}
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>
