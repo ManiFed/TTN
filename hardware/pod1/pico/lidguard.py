@@ -348,7 +348,11 @@ class LidGuard:
         if reasons:
             if self.want_open:
                 self.want_open = False
-            if self.state in (OPEN, OPENING, STOPPED) and self.state != FAULT:
+            # A lid stopped by a closing jam keeps its retry delay: the
+            # retry below restarts the close when it's due.
+            restart = self.state in (OPEN, OPENING) or (
+                self.state == STOPPED and self.retry_at is None)
+            if restart:
                 self.close_reason = reasons[0]
                 self._event("closing: " + ",".join(reasons))
                 self._begin_move(CLOSING, now, count)

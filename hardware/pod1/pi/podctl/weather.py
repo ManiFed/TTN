@@ -193,12 +193,13 @@ class FakeWeather:
         self.cloud = cloud
         self.rain_pct = rain_pct
         self.gust = gust
+        self.age_min = 0.0          # how old the pretend forecast is
         self.last_error = ""
         self.rule = CloudRule(cfg["weather"])
 
     def snapshot_now(self, now):
         base = int(now // 3600 * 3600)
-        return {"fetched": now, "cloud": self.cloud, "precip_mm": 0, "gust": self.gust,
+        return {"fetched": now - self.age_min * 60, "cloud": self.cloud, "precip_mm": 0, "gust": self.gust,
                 "temp_c": 5, "rh": 70,
                 "hours": [{"time": base + i * 3600, "cloud": self.cloud,
                            "rain_pct": self.rain_pct, "gust": self.gust} for i in range(4)]}

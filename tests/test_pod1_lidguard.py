@@ -174,6 +174,21 @@ def test_closing_jam_that_clears_is_retried():
     assert not p.guard.fault
 
 
+def test_closing_jam_during_rain_keeps_its_retry_delay():
+    p = make()
+    open_lid(p)
+    p.world.jam_close_at = 80.0
+    p.world.rain = True
+    beat(p, 1500)
+    assert p.guard.state == "stopped"
+    assert p.guard.retry_at is not None
+    assert not p.guard.fault
+    p.world.jam_close_at = None
+    beat(p, 6000)
+    assert p.guard.state == "closed"
+    assert not p.guard.fault
+
+
 def test_open_refused_while_close_retry_pending():
     p = make()
     open_lid(p)

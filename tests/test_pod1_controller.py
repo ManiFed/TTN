@@ -125,6 +125,27 @@ def test_auto_closes_for_rain_chance_and_gusts():
     assert pod.lid == "open"
 
 
+def test_auto_keeps_an_open_lid_open_while_forecast_is_getting_old():
+    """45 to 60 minutes old: don't open, but don't close an open lid either."""
+    pod = Pod(mode="auto")
+    pod.run(15)
+    assert pod.lid == "open"
+    pod.weather.age_min = 50
+    pod.run(10)
+    assert pod.lid == "open"
+    assert "forecast getting old" in pod.ctl.summary["not_open_because"]
+    pod.weather.age_min = 65
+    pod.run(10)
+    assert pod.lid == "closed"
+    # A closed lid doesn't open on a getting-old forecast.
+    pod.weather.age_min = 50
+    pod.run(15)
+    assert pod.lid == "closed"
+    pod.weather.age_min = 0
+    pod.run(15 + pod.cfg["reopen_delay_min"] * 60, step_ms=500)
+    assert pod.lid == "open"
+
+
 def test_auto_waits_after_a_safety_close():
     pod = Pod(mode="auto")
     pod.run(15)
@@ -307,3 +328,29 @@ def test_web_page_and_pin():
     finally:
         server.shutdown()
         server.httpd.server_close()
+
+
+def test_real_hardware_reads_raw_pin_levels():
+    """gpiozero reports a grounded pull-up input as value 1; the RG-9 and
+    battery-low contacts are wired active-low, so the readers use the raw
+    level. Runs only where gpiozero is installed (its mock pins, no Pi)."""
+    pytest.importorskip("gpiozero")
+    from gpiozero import Device
+    from gpiozero.pins.mock import MockFactory
+
+    from podctl.hw import RealHardware
+
+    old = Device.pin_factory
+    Device.pin_factory = MockFactory()
+    try:
+        cfg = config_mod.load()
+        hw = RealHardware(cfg)
+        rain = Device.pin_factory.pin(cfg["pins"]["rain"])
+        batt = Device.pin_factory.pin(cfg["pins"]["battery_low"])
+        assert not hw.read_rain() and not hw.read_battery_low()
+        rain.drive_low()
+        batt.drive_low()
+        assert hw.read_rain() and hw.read_battery_low()
+    finally:
+        Device.pin_factory.close()
+        Device.pin_factory = old

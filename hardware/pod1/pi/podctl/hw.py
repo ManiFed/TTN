@@ -124,12 +124,14 @@ class RealHardware:
             dev.off()
         self.relays[name] = bool(on)
 
+    # gpiozero flips .value for pull_up=True inputs (a grounded pin reads 1),
+    # so read the raw electrical level from the pin itself: 0 means low.
     def read_rain(self):
-        return self._rain.value == 0
+        return self._rain.pin.state == 0
 
     def read_battery_low(self):
-        v = self._batt.value
-        return v == 0 if self.cfg["battery_low_reads_low"] else v == 1
+        level = self._batt.pin.state
+        return level == 0 if self.cfg["battery_low_reads_low"] else level == 1
 
     def read_inside(self):
         try:

@@ -199,6 +199,7 @@ class Controller:
 
         # What do we want?
         paused = False
+        keep_open = False
         want_open, why = False, ""
         if self.battery_low_since is not None:
             why = "battery low"
@@ -216,6 +217,10 @@ class Controller:
                 blockers.append("no location set")
             elif not night:
                 blockers.append("daytime (sun %.0f°)" % sun)
+            # A getting-old forecast (or a missing cloud figure) stops a new
+            # opening but doesn't close a lid that's already open; only
+            # wv["close"] does that.
+            weather_hold = not wv["ok_to_open"] and not wv["close"]
             if not wv["ok_to_open"]:
                 blockers.extend(wv["reasons"] or ["weather"])
             blockers.extend(inside_bad)
@@ -227,8 +232,14 @@ class Controller:
             want_open = not blockers
             why = "; ".join(blockers)
             paused = want_open and wv["pause"]
+            others = len(blockers) - len(wv["reasons"] or ["weather"])
+            if (weather_hold and others == 0 and st is not None
+                    and st["lid"] in ("open", "opening") and st["want"]):
+                keep_open = True
+                why = "staying open: " + why
 
-        hold = self.mode == "manual" and self.manual_target == "hold" and self.battery_low_since is None
+        hold = ((self.mode == "manual" and self.manual_target == "hold" or keep_open)
+                and self.battery_low_since is None)
         if st is not None and not hold:
             if want_open:
                 if st["lid"] in ("closed", "stopped") and not st["want"] and not st["why"]:
