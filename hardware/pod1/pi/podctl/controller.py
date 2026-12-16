@@ -177,6 +177,11 @@ class Controller:
                     self.manual_target = "closed"
                     self.alert("Open request dropped: %s. Press Open again when it's clear."
                                % ", ".join(r.replace("-", " ") for r in st["reasons"]), now)
+            if (self.mode == "manual" and self.manual_target == "open"
+                    and st["lid"] in ("closed", "stopped")
+                    and st["why"] == "rain-sensor-degraded"):
+                self.manual_target = "hold"
+                self.alert("Open request dropped: rain sensor degraded. Press Open again when it's clear.", now)
             if (self.prev_lid in OPENISH and st["lid"] == "closing"
                     and st["last_close"] not in ("", "pi")):
                 self.manual_target = "closed"
