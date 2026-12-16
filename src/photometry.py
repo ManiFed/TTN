@@ -248,6 +248,18 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
             "Ignoring stale config photometry.target %r: FITS OBJECT=%r (issue #193)",
             tgt_cfg.get("name") or tgt_cfg.get("auid"), _hdr_obj)
         tgt_cfg = {}
+    elif (_cfg_names and not tgt_cfg.get("_explicit")
+          and _hdr_obj.casefold() not in _cfg_names):
+        # A placeholder OBJECT ("Manual RA 23.7322h") pointed far from the
+        # standing target is some other field, not a miss of that target
+        # (Starfront 2026-12-15: a test frame at RA 356° was photometered as
+        # T CrB and an empty-field recenter tried to slew there).
+        sep = _standing_target_separation(tgt_cfg, header_ra, header_dec)
+        if sep is not None and sep > _STANDING_TARGET_MAX_SEP_DEG:
+            logger.warning(
+                "Ignoring config photometry.target %r: frame %r points %.1f° away",
+                tgt_cfg.get("name") or tgt_cfg.get("auid"), _hdr_obj or "", sep)
+            tgt_cfg = {}
     override_name = str(tgt_cfg.get("name") or "").strip()
     override_auid = str(tgt_cfg.get("auid") or "").strip()
     has_target_override = bool(override_name or override_auid)
@@ -305,6 +317,7 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
     force_solve      = bool(phot_cfg.get("force_plate_solve", False))
     wcs_source = _ensure_wcs(
         fits_path, ra_deg, dec_deg,
+        pointing=(_coord(header_ra), _coord(header_dec)),
         solver=solver,
         astap_path=astap_path,
         solve_field_path=solve_field_path,
@@ -1338,6 +1351,21 @@ def _mark_solved_wcs_source(fits_path: str, source: str) -> None:
                        os.path.basename(fits_path), exc)
 
 
+_STANDING_TARGET_MAX_SEP_DEG = 10.0
+
+
+def _standing_target_separation(tgt_cfg: dict, header_ra, header_dec) -> Optional[float]:
+    """Degrees between a config target and a frame's RA/DEC headers, or None."""
+    try:
+        ra1, dec1 = math.radians(float(tgt_cfg["ra_deg"])), math.radians(float(tgt_cfg["dec_deg"]))
+        ra2, dec2 = math.radians(float(header_ra)), math.radians(float(header_dec))
+    except (KeyError, TypeError, ValueError):
+        return None
+    c = (math.sin(dec1) * math.sin(dec2)
+         + math.cos(dec1) * math.cos(dec2) * math.cos(ra1 - ra2))
+    return math.degrees(math.acos(max(-1.0, min(1.0, c))))
+
+
 def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
                 *,
                 solver: str = "astap",
@@ -1345,7 +1373,8 @@ def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
                 solve_field_path: str = "solve-field",
                 search_radius: float = 10.0,
                 pixel_scale: Optional[float] = None,
-                force: bool = False) -> Optional[str]:
+                force: bool = False,
+                pointing: Optional[tuple] = None) -> Optional[str]:
     """
     Ensure the FITS file has a valid WCS, plate-solving if needed.
 
@@ -1447,6 +1476,10 @@ def _ensure_wcs(fits_path: str, ra_deg: float, dec_deg: float,
     # telescope pointing + pixel scale (issue #134). Prefer configured scale;
     # default to Seestar S50 2.4"/px so AUID/target photometry can still place
     # VSP comps (quality will warn via wcs_source=pointing).
+    # The frame's own RA/DEC is where the telescope pointed; ra_deg/dec_deg
+    # are the target's, only a solve hint.
+    if pointing and pointing[0] is not None and pointing[1] is not None:
+        ra_deg, dec_deg = float(pointing[0]), float(pointing[1])
     try:
         scale = float(pixel_scale) if pixel_scale not in (None, "") else 2.4
     except (TypeError, ValueError):

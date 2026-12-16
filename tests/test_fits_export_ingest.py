@@ -427,7 +427,7 @@ class PhotometryConfigAuidOverrideTest(unittest.TestCase):
 
             cfg = {"photometry": {
                 "target": {"name": "SS Cyg", "auid": "000-BCP-220",
-                           "ra_deg": 10.0, "dec_deg": 80.0},
+                           "ra_deg": 325.68, "dec_deg": 43.59},
                 "pixel_scale": 2.4,
                 "comparison_catalogs": ["aavso"],
             }}
