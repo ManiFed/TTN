@@ -1,4 +1,4 @@
-"""Seestar native control (TCP 4700, newline-delimited JSON-RPC): park only.
+"""Seestar native control (TCP 4700, newline-delimited JSON-RPC).
 
 The Seestar's ALPACA driver on older firmware answers Park with error 1024
 "not implemented" (issue #203), so the safety stop could only switch
@@ -10,6 +10,7 @@ completion as a ``ScopeHome`` event, and ``get_device_state`` then shows
 Method names and the completion signal follow the community references:
 smart-underworld/seestar_alp (device/seestar_device.py, simulator,
 emulator/stubs/stub_mount.c) and irjudson/seestar-api.
+Manual clock recovery uses the same ``pi_set_time`` command as Seestar startup.
 
 Firmware 7.18+ requires a signed challenge (``get_verify_str`` then
 ``verify_client``) before it accepts commands. This module never ships a
@@ -31,6 +32,7 @@ import json
 import logging
 import socket
 import time
+from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -252,6 +254,15 @@ class SeestarRpcClient:
 
     # ── mount ────────────────────────────────────────────────────────────
 
+    def set_utc_time(self) -> None:
+        """Send the calendar fields used by the Seestar startup sequence."""
+        now = datetime.now(timezone.utc)
+        self.call("pi_set_time", {
+            "year": now.year, "mon": now.month, "day": now.day,
+            "hour": now.hour, "min": now.minute, "sec": now.second,
+            "time_zone": "UTC",
+        })
+
     def arm_closed(self) -> Optional[bool]:
         """``mount.close`` from get_device_state, or None if not reported."""
         reply = self.call("get_device_state")
@@ -302,7 +313,7 @@ class SeestarRpcClient:
 
 
 class SeestarNativeMount:
-    """Opens a fresh native session per park/unpark (they are rare)."""
+    """Opens a fresh native session per operation."""
 
     def __init__(self, host: str, port: int = SEESTAR_CONTROL_PORT, *,
                  key_path: Optional[str] = None,
@@ -324,3 +335,7 @@ class SeestarNativeMount:
     def unpark(self) -> None:
         with self._session() as rpc:
             rpc.move_to_horizon(timeout=self._timeout)
+
+    def set_utc_time(self) -> None:
+        with self._session() as rpc:
+            rpc.set_utc_time()
