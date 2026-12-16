@@ -496,8 +496,11 @@ class Campaign:
                            timeout=60)
         if r.status_code >= 400:
             raise StepFailed(f"{label}: /api/slew {r.status_code} {r.text[:300]}")
-        if not wait_for(self._arrived(ra_h, dec), self.slew_timeout_s, 1.0):
+        arrived = self._arrived(ra_h, dec)
+        if not wait_for(arrived, self.slew_timeout_s, 1.0):
             raise StepFailed(f"{label}: still slewing after {self.slew_timeout_s:.0f} s")
+        if arrived.unreachable:
+            raise StepFailed(f"{label}: NodeAgent stopped answering during the goto")
         self.armed.set()
         tel = self.node.telescope(fresh=True)
         err = skymath.angular_separation_deg(float(tel["ra"]) * 15.0, float(tel["dec"]),
@@ -519,12 +522,18 @@ class Campaign:
         reads only count once motion was seen, the mount is at the target,
         or ``slew_start_s`` has passed. The watchdog arms on the first
         motion: until then the old position is not the goto's doing."""
-        start = time.monotonic()
+        start = last_ok = time.monotonic()
         moved = False
 
         def poll() -> bool:
-            nonlocal moved
-            tel = self.node.telescope(fresh=True)
+            nonlocal moved, last_ok
+            try:
+                tel = self.node.telescope(fresh=True)
+            except Exception:  # noqa: BLE001
+                # The watchdog is not armed yet, so give up here as it would.
+                poll.unreachable = time.monotonic() - last_ok > 20.0
+                return poll.unreachable
+            last_ok = time.monotonic()
             if tel.get("slewing") or tel.get("busy"):
                 moved = True
                 self.armed.set()
@@ -536,6 +545,7 @@ class Campaign:
             return skymath.angular_separation_deg(
                 float(tel["ra"]) * 15.0, float(tel["dec"]), ra_h * 15.0, dec) <= 0.2
 
+        poll.unreachable = False
         return poll
 
     def _settled(self) -> bool:

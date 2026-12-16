@@ -513,3 +513,31 @@ def test_the_watchdog_ignores_the_old_position_before_a_goto_starts():
     assert res.ok, [(s.name, s.detail) for s in res.failed]
     assert not res.emergency_parks
     assert armed_before_motion and not armed_before_motion[0]
+
+
+def test_a_node_that_stops_answering_mid_goto_is_parked(monkeypatch):
+    env = _env()
+    node = FakeNode(env)
+    camp = _campaign(node, env)
+    clock = [1000.0]
+    monkeypatch.setattr(cmp.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(cmp.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    orig_post, orig_tel = node.post, node.telescope
+    down = []
+
+    def post(path, body=None, **kw):
+        if path == "/api/slew" and isinstance((body or {}).get("ra"), float):
+            down.append(1)
+            return _Resp(200)
+        return orig_post(path, body, **kw)
+
+    def telescope(fresh=False):
+        if down:
+            raise ConnectionError("node gone")
+        return orig_tel(fresh)
+
+    node.post, node.telescope = post, telescope
+    camp._park_via_node = lambda entry: True
+    res = camp.run()
+    assert "stopped answering" in res.failed[0].detail
+    assert res.emergency_parks
