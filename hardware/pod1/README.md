@@ -19,7 +19,7 @@ The bench test, stage by stage, is in [BENCH_TEST.md](BENCH_TEST.md).
 The lid guard (`pico/lidguard.py`) keeps the lid closed unless all of these are true:
 
 - the Pi asked to open, and has sent something in the last 60 s;
-- the rain sensor's OUT pin is dry **and** its serial port answered its last poll;
+- the rain sensor's OUT pin is dry **and** its serial port reports dry without degradation;
 - wall power is on (the DRC-100A's "AC OK" contact, ignoring blips under 1 s);
 - the lid has homed since start-up;
 - nothing is latched (no fault, no lockout).
@@ -29,6 +29,10 @@ or the manual close button closes the lid **and forgets the Pi's request to
 open**. The Pi has to check the weather again and ask again. In manual mode
 that means pressing Open again; in auto mode the Pi waits 10 minutes after
 everything is clear before it asks.
+
+A degraded serial reading without rain inhibits opening but does not by
+itself close an already-open lid. An optics warning inhibits opening until
+the sensor resets and sends a healthy reading.
 
 Motion:
 
@@ -144,7 +148,7 @@ The Pico sends `ST key=value ...` twice a second, `EV <text>` for events and
 - **Fuses:** 10 A on the battery lead, 7.5 A on the motor driver feed, 5 A on each regulator input. Fit them before the first power-up, not later.
 - **Service switch:** a toggle in the driver's 12 V feed. Off whenever hands are near the motor, the flag or (later) the lid. The software cannot override it.
 - **The motor is strong.** Keep fingers off the spinning shaft and the flag.
-- **Bench jams:** at bench speed (20% duty, no worm drive) a stalled motor only draws about 2 A, below the 4 A current limit. On the bench the encoder stall check (0.6 s with no counts) is what stops it. The 4 A limit matters once the worm drive and higher duty are in.
+- **Current protection:** the software watches drive-phase current peaks and encoder stalls. Verify the 4 A software threshold on the bench and set the independent hardware current limit with the G2's VREF; PWM duty does not set the current limit.
 
 ## What was tested, and what wasn't
 
@@ -161,6 +165,6 @@ Not tested, and only the bench can check:
 - The RG-9's serial reply format. The code expects `R 0` / `R 1` style lines; anything else shows on the page as "rg9 said: ...".
 - Which way the DRC-100A's AC OK and battery-low contacts read.
 - Which way the motor turns for "open" and which way the encoder counts.
-- How long a servo press turns the Seestar on (auto power-on is off until you set `seestar.auto_power_on`).
+- Whether the default 2 s servo press turns the Seestar on reliably (auto power-on is off until you set `seestar.auto_power_on`).
 - Whether the Seestar answers on port 4700 for the "is it on?" check.
 - The LED strip, relays and SHT45 on the real Pi.

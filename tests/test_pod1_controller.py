@@ -86,6 +86,39 @@ def test_manual_open_dropped_after_safety_close():
     assert any("dropped" in text for _, text in pod.ctl.alerts)
 
 
+def test_manual_open_interrupted_by_degraded_rain_needs_new_request():
+    pod = Pod()
+    pod.run(3)
+    assert pod.ctl.request("open", now=pod.t)[0]
+    pod.run(0.5)
+    assert pod.lid == "opening"
+
+    pico = pod.link.pico
+    pico.guard.rg9.feed_line(pico.now, "R 0 TooCold")
+    pod.run(1)
+    assert pod.lid == "stopped"
+
+    pico.guard.rg9.feed_line(pico.now, "R 0")
+    pod.run(15)
+    assert pod.lid == "stopped"
+    assert pod.ctl.request("open", now=pod.t)[0]
+    pod.run(5)
+    assert pod.lid == "open"
+
+
+def test_degraded_rain_does_not_close_an_already_open_manual_lid():
+    pod = Pod()
+    pod.run(3)
+    assert pod.ctl.request("open", now=pod.t)[0]
+    pod.run(5)
+    assert pod.lid == "open"
+    pico = pod.link.pico
+    pico.guard.rg9.feed_line(pico.now, "R 0 TooCold")
+    pod.run(5)
+    assert pod.lid == "open"
+    assert pod.ctl.manual_target == "open"
+
+
 def test_stop_holds_then_close_works():
     pod = Pod()
     pod.run(3)
@@ -301,6 +334,7 @@ def test_seestar_auto_power_on_presses_and_gives_up():
     pod.hw.seestar_on = False
     pod.run(15 * 60, step_ms=500)
     assert len(pod.link.pico.presses) == 2
+    assert pod.link.pico.presses == [2000, 2000]
 
 
 def test_seestar_auto_power_on_does_not_press_on_low_battery():
@@ -370,6 +404,7 @@ def test_web_page_and_pin():
     try:
         page = urllib.request.urlopen(base + "/").read().decode()
         assert "Telescope Net pod" in page
+        assert 'id="pressMs" type="number" value="2000"' in page
         st = json.loads(urllib.request.urlopen(base + "/api/status").read())
         assert st["pico"]["lid"] == "closed" and st["pin_required"]
         req = urllib.request.Request(base + "/api/action", data=b'{"action":"open"}',

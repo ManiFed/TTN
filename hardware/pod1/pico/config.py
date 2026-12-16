@@ -51,8 +51,10 @@ HOME_TIMEOUT_MS = 60000   # homing may not take longer
 RETRY_DELAY_MS = 2000     # wait before the one retry after a closing jam
 WRONG_WAY_COUNTS = 40     # counts the wrong way that mean the encoder is reversed
 
-# Current sense: the Pololu G2 18v17 reports about 20 mV per amp, on top of a
-# small offset that the guard measures at start-up with the motor stopped.
+# G2 18v17 CS is low while braking, not a valid zero-current calibration.
+# Use Pololu's nominal drive-mode offset unless measured with PWM high
+# and the motor disconnected. Set the hardware current limit at VREF.
+CURRENT_SENSE_OFFSET_V = 0.050
 CURRENT_SENSE_V_PER_A = 0.020
 
 # -------------------------------------------------------------- safety inputs --
