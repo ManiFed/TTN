@@ -533,12 +533,25 @@ class Telescope:
             logger.warning(
                 "Park unsupported by this driver — stopping tracking first"
             )
-            self.set_tracking(False)
+            stop_error: Optional[AlpacaError] = None
+            try:
+                self.set_tracking(False)
+            except AlpacaError as exc:
+                # A Seestar refuses to stop tracking that is already off
+                # (1279 SET_SCOPE_SET_TRACK_STATE fail). That must not keep
+                # the arm open: go by what the mount reports.
+                logger.warning("Tracking stop rejected (%s); checking the mount", exc)
+                stop_error = exc
             # Some drivers acknowledge the command before applying it, and
             # some report a successful PUT without changing tracking at all.
             # Do not report the fallback as successful until the device itself
             # confirms the state change.
-            self._confirm_tracking_stopped()
+            try:
+                self._confirm_tracking_stopped()
+            except TimeoutError:
+                if stop_error is not None:
+                    raise stop_error
+                raise
             logger.info("Tracking stop confirmed by mount")
             native = getattr(self, "_native", None)
             if native is None:

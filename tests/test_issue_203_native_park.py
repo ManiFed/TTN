@@ -315,6 +315,45 @@ class TelescopeNativeParkTests(unittest.TestCase):
         self.assertTrue(t.is_parked())                 # without trusting atpark
         self.assertIn("scope_park", t.last_park_detail)
 
+    def test_rejected_tracking_stop_on_a_stopped_mount_still_closes_the_arm(self):
+        # Starfront 2026-12-15: the S50 answered 1279 to Tracking=false with
+        # tracking already off, and park gave up with the arm open.
+        t = _tel_without_park()
+
+        def put(action, **kw):
+            if action in ("park", "unpark"):
+                raise _alpaca_err(NOT_IMPLEMENTED)
+            if action == "tracking":
+                raise _alpaca_err(1279)
+
+        t._c._put.side_effect = put
+        native = MagicMock()
+        t.set_native_mount(native)
+        with patch("alpaca.telescope.time.sleep"):
+            self.assertEqual(t.park(), PARK_PARKED)
+        native.park.assert_called_once_with()
+
+    def test_rejected_tracking_stop_on_a_tracking_mount_raises(self):
+        t = _tel_without_park()
+
+        def put(action, **kw):
+            if action in ("park", "unpark"):
+                raise _alpaca_err(NOT_IMPLEMENTED)
+            if action == "tracking":
+                raise _alpaca_err(1279)
+
+        t._c._put.side_effect = put
+        t._c._get.side_effect = lambda attr, **kw: True
+        native = MagicMock()
+        t.set_native_mount(native)
+        clock = iter(i * 0.5 for i in range(1000))
+        with patch("alpaca.telescope.time.sleep"), \
+                patch("alpaca.telescope.time.monotonic", side_effect=lambda: next(clock)):
+            with self.assertRaises(AlpacaError) as ctx:
+                t.park()
+        self.assertEqual(ctx.exception.code, 1279)
+        native.park.assert_not_called()
+
     def test_native_failure_is_reported_not_faked(self):
         t = _tel_without_park()
         native = MagicMock()
