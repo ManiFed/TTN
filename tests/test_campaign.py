@@ -365,6 +365,9 @@ class FakeArm:
         self.parks += 1
         self.is_closed = self.folds
 
+    def unpark(self):
+        self.is_closed = False
+
 
 def _stock_seestar(node, park_code=500):
     """NodeAgent v1.0.190 on a stock S50: unpark opens the arm, park fails."""
@@ -463,3 +466,16 @@ def test_native_park_only_goes_to_an_allowed_host(monkeypatch):
     with pytest.raises(cmp.HostNotAllowed):
         arm.closed()
     assert touched == []
+
+
+def test_a_natively_folded_arm_is_opened_before_tracking():
+    # The NodeAgent reports unparked after a native fold, so its unpark is skipped.
+    env = _env()
+    node = FakeNode(env)
+    node.tel["parked"] = False
+    arm = FakeArm()
+    _stock_seestar(node, park_code=200)
+    res = _campaign(node, env, arm=arm).run()
+    assert res.ok, [(s.name, s.detail) for s in res.failed]
+    assert "native" in res.steps[2].detail
+    assert arm.parks == 1 and res.parked_at_end is True

@@ -243,7 +243,8 @@ For a Seestar, add `--seestar-native`. A stock Seestar has no Alpaca
 Park, and a NodeAgent without the #203 fix can leave its arm open. With
 this flag, every park (the final one, emergency parks and the end-of-run
 check) folds the arm with the Seestar's native `scope_park` (TCP 4700)
-unless `get_device_state` already reports `mount.close: true`. It only
+unless `get_device_state` already reports `mount.close: true`, and opens
+a natively folded arm with `scope_move_to_horizon` before tracking. It only
 connects to the NodeAgent's allowed host. The run counts as parked only
 once the arm reports closed. If the NodeAgent's own park fails, the park
 step still fails, even when the native fold closes the arm.

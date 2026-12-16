@@ -231,6 +231,11 @@ class SeestarArm:
         from alpaca.seestar_rpc import SeestarNativeMount
         SeestarNativeMount(self.host).park()
 
+    def unpark(self) -> None:
+        self._check()
+        from alpaca.seestar_rpc import SeestarNativeMount
+        SeestarNativeMount(self.host).unpark()
+
 
 def wait_for(pred: Callable, timeout: float, interval: float = 0.5):
     deadline = time.monotonic() + timeout
@@ -595,6 +600,14 @@ class Campaign:
 
     def s_unpark(self) -> dict:
         if not self.node.telescope(fresh=True).get("parked"):
+            # After a native fold the NodeAgent still reports unparked.
+            if self.arm is not None and self.arm.closed():
+                self.arm.unpark()
+                if self.arm.closed():
+                    raise StepFailed("Seestar arm still closed after native unpark")
+                if not wait_for(self._settled, self.slew_timeout_s, 1.0):
+                    raise StepFailed(f"still slewing {self.slew_timeout_s:.0f} s after unpark")
+                return {"_detail": "arm opened by native scope_move_to_horizon"}
             return {"_detail": "already unparked"}
         r = self.node.post("/api/telescope/unpark")
         if r.status_code >= 400:
