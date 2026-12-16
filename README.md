@@ -540,6 +540,8 @@ browser, copy the cookie string from the developer tools, and export it as
 cookie from `aavso.session_cookie`, which expands `${AAVSO_SESSION_COOKIE}`;
 `cloud/config.production.yaml` ships that key, but `cloud/config.yaml` does not,
 so add `session_cookie: '${AAVSO_SESSION_COOKIE}'` under `aavso` there.
+If an existing `aavso.submit_url` points to the retired
+`https://www.aavso.org/apps/webobs/submit/` endpoint, TTN uses WebObs 2.0 instead.
 
 **Where submission happens.** When `cloud.enabled` is true, the cloud owns
 AAVSO submission (one network batch under a single OBSCODE) and the node only
