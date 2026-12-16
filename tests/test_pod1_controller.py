@@ -263,6 +263,7 @@ def test_seestar_auto_power_on_presses_and_gives_up():
     pod.hw.seestar_on = False
     pod.run(15 * 60, step_ms=500)
     assert len(pod.link.pico.presses) == 2
+    assert pod.link.pico.presses == [2000, 2000]
 
 
 def test_demo_cycles():
@@ -314,6 +315,7 @@ def test_web_page_and_pin():
     try:
         page = urllib.request.urlopen(base + "/").read().decode()
         assert "Telescope Net pod" in page
+        assert 'id="pressMs" type="number" value="2000"' in page
         st = json.loads(urllib.request.urlopen(base + "/api/status").read())
         assert st["pico"]["lid"] == "closed" and st["pin_required"]
         req = urllib.request.Request(base + "/api/action", data=b'{"action":"open"}',

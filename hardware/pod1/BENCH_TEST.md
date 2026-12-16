@@ -51,7 +51,7 @@ Checks:
 1. RG-9 J1 V+ to the **12 V rail** (not its 3.3 V pin), GND to ground. OUT to Pico GP10 with the 10 kΩ pull-up to 3V3, and through 1 kΩ to Pi GPIO23. J2 serial to GP20/GP21.
 2. Set its DIP switches: most sensitive, and hold "rain" for 15 minutes after it stops.
 3. Monitor again. Within a minute: `rg9=ok:0` (it answered and it's dry), and `rain-sensor-silent` gone from `reasons`.
-4. Write down any `EV rg9 said: ...` lines. The code expects replies like `R 0`. If the RG-9 answers differently, those lines show exactly what it says, and `RG9Poller.feed_line` in `pico/lidguard.py` needs a one-line change.
+4. A reply like `R 0 TooCold` reports `rg9=degraded` and blocks opening; it is not a dry reading. Write down any unexpected `EV rg9 said: ...` lines.
 5. Mist it with a spray bottle: `rainpin=1`, `rain` in `reasons`, and on the Pi `python3 -m podctl sensors --config /home/pi/pod.json` shows `rain pin: WET`.
 6. Unplug the J2 serial wires: after two missed polls (up to about 2 minutes) `rg9=silent` and `rain-sensor-silent` in `reasons`. To make that quicker on the bench, set `RG9_POLL_MS = 10000` in `pico/config.py` and put it back afterwards.
 
@@ -87,7 +87,7 @@ switches where the flag hits them. **Keep fingers off the shaft.**
    - Counts 0: check the encoder plug; or try `ENCODER_MODE = "irq"`.
    After any change: copy `config.py` to the Pico, reset, `CLEAR`.
 5. `CLEAR` again to home, then in the web page (`sudo /home/pi/pod-venv/bin/python -m podctl --config /home/pi/pod.json --bench`, open `http://<pi>:8080/`) press **Open**, then **Close**. The flag travels between the switches and stops at each.
-6. Current sense: while it moves, the page's motor current should read a few tenths of an amp, and 0.00 at rest. If it reads far off, check the CS wire to GP26; `CURRENT_SENSE_V_PER_A` is 0.020 from the G2's datasheet.
+6. Current sense: the page shows the approximate drive-phase peak current, and 0.00 at rest. Verify the reading against a reference before relying on the cutoff. The G2 nominal scale is 0.020 V/A and `CURRENT_SENSE_OFFSET_V` defaults to 0.050 V. Zero-current calibration requires measuring CS with the motor disconnected and PWM held high, not while braking. Set and verify the G2's independent hardware current limit via VREF.
 7. Note the count at `EV open at N counts`. On the bench (gear ratio 1, 150°) that's about 297. Different is fine as long as the switches stop it.
 
 ## Stage 7. Safety tests, one at a time
@@ -104,14 +104,14 @@ Start each from Open (press Open on the page).
 | Jam (close) | Block the flag on its way closed | Stops, waits 2 s, tries once more, then stops with a FAULT. Remove the block, `CLEAR` |
 | Button | Hold the close button | Closes |
 
-On the bench the jams are caught by the encoder stall check, not the 4 A
-current limit (the motor only draws about 2 A at bench speed).
+Either the 4 A software cutoff or the encoder stall check can catch a jam.
+Verify both; low PWM duty does not guarantee low peak motor current.
 
 ## Stage 8. Seestar power-on press
 
 1. Tape the servo next to the Seestar's power button. Red to rail B, brown to ground, orange to GP15.
 2. In `pico/config.py`, adjust `SERVO_REST_DEG` (20) and `SERVO_PRESS_DEG` (70) so the arm just clears the button at rest and presses it firmly at the press angle.
-3. With the Seestar off, try `PRESS 500`, `PRESS 1000`, `PRESS 1500` in the monitor (wait for it to start each time; ZWO says a 2 s hold turns it **off**).
+3. With the Seestar off, try the default `PRESS 2000` in the monitor. Wait for it to start before trying again; a long press can also turn it off.
 4. Write down the shortest press that turns it on. Put it in `pod.json` as `"seestar": {"press_ms": ..., "host": "<seestar's IP>", "auto_power_on": true}` only once it's reliable.
 5. Check the "is it on?" test: with `host` set, the page's "Seestar answering" should say yes while it's on. If it always says no, the Seestar isn't listening on port 4700 on your network; leave `auto_power_on` false and tell me.
 
