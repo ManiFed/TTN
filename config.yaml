@@ -16,6 +16,9 @@ alpaca:
     port: 32323
   discovery_port: 32227
   discovery_timeout: 8
+  # true: if the saved server drops, only ever retry it; never rescan the LAN
+  # for another Seestar (shared networks with other people's telescopes).
+  pin_default_server: false
 autofocus:
   exposure_s: 2
   max_position: null
@@ -94,6 +97,9 @@ photometry:
   aperture_factor: 1.5
   astap_path: astap
   astap_search_radius: 10
+  # false: a rejected frame (empty field, pointing off, SNR collapse) is left
+  # rejected instead of starting auto-centering and a retry frame.
+  auto_recenter_on_reject: true
   # Photometry queue (Starfront 2026-09-26): jobs queued, or FITS written, more
   # than this many hours ago are purged as an earlier night's backlog (0 = off).
   # queue_max_age_hours: 12

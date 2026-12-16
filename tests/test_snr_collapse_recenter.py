@@ -130,6 +130,19 @@ class HandlePoorQualityResultTest(unittest.TestCase):
         retry_exp_dur = retry.call_args.kwargs.get("retry_exp_dur", retry.call_args[0][-1])
         self.assertEqual(retry_exp_dur, 10.0)
 
+    def test_snr_collapse_does_not_recenter_when_disabled(self):
+        retry = MagicMock()
+        cfg = {"photometry": {"auto_recenter_on_reject": False}}
+        with patch.object(dash, "_recenter_and_retry_target", retry), \
+             patch.object(dash, "_telemetry", MagicMock()):
+            with patch.object(dash, "_read_exptime_s", return_value=10.0):
+                dash._handle_poor_quality_result(
+                    _poor_result(snr=7.04), "/tmp/ss_cyg_10s.fits", cfg)
+            with patch.object(dash, "_read_exptime_s", return_value=30.0):
+                dash._handle_poor_quality_result(
+                    _poor_result(snr=0.64), "/tmp/ss_cyg_30s.fits", cfg)
+        retry.assert_not_called()
+
     def test_recenter_retry_is_capped_so_it_cannot_loop_forever(self):
         cfg = {"photometry": {}}
         retry = MagicMock()

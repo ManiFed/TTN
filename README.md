@@ -847,6 +847,7 @@ image_watcher:
 - Verify the Seestar's firmware is up to date — native ALPACA support requires a recent firmware version.
 - Verify the Seestar is powered on and on the same subnet as the node machine
 - Bump `alpaca.discovery_timeout` in `config.yaml` to 8–10s if discovery is intermittent — the native firmware responder can be slower to answer than third-party ALPACA servers
+- On a shared LAN (an observatory with other observers' Seestars), set `alpaca.pin_default_server: true` so a dropped connection only retries the saved server and never rescans the LAN
 - Some routers block UDP broadcast; check with `tcpdump -i en0 udp port 32227`
 - macOS may require allowing Python in System Preferences → Privacy & Security
 

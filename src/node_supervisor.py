@@ -14,7 +14,9 @@ person intervened.  This supervisor closes those gaps with one periodic loop:
   :32323), rediscover ALPACA servers on the LAN, verify each candidate's
   identity, and promote only a confirmed real Seestar.  This makes "power
   blip → service restart → observing resumes" true headless without ever
-  reconnecting to a simulator.
+  reconnecting to a simulator.  ``alpaca.pin_default_server: true`` turns the
+  rediscovery off: on a shared LAN (an observatory with other people's
+  Seestars) the node only ever retries its saved server.
 * **Camera recovery** — the telescope can be up while the camera is not
   (Alpaca 1031 right after power-on).  Retry just the camera, with backoff,
   without disturbing the mount.
@@ -270,7 +272,13 @@ class NodeSupervisor:
                 ok = False
 
         used_host, used_port = host, port
-        if not ok and self._discover_servers is not None:
+        pinned = bool((cfg.get("alpaca") or {}).get("pin_default_server"))
+        if not ok and pinned:
+            logger.warning(
+                "Supervisor: saved server %s:%d is pinned — not rescanning the "
+                "LAN; retrying it in %d s", host, port,
+                int(self._reconnect_backoff_s))
+        if not ok and not pinned and self._discover_servers is not None:
             try:
                 found = self._discover_servers() or []
             except Exception as exc:

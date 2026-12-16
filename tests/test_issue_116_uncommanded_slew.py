@@ -211,6 +211,25 @@ class EmptyFieldTriggersRecenterTest(unittest.TestCase):
             dash._handle_empty_field_rejection(rejection, "T_CrB_01.fits", cfg)
         retry.assert_not_called()
 
+    def test_empty_field_reject_skips_recenter_when_disabled(self):
+        rejection = {
+            "reason_code": "pointing_model_off",
+            "target_name": "RX And",
+            "detail": {"ra_deg": 16.1075, "dec_deg": 41.2973},
+        }
+        cfg = {"photometry": {"auto_recenter_on_reject": False,
+                              "target": {"name": "RX And",
+                                         "ra_deg": 16.1075,
+                                         "dec_deg": 41.2973}}}
+        retry = MagicMock()
+        with patch.object(dash, "_recenter_and_retry_target", retry), \
+             patch.object(dash, "_read_exptime_s", return_value=2.0), \
+             patch.object(dash, "_telemetry", MagicMock()):
+            dash._handle_empty_field_rejection(rejection, "RX_And_01.fits", cfg)
+        retry.assert_not_called()
+        with dash._poor_quality_lock:
+            self.assertNotIn("RX And", dash._poor_quality_retries)
+
     def test_run_photometry_bg_routes_empty_field_to_handler(self):
         rejection = {
             "rejected": True,
