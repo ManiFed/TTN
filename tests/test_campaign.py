@@ -295,3 +295,30 @@ def test_switching_scopes_mid_run_stops_all_commands():
     assert res.failed[0].name == "tracking on"
     # The node no longer drives our scope, so it is parked over Alpaca directly.
     assert direct == [("172.22.6.32", 32323)]
+
+
+def test_rearm_leaves_the_node_config_alone():
+    # enable_auto_run makes the NodeAgent rewrite its config.yaml.
+    env = _env()
+    node = FakeNode(env)
+    _campaign(node, env).run()
+    rearm = [c for c in node.calls if c[1] == "/api/standdown/rearm"]
+    assert rearm and all("enable_auto_run" not in c[2] for c in rearm)
+
+
+def test_a_watchdog_park_between_pointings_stops_the_next_goto():
+    env = _env()
+    node = FakeNode(env)
+    camp = _campaign(node, env)
+    orig = node.post
+
+    def post(path, body=None, **kw):
+        r = orig(path, body, **kw)
+        if path == "/api/slew":
+            camp.emergency_park("envelope breach: below the floor")
+        return r
+
+    node.post = post
+    res = camp.run()
+    assert sum(1 for c in node.calls if c[1] == "/api/slew") == 1
+    assert not res.ok and res.parked_at_end

@@ -405,20 +405,25 @@ class Campaign:
         try:
             requests.put(url + "/abortslew", data={"ClientID": 4242,
                                                    "ClientTransactionID": 1}, timeout=10)
+        except Exception:  # noqa: BLE001 -- still try to park
+            pass
+        try:
             r = requests.put(url + "/park", data={"ClientID": 4242,
                                                   "ClientTransactionID": 2}, timeout=180)
             body = r.json()
-            if body.get("ErrorNumber"):
-                requests.put(url + "/tracking", data={"Tracking": "False", "ClientID": 4242,
-                                                      "ClientTransactionID": 3}, timeout=10)
-                entry["outcome"] = f"alpaca park error {body.get('ErrorNumber')}: " \
-                                   f"{body.get('ErrorMessage')}; tracking stopped"
-                return False
-            entry["outcome"] = "alpaca park sent"
-            return True
+            if not body.get("ErrorNumber"):
+                entry["outcome"] = "alpaca park sent"
+                return True
+            problem = f"alpaca park error {body.get('ErrorNumber')}: {body.get('ErrorMessage')}"
         except Exception as exc:  # noqa: BLE001
-            entry["outcome"] = f"alpaca park failed: {exc}"
-            return False
+            problem = f"alpaca park failed: {exc}"
+        try:
+            requests.put(url + "/tracking", data={"Tracking": "False", "ClientID": 4242,
+                                                  "ClientTransactionID": 3}, timeout=10)
+            entry["outcome"] = problem + "; tracking stopped"
+        except Exception as exc:  # noqa: BLE001
+            entry["outcome"] = problem + f"; stopping tracking failed: {exc}"
+        return False
 
     def slew(self, ra_h: float, dec: float, label: str) -> dict:
         tel = self.node.telescope(fresh=True)
@@ -433,6 +438,8 @@ class Campaign:
         if reason:
             raise EnvelopeRefused(f"{label}: {reason}")
         alt, az = self.env.altaz(ra_h, dec)
+        if self.result.emergency_parks:
+            raise _Abort(label)
         self.armed.set()
         self.last_target = (ra_h, dec)
         r = self.node.post("/api/slew", {"ra": round(ra_h, 6), "dec": round(dec, 5)},
@@ -481,6 +488,8 @@ class Campaign:
             res = StepResult(name, "refused", time.monotonic() - t0, str(exc))
         except HostNotAllowed as exc:
             res = StepResult(name, "fail", time.monotonic() - t0, str(exc))
+        except _Abort:
+            raise
         except DeviceFault as exc:
             res = StepResult(name, "fault", time.monotonic() - t0, str(exc))
         except StepFailed as exc:
@@ -533,7 +542,7 @@ class Campaign:
 
     def s_rearm(self) -> dict:
         r = self.node.post("/api/standdown/rearm",
-                           {"enable_auto_run": False, "reason": "test campaign"})
+                           {"reason": "test campaign"})
         if r.status_code >= 400:
             raise StepFailed(f"/api/standdown/rearm {r.status_code} {r.text[:200]}")
         safety = self.node.get("/api/safety").json()
@@ -835,6 +844,8 @@ class Campaign:
             raise
         finally:
             dog.stop_event.set()
+            # Let a park the watchdog started finish before reading the state.
+            dog.join(timeout=450)
             try:
                 self.result.parked_at_end = self._parked()
             except Exception:  # noqa: BLE001
