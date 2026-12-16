@@ -340,6 +340,10 @@ class LidGuard:
         out = Outputs()
         count = inp.count
 
+        if (self.state not in MOVING and self.pause_until is not None
+                and ticks_diff(now, self.pause_until) >= 0):
+            self.pause_until = None
+
         reasons = self.close_reasons(now, inp)
         self._last_reasons = reasons
 

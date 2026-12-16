@@ -256,6 +256,27 @@ def test_stop_holds_fully_open_lid_until_safety_close():
     assert p.guard.state == "closed"
 
 
+def test_long_stop_does_not_delay_safety_close_at_tick_rollover(monkeypatch):
+    lg = sim.lidguard
+    period = 1 << 16
+    monkeypatch.setattr(lg, "ticks_add", lambda t, ms: (t + ms) % period)
+    monkeypatch.setattr(lg, "ticks_diff",
+                        lambda a, b: (a - b + period // 2) % period - period // 2)
+    p = make(RG9_POLL_MS=10000, HEARTBEAT_TIMEOUT_MS=10000)
+    p.from_pi("OPEN")
+    beat(p, 400)
+    assert p.guard.direction == 1
+    p.from_pi("STOP")
+    beat(p, 40000)
+    assert p.guard.state == "stopped"
+    assert not p.guard._last_reasons
+    p.world.button = True
+    beat(p, 100)
+    assert p.guard.state == "closing"
+    assert p.guard.close_reason == "button"
+    assert p.guard.direction == -1
+
+
 def test_press_is_validated():
     p = make()
     p.take_lines()
