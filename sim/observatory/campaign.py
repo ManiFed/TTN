@@ -556,9 +556,12 @@ class Campaign:
         r = self.node.post("/api/telescope/unpark")
         if r.status_code >= 400:
             raise StepFailed(f"/api/telescope/unpark {r.status_code} {r.text[:200]}")
-        if not wait_for(lambda: self.node.telescope(fresh=True).get("parked") is False
-                        and not self.node.telescope().get("busy"), 90, 1.0):
+        if not wait_for(lambda: self.node.telescope(fresh=True).get("parked") is False, 90, 1.0):
             raise StepFailed("mount still parked 90 s after unpark")
+        # A Seestar unfolds its arm after reporting unparked; the NodeAgent
+        # refuses tracking changes (409) until that slew ends.
+        if not wait_for(self._settled, self.slew_timeout_s, 1.0):
+            raise StepFailed(f"still slewing {self.slew_timeout_s:.0f} s after unpark")
         return {}
 
     def s_tracking(self) -> dict:

@@ -322,3 +322,31 @@ def test_a_watchdog_park_between_pointings_stops_the_next_goto():
     res = camp.run()
     assert sum(1 for c in node.calls if c[1] == "/api/slew") == 1
     assert not res.ok and res.parked_at_end
+
+
+def test_tracking_waits_for_the_arm_to_finish_unfolding():
+    # Starfront 2026-12-15: the S50 reported unparked while still slewing,
+    # and the NodeAgent refused the tracking change with a 409.
+    env = _env()
+    node = FakeNode(env)
+    orig_post, orig_tel = node.post, node.telescope
+    unfolding = []
+
+    def post(path, body=None, **kw):
+        if path == "/api/telescope/unpark":
+            unfolding.extend([1, 1, 1])
+        if path == "/api/telescope/tracking" and unfolding:
+            node.calls.append(("POST", path, body or {}))
+            return _Resp(409, {"error": "Mount is slewing", "retryable": True})
+        return orig_post(path, body, **kw)
+
+    def telescope(fresh=False):
+        tel = orig_tel(fresh)
+        if unfolding:
+            unfolding.pop()
+            tel["slewing"] = True
+        return tel
+
+    node.post, node.telescope = post, telescope
+    res = _campaign(node, env).run()
+    assert res.ok, [(s.name, s.detail) for s in res.failed]
