@@ -379,6 +379,7 @@ class Campaign:
         self.exposure_s = min(exposure_s, env.max_exposure_s)
         self.slew_timeout_s = slew_timeout_s
         self.slew_start_s = 10.0
+        self.exposure_overhead_s = 240.0
         self.log_tail = log_tail
         self.may_connect = may_connect
         self.center = center
@@ -762,16 +763,23 @@ class Campaign:
             return last if last.get("done") and (req is None or last.get("request_id") == req) \
                 else None
 
-        last = wait_for(done, self.exposure_s + 90, 1.0)
+        # A Seestar can take well over a minute between the expose request and
+        # image-ready (Starfront 2026-12-15: 110 s for a 5 s frame), so wait as
+        # long as the NodeAgent's own stale-exposure budget allows.
+        t0 = time.monotonic()
+        last = wait_for(done, self.exposure_s + self.exposure_overhead_s, 1.0)
         if not last:
-            raise StepFailed("exposure did not finish")
+            phase = ((self.node.status().get("camera") or {}).get("last_exposure")
+                     or {}).get("phase")
+            raise StepFailed(f"exposure did not finish in "
+                             f"{time.monotonic() - t0:.0f} s (phase {phase!r})")
         if last.get("error"):
             raise StepFailed(f"exposure error: {last.get('error')}")
         if not last.get("fits_written"):
             raise StepFailed(f"no FITS written: {json.dumps(last)[:300]}")
         fits = last["fits_written"]
         self.last_fits = fits[0] if isinstance(fits, list) else fits
-        data = {"fits": self.last_fits}
+        data = {"fits": self.last_fits, "elapsed_s": round(time.monotonic() - t0, 1)}
         blank = (self.node.status().get("camera") or {}).get("blank_frame")
         no_light = False
         if self.truth and (t := self._truth()):

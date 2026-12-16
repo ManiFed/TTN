@@ -541,3 +541,30 @@ def test_a_node_that_stops_answering_mid_goto_is_parked(monkeypatch):
     res = camp.run()
     assert "stopped answering" in res.failed[0].detail
     assert res.emergency_parks
+
+
+def test_a_slow_seestar_exposure_is_waited_for(monkeypatch):
+    """Starfront 2026-12-15: a 5 s frame took 110 s to reach image-ready."""
+    env = _env()
+    node = FakeNode(env)
+    camp = _campaign(node, env, frame_check=False)
+    camp.caps["camera"] = True
+    clock = [1000.0]
+    monkeypatch.setattr(cmp.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(cmp.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    started = []
+
+    def post(path, body=None, **kw):
+        started.append(clock[0])
+        return _Resp(200, {"request_id": "r1"})
+
+    def status(fresh=False):
+        done = clock[0] - started[0] >= 110
+        le = {"request_id": "r1", "done": done, "phase": "done" if done else "exposing",
+              "fits_written": ["fits_export/a.fits"] if done else []}
+        return {"camera": {"last_exposure": le}}
+
+    node.post, node.status = post, status
+    data = camp.s_expose()
+    assert data["fits"] == "fits_export/a.fits"
+    assert data["elapsed_s"] >= 110
