@@ -7,13 +7,13 @@ from unittest.mock import patch
 import src.photometry as phot
 
 
-def _run(header_obj, tgt, explicit=False):
+def _run(header_obj, tgt, explicit=False, ra=78.0, dec=53.7):
     from astropy.io import fits
     import numpy as np, tempfile, os
     hdr = fits.Header()
     hdr["OBJECT"] = header_obj
-    hdr["RA"] = 78.0
-    hdr["DEC"] = 53.7
+    hdr["RA"] = ra
+    hdr["DEC"] = dec
     hdr["IMAGETYP"] = "Light"
     d = tempfile.mkdtemp()
     p = os.path.join(d, "f.fits")
@@ -38,7 +38,17 @@ class StaleTarget(unittest.TestCase):
         self.assertEqual((rej or {}).get("target_name"), "T CrB")
 
     def test_placeholder_object_uses_config(self):
-        rej = _run("Manual RA 5.2h", self.TCRB)
+        rej = _run("Manual RA 15.9h", self.TCRB, ra=241.0, dec=27.5)
+        self.assertEqual((rej or {}).get("target_name"), "T CrB")
+
+    def test_placeholder_far_from_the_config_target_ignores_it(self):
+        """Starfront 2026-12-15: a test frame at RA 356° was photometered as
+        T CrB, and an empty-field recenter tried to slew there."""
+        rej = _run("Manual RA 23.7322h", self.TCRB, ra=355.98, dec=14.23)
+        self.assertNotEqual((rej or {}).get("target_name"), "T CrB")
+
+    def test_explicit_override_holds_however_far(self):
+        rej = _run("Manual RA 23.7322h", self.TCRB, explicit=True, ra=355.98, dec=14.23)
         self.assertEqual((rej or {}).get("target_name"), "T CrB")
 
 

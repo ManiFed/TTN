@@ -70,6 +70,23 @@ class AstapTimeoutPointingFallbackTest(unittest.TestCase):
             self.assertEqual(src, "pointing")
             self.assertAlmostEqual(float(phot._LAST_WCS_ENSURE.get("pixel_scale")), 2.4)
 
+    def test_pointing_wcs_is_built_at_the_frame_not_the_target(self):
+        """Starfront 2026-12-15: the fallback WCS for a frame at RA 356° was
+        built at T CrB's coordinates and logged as the telescope pointing."""
+        with tempfile.TemporaryDirectory() as td:
+            fits_path = Path(td) / "manual.fits"
+            self._write_no_wcs_fits(fits_path, 355.98, 14.23)
+            failed = phot.AstapResult(False, "No solution found")
+            with patch.object(phot, "_run_astap", return_value=failed):
+                src = phot._ensure_wcs(
+                    str(fits_path), 239.87567, 25.92017,
+                    solver="astap", pixel_scale=2.4, pointing=(355.98, 14.23),
+                )
+            self.assertEqual(src, "pointing")
+            with fits.open(fits_path) as hdul:
+                self.assertAlmostEqual(hdul[0].header["CRVAL1"], 355.98)
+                self.assertAlmostEqual(hdul[0].header["CRVAL2"], 14.23)
+
     def test_evaluate_quality_warns_on_pointing_wcs(self):
         flag, reasons = phot.evaluate_quality(
             {
