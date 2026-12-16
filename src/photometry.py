@@ -248,7 +248,8 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
             "Ignoring stale config photometry.target %r: FITS OBJECT=%r (issue #193)",
             tgt_cfg.get("name") or tgt_cfg.get("auid"), _hdr_obj)
         tgt_cfg = {}
-    elif _cfg_names and not tgt_cfg.get("_explicit"):
+    elif (_cfg_names and not tgt_cfg.get("_explicit")
+          and _hdr_obj.casefold() not in _cfg_names):
         # A placeholder OBJECT ("Manual RA 23.7322h") pointed far from the
         # standing target is some other field, not a miss of that target
         # (Starfront 2026-12-15: a test frame at RA 356° was photometered as

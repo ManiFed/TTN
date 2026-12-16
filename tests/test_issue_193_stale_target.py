@@ -47,6 +47,17 @@ class StaleTarget(unittest.TestCase):
         rej = _run("Manual RA 23.7322h", self.TCRB, ra=355.98, dec=14.23)
         self.assertNotEqual((rej or {}).get("target_name"), "T CrB")
 
+    def test_frame_named_for_the_config_target_keeps_its_coords_however_far(self):
+        seen = {}
+
+        def fake_wcs(path, ra, dec, **kw):
+            seen["target"] = (ra, dec)
+            return None
+
+        with patch.object(phot, "_ensure_wcs", side_effect=fake_wcs):
+            _run("T CrB", self.TCRB, ra=355.98, dec=14.23)
+        self.assertEqual(seen.get("target"), (239.88, 25.92))
+
     def test_explicit_override_holds_however_far(self):
         rej = _run("Manual RA 23.7322h", self.TCRB, explicit=True, ra=355.98, dec=14.23)
         self.assertEqual((rej or {}).get("target_name"), "T CrB")
