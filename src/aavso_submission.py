@@ -400,8 +400,6 @@ def _post_to_webobs(
         cfg.setdefault("submit_url", url)
 
     filename = Path(file_path).name if file_path else "observation.txt"
-    logger.info("Uploading observation to AAVSO WebObs 2.0: %s",
-                cfg.get("submit_url") or _WEBOBS_URL)
     result = aavso_webobs.submit(submission_text, filename, cfg)
     response_text = result.response_text or ""
 

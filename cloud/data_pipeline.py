@@ -619,8 +619,6 @@ def _post_batch(text: str, username: str, password: str, url: str,
     if not any((cfg.get("username"), cfg.get("password"), cfg.get("session_cookie"))):
         return "skipped", 0, 0, "aavso credentials not configured", None
 
-    logger.info("Uploading AAVSO batch to WebObs 2.0: %s",
-                cfg.get("submit_url") or _WEBOBS_URL)
     result = aavso_webobs.submit(text, "aavso_batch.txt", cfg)
 
     # Always log status + body snippet, on every path — success, non-2xx or

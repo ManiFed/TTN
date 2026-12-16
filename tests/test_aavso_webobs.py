@@ -18,7 +18,7 @@ from cloud import data_pipeline as DP
 from src import aavso_submission as A
 from src import aavso_webobs as W
 
-SUBMIT = W.SUBMIT_URL
+SUBMIT = "https://apps.aavso.org/v2/data/submit/photometry/"
 
 UPLOAD_PAGE = """<html><body>
 <form method="post" action="/v2/data/submit/photometry/upload/"
@@ -99,6 +99,42 @@ def test_upload_form_is_discovered_and_its_hidden_fields_are_carried_through():
     assert ("obstype", "CCD") in data
     assert files["datafile"][0] == "batch.txt"
     assert files["datafile"][1].startswith("HEADER")
+
+
+@pytest.mark.parametrize("legacy_url", [
+    "https://www.aavso.org/apps/webobs/submit/",
+    "https://aavso.org/apps/webobs/submit",
+])
+def test_legacy_submission_url_uses_webobs_2(legacy_url, monkeypatch):
+    session = FakeSession([
+        FakeResponse(UPLOAD_PAGE), FakeResponse(PREVIEW_PAGE), FakeResponse(SUCCESS),
+    ])
+    monkeypatch.setattr(W, "build_session", lambda cfg: session)
+
+    result = W.submit("HEADER\nrow\n", "batch.txt", {"submit_url": legacy_url})
+
+    assert result.status == "accepted"
+    assert session.calls == [
+        ("GET", SUBMIT, None, None),
+        ("POST", "https://apps.aavso.org/v2/data/submit/photometry/upload/",
+         [("csrfmiddlewaretoken", "tok-123"), ("obstype", "CCD")],
+         {"datafile": ("batch.txt", "HEADER\nrow\n", "text/plain")}),
+        ("POST", "https://apps.aavso.org/v2/data/submit/photometry/confirm/",
+         [("submission_id", "42")], None),
+    ]
+
+
+def test_custom_submission_override_is_preserved():
+    url = "https://webobs.example.test/apps/webobs/submit/"
+    session = FakeSession([FakeResponse(UPLOAD_PAGE, url=url), FakeResponse(SUCCESS)])
+
+    result = W.submit("HEADER\nrow\n", "batch.txt", {"submit_url": url}, session=session)
+
+    assert result.status == "accepted"
+    assert session.calls[0] == ("GET", url, None, None)
+    assert session.calls[1][:2] == (
+        "POST", "https://webobs.example.test/v2/data/submit/photometry/upload/",
+    )
 
 
 def test_signed_out_session_says_so_instead_of_pretending_to_submit():
@@ -196,6 +232,26 @@ def test_http_error_is_reported():
     assert "403" in result.message
 
 
+@pytest.mark.parametrize(("pages", "stage", "method"), [
+    ([], "submission page", "GET"),
+    ([UPLOAD_PAGE], "upload", "POST"),
+    ([UPLOAD_PAGE, PREVIEW_PAGE], "confirmation", "POST"),
+])
+def test_http_404_stops_at_the_failing_stage(pages, stage, method):
+    response = FakeResponse(UPLOAD_PAGE + PREVIEW_PAGE, status_code=404)
+    response.headers = {"Content-Type": "text/html"}
+    session = FakeSession([*(FakeResponse(page) for page in pages), response])
+
+    result = W.submit("HEADER\nrow\n", "batch.txt", {}, session=session)
+
+    assert (result.status, result.http_status) == ("error", 404)
+    assert result.message == f"WebObs 2.0 {stage}: HTTP 404"
+    assert result.response_text == response.text
+    assert result.content_type == "text/html"
+    assert len(session.calls) == len(pages) + 1
+    assert session.calls[-1][0] == method
+
+
 def test_a_page_without_an_upload_form_is_an_error():
     session = FakeSession([FakeResponse("<html><body>No form here</body></html>")])
 
@@ -255,6 +311,16 @@ def test_imported_cookie_is_scoped_to_the_app_host_over_https():
     assert session.cookies.get_dict(domain="auth.aavso.org") == {}
 
 
+def test_cookie_uses_webobs_2_host_with_a_legacy_override():
+    session = W.build_session({
+        "session_cookie": "sessionid=abc",
+        "submit_url": "https://www.aavso.org/apps/webobs/submit/",
+    })
+
+    assert session.cookies.get_dict(domain="apps.aavso.org") == {"sessionid": "abc"}
+    assert session.cookies.get_dict(domain="www.aavso.org") == {}
+
+
 def test_both_submitters_point_at_webobs_2():
     parsed = urlparse(W.SUBMIT_URL)
     assert parsed.hostname == "apps.aavso.org"
@@ -311,6 +377,48 @@ def test_standalone_node_with_a_cookie_but_no_password_uploads(tmp_path, monkeyp
 
     assert result["status"] == "accepted"
     assert seen["cfg"]["session_cookie"] == "sessionid=abc"
+
+
+def test_node_live_submission_uses_webobs_2_with_a_legacy_override(tmp_path, monkeypatch):
+    session = FakeSession([
+        FakeResponse(LOGIN_PAGE, url="https://apps.aavso.org/v2/accounts/login/"),
+        FakeResponse(UPLOAD_PAGE), FakeResponse(UPLOAD_PAGE),
+        FakeResponse(PREVIEW_PAGE), FakeResponse(SUCCESS),
+    ])
+    monkeypatch.setattr(W, "build_session", lambda cfg: session)
+
+    result = A.submit(
+        {"target_name": "SS Cyg", "hjd": 2460000.500000, "bjd": 2460000.500800,
+         "magnitude": 11.2, "uncertainty": 0.05, "quality_flag": "good"},
+        {"cloud": {"enabled": True}, "aavso": {
+            "observer_code": "TEST", "username": "observer", "password": "test-password",
+            "submit_from_node": True, "dry_run": False, "submit_poor_quality": False,
+            "submit_url": "https://www.aavso.org/apps/webobs/submit/",
+            "audit_dir": str(tmp_path),
+        }},
+    )
+
+    assert result["status"] == "accepted"
+    assert session.calls[0] == ("GET", SUBMIT, None, None)
+    login, upload, confirm = _posts(session)
+    assert login == (
+        "POST", "https://apps.aavso.org/v2/accounts/login/",
+        [("csrfmiddlewaretoken", "csrf-1"), ("username", "observer"),
+         ("password", "test-password")], None,
+    )
+    assert upload[:3] == (
+        "POST", "https://apps.aavso.org/v2/data/submit/photometry/upload/",
+        [("csrfmiddlewaretoken", "tok-123"), ("obstype", "CCD")],
+    )
+    filename, body, content_type = upload[3]["datafile"]
+    assert filename.endswith(".txt")
+    assert "#OBSCODE=TEST\n" in body
+    assert "SS Cyg,2460000.500000," in body
+    assert content_type == "text/plain"
+    assert confirm == (
+        "POST", "https://apps.aavso.org/v2/data/submit/photometry/confirm/",
+        [("submission_id", "42")], None,
+    )
 
 
 def test_node_writes_the_raw_response_beside_the_submission(tmp_path, monkeypatch):

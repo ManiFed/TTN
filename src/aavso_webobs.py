@@ -26,7 +26,7 @@ Sign-in is Auth0.  Two routes are supported:
 
 Config keys under ``aavso``::
 
-    submit_url       submission page override (default: SUBMIT_URL)
+    submit_url       submission page override (retired WebObs 1.0 URL uses SUBMIT_URL)
     session_cookie   "name=value; name2=value2" from a signed-in browser
     username         fallback sign-in username
     password         fallback sign-in password
@@ -54,6 +54,8 @@ logger = logging.getLogger("aavso_webobs")
 # WebObs 2.0 photometry submission page.  The Auth0-protected page redirects
 # to /v2/accounts/login/ when the session is missing or has expired.
 SUBMIT_URL = "https://apps.aavso.org/v2/data/submit/photometry/"
+_LEGACY_SUBMIT_HOSTS = {"aavso.org", "www.aavso.org"}
+_LEGACY_SUBMIT_PATH = "/apps/webobs/submit"
 
 # A response is a sign-in page when it came from one of these paths, or when it
 # renders a password field and no file field.
@@ -246,6 +248,16 @@ def _find_confirm_form(forms: Sequence[Form],
 
 # ── Sign-in state ──────────────────────────────────────────────────────────────
 
+def submission_url(aavso_cfg: dict) -> str:
+    """Use WebObs 2.0 even if an existing config pins the retired AAVSO URL."""
+    url = aavso_cfg.get("submit_url") or SUBMIT_URL
+    parts = urlsplit(url)
+    if (parts.scheme in ("http", "https") and parts.netloc.lower() in _LEGACY_SUBMIT_HOSTS
+            and parts.path.rstrip("/") == _LEGACY_SUBMIT_PATH):
+        return SUBMIT_URL
+    return url
+
+
 def build_session(aavso_cfg: dict = None):
     """A requests.Session carrying the configured WebObs cookie, if any.
 
@@ -265,7 +277,7 @@ def build_session(aavso_cfg: dict = None):
         "Accept": "text/html,application/xhtml+xml",
     })
     cookie = str(expand_env(cfg.get("session_cookie")) or "").strip()
-    host = _host(cfg.get("submit_url") or SUBMIT_URL)
+    host = _host(submission_url(cfg))
     for part in cookie.split(";"):
         name, sep, value = part.partition("=")
         if sep and name.strip():
@@ -351,14 +363,23 @@ def _content_type(resp) -> str:
         return ""
 
 
+def _http_error(resp, stage: str) -> Optional[Result]:
+    status = getattr(resp, "status_code", None)
+    if status is not None and status >= 400:
+        return Result(
+            "error", message=f"WebObs 2.0 {stage}: HTTP {status}",
+            http_status=status, response_text=getattr(resp, "text", "") or "",
+            content_type=_content_type(resp),
+        )
+    return None
+
+
 def _classify(resp) -> Result:
     """Read an upload response the conservative way: an explicit success or nothing."""
+    if (error := _http_error(resp, "upload")) is not None:
+        return error
     text = getattr(resp, "text", "") or ""
     status_code = getattr(resp, "status_code", None)
-    if status_code is not None and status_code >= 400:
-        return Result("error", message=f"HTTP {status_code}",
-                      http_status=status_code, response_text=text)
-
     match = _COUNT_RE.search(text)
     accepted = int(match.group(1)) if match else 0
     if accepted > 0 and _SUCCESS_PHRASE_RE.search(text):
@@ -401,15 +422,16 @@ def submit(text: str, filename: str, aavso_cfg: dict = None, *,
     import requests
 
     cfg = aavso_cfg or {}
-    url = cfg.get("submit_url") or SUBMIT_URL
     timeout = float(timeout or cfg.get("timeout_seconds") or 60)
     auto_confirm = cfg.get("auto_confirm", True)
     username = str(expand_env(cfg.get("username")) or "").strip()
     password = str(expand_env(cfg.get("password")) or "").strip()
 
     owns_session = session is None
-    session = session or build_session(cfg)
     try:
+        url = submission_url(cfg)
+        session = session or build_session(cfg)
+        logger.info("Opening WebObs 2.0 submission page: GET %s", url)
         try:
             page = session.get(url, timeout=timeout, allow_redirects=True)
         except requests.exceptions.Timeout:
@@ -439,6 +461,8 @@ def submit(text: str, filename: str, aavso_cfg: dict = None, *,
                 )
             page = session.get(url, timeout=timeout, allow_redirects=True)
 
+        if (error := _http_error(page, "submission page")) is not None:
+            return error
         form = _find_upload_form(parse_forms(getattr(page, "text", "") or "",
                                              getattr(page, "url", "") or url))
         if form is None:
@@ -470,6 +494,8 @@ def submit(text: str, filename: str, aavso_cfg: dict = None, *,
                 http_status=getattr(resp, "status_code", None),
                 response_text=getattr(resp, "text", "") or "",
             )
+        if (error := _http_error(resp, "upload")) is not None:
+            return error
 
         if auto_confirm:
             confirm = _find_confirm_form(
@@ -495,6 +521,8 @@ def submit(text: str, filename: str, aavso_cfg: dict = None, *,
                         http_status=getattr(resp, "status_code", None),
                         response_text=getattr(resp, "text", "") or "",
                     )
+                if (error := _http_error(resp, "confirmation")) is not None:
+                    return error
 
         result = _classify(resp)
         result.content_type = _content_type(resp)
@@ -503,7 +531,7 @@ def submit(text: str, filename: str, aavso_cfg: dict = None, *,
         logger.error("WebObs 2.0 upload failed: %s", exc)
         return Result("error", message=f"upload failed: {exc}")
     finally:
-        if owns_session:
+        if owns_session and session is not None:
             try:
                 session.close()
             except Exception:
