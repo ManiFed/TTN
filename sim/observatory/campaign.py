@@ -376,6 +376,7 @@ class Campaign:
         self.n_pointings = pointings
         self.exposure_s = min(exposure_s, env.max_exposure_s)
         self.slew_timeout_s = slew_timeout_s
+        self.slew_start_s = 10.0
         self.log_tail = log_tail
         self.may_connect = may_connect
         self.center = center
@@ -488,14 +489,14 @@ class Campaign:
         alt, az = self.env.altaz(ra_h, dec)
         if self.result.emergency_parks:
             raise _Abort(label)
-        self.armed.set()
         self.last_target = (ra_h, dec)
         r = self.node.post("/api/slew", {"ra": round(ra_h, 6), "dec": round(dec, 5)},
                            timeout=60)
         if r.status_code >= 400:
             raise StepFailed(f"{label}: /api/slew {r.status_code} {r.text[:300]}")
-        if not wait_for(lambda: self._settled(), self.slew_timeout_s, 1.0):
+        if not wait_for(self._arrived(ra_h, dec), self.slew_timeout_s, 1.0):
             raise StepFailed(f"{label}: still slewing after {self.slew_timeout_s:.0f} s")
+        self.armed.set()
         tel = self.node.telescope(fresh=True)
         err = skymath.angular_separation_deg(float(tel["ra"]) * 15.0, float(tel["dec"]),
                                              ra_h * 15.0, dec)
@@ -508,6 +509,32 @@ class Campaign:
             if truth:
                 data["true_error_deg"] = round(float(truth["mount"]["true_error_deg"]), 4)
         return data
+
+    def _arrived(self, ra_h: float, dec: float) -> Callable[[], bool]:
+        """A poll for the end of a goto. A Seestar reports Slewing=False at
+        its old position for a few seconds after the goto is accepted
+        (Starfront 2026-12-15: the arm still at the horizon), so idle
+        reads only count once motion was seen, the mount is at the target,
+        or ``slew_start_s`` has passed. The watchdog arms on the first
+        motion: until then the old position is not the goto's doing."""
+        start = time.monotonic()
+        moved = False
+
+        def poll() -> bool:
+            nonlocal moved
+            tel = self.node.telescope(fresh=True)
+            if tel.get("slewing") or tel.get("busy"):
+                moved = True
+                self.armed.set()
+                return False
+            if moved or time.monotonic() - start >= self.slew_start_s:
+                return True
+            if tel.get("ra") is None or tel.get("dec") is None:
+                return False
+            return skymath.angular_separation_deg(
+                float(tel["ra"]) * 15.0, float(tel["dec"]), ra_h * 15.0, dec) <= 0.2
+
+        return poll
 
     def _settled(self) -> bool:
         tel = self.node.telescope(fresh=True)

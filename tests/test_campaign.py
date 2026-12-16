@@ -149,7 +149,9 @@ class FakeNode:
 
 def _campaign(node, env, **kw):
     kw.setdefault("pointings", 2)
-    return Campaign(node, env, name="fake", kind="sim", **kw)
+    camp = Campaign(node, env, name="fake", kind="sim", **kw)
+    camp.slew_start_s = 0.3
+    return camp
 
 
 @pytest.fixture(autouse=True)
@@ -479,3 +481,35 @@ def test_a_natively_folded_arm_is_opened_before_tracking():
     assert res.ok, [(s.name, s.detail) for s in res.failed]
     assert "native" in res.steps[2].detail
     assert arm.parks == 1 and res.parked_at_end is True
+
+
+def test_the_watchdog_ignores_the_old_position_before_a_goto_starts():
+    # Starfront 2026-12-15: the S50 reported Slewing=False at the horizon
+    # for ~3 s after the goto, the watchdog read alt 2.5° and parked mid-goto.
+    env = _env()
+    node = FakeNode(env)
+    camp = _campaign(node, env)
+    orig_post, orig_tel = node.post, node.telescope
+    script, armed_before_motion = [], []
+
+    def post(path, body=None, **kw):
+        if path == "/api/slew" and isinstance((body or {}).get("ra"), float):
+            old = dict(node.tel)
+            r = orig_post(path, body, **kw)
+            script.extend([("idle", old), ("idle", old), ("moving", old), ("moving", old)])
+            return r
+        return orig_post(path, body, **kw)
+
+    def telescope(fresh=False):
+        if script:
+            kind, old = script.pop(0)
+            if kind == "idle":
+                armed_before_motion.append(camp.armed.is_set() and not node.calls[-1][1] == "/api/slew")
+            return {**old, "slewing": kind == "moving"}
+        return orig_tel(fresh)
+
+    node.post, node.telescope = post, telescope
+    res = camp.run()
+    assert res.ok, [(s.name, s.detail) for s in res.failed]
+    assert not res.emergency_parks
+    assert armed_before_motion and not armed_before_motion[0]
