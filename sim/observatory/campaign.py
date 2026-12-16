@@ -212,9 +212,11 @@ class SeestarArm:
     v1.0.190's fallback can leave the arm open. Only ever talks to ``host``,
     and refuses unless it is on the allowlist."""
 
-    def __init__(self, host: str, allowed_hosts: Optional[set] = None):
+    def __init__(self, host: str, allowed_hosts: Optional[set] = None,
+                 key_path: Optional[str] = None):
         self.host = host
         self.allowed_hosts = allowed_hosts
+        self.key_path = key_path or None
 
     def _check(self) -> None:
         if self.allowed_hosts is not None and self.host not in self.allowed_hosts:
@@ -223,18 +225,18 @@ class SeestarArm:
     def closed(self) -> Optional[bool]:
         self._check()
         from alpaca.seestar_rpc import SeestarRpcClient
-        with SeestarRpcClient(self.host) as rpc:
+        with SeestarRpcClient(self.host, key_path=self.key_path) as rpc:
             return rpc.arm_closed()
 
     def park(self) -> None:
         self._check()
         from alpaca.seestar_rpc import SeestarNativeMount
-        SeestarNativeMount(self.host).park()
+        SeestarNativeMount(self.host, key_path=self.key_path).park()
 
     def unpark(self) -> None:
         self._check()
         from alpaca.seestar_rpc import SeestarNativeMount
-        SeestarNativeMount(self.host).unpark()
+        SeestarNativeMount(self.host, key_path=self.key_path).unpark()
 
 
 def wait_for(pred: Callable, timeout: float, interval: float = 0.5):
@@ -1108,7 +1110,8 @@ def run_real(base: str, args) -> RunResult:
                     alpaca=(server["address"], int(server["port"])), probes=False,
                     pointings=args.pointings, exposure_s=args.exposure,
                     may_connect=False, center=args.center, frame_check=False,
-                    arm=SeestarArm(server["address"], allowed) if args.seestar_native else None)
+                    arm=SeestarArm(server["address"], allowed, args.seestar_key)
+                    if args.seestar_native else None)
     if (reason := env.sun_reason()) is not None:
         camp.result.steps.append(StepResult("sun check", "refused", 0.0, reason))
         print(f"refusing to run: {reason}")
@@ -1194,6 +1197,9 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
                     help="(--real) a Seestar: fold its arm with the native scope_park "
                          "(TCP 4700, allowed host only) when the NodeAgent park leaves it "
                          "open, and count the run parked only once the arm reports closed")
+    ap.add_argument("--seestar-key", default=None, metavar="PEM",
+                    help="(--seestar-native) private key for firmware that signs native "
+                         "sessions; the NodeAgent's seestar.rpc_key_path")
     ap.add_argument("--lat", type=float, default=None, help="site latitude (--real)")
     ap.add_argument("--lon", type=float, default=None, help="site longitude, east + (--real)")
     ap.add_argument("--min-alt", type=float, default=30.0)
