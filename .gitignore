@@ -25,3 +25,4 @@ cloud_data/validation/
 # Firebase config contains API keys
 GoogleService-Info.plist
 google-services.json
+sim_results/

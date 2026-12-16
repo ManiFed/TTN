@@ -13,6 +13,11 @@ if len(sys.argv) > 1 and sys.argv[1] == "rig":
 
     raise SystemExit(rig_main(sys.argv[2:]))
 
+if len(sys.argv) > 1 and sys.argv[1] == "campaign":
+    from sim.observatory.campaign import main as campaign_main
+
+    raise SystemExit(campaign_main(sys.argv[2:]))
+
 from sim.cli import main
 
 raise SystemExit(main())
