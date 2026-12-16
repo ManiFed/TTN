@@ -16,6 +16,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "hardware", "po
 from podctl import sim  # noqa: E402
 
 
+def sensed_current(cfg, amps, driving=True):
+    drive = round((cfg.CURRENT_SENSE_OFFSET_V + amps * cfg.CURRENT_SENSE_V_PER_A) * 65535 / 3.3)
+    samples = iter([0, 0, 0, drive] * 16)
+    return sim.lidguard.sample_motor_current(
+        lambda: next(samples), driving, cfg.CURRENT_SENSE_OFFSET_V, cfg.CURRENT_SENSE_V_PER_A)
+
+
 def make(**cfg):
     p = sim.SimPico(sim.pico_config(**cfg), start_angle=35.0)
     p.from_pi("HB")
@@ -119,6 +126,53 @@ def test_closes_when_rain_sensor_goes_silent():
     assert p.guard.close_reason == "rain-sensor-silent"
 
 
+@pytest.mark.parametrize("reply", ["R 0 TooCold", "R 0 LensBad", "Emitters 1 2, EmSat"])
+def test_degraded_rain_sensor_refuses_open_and_open_jog(reply):
+    p = make()
+    p.guard.rg9.feed_line(p.now, reply)
+    assert "rg9=degraded" in p.guard.status_line(p.now, p.inp)
+    assert p.guard.command(p.now, "OPEN") == "ERR OPEN refused: rain-sensor-degraded"
+    assert p.guard.command(p.now, "JOG OPEN 300") == "ERR JOG OPEN refused: rain-sensor-degraded"
+
+
+def test_cold_reply_keeps_open_lid_until_rain_or_existing_safety_close():
+    p = make()
+    open_lid(p)
+    p.guard.rg9.feed_line(p.now, "R 0 TooCold")
+    beat(p, 2000)
+    assert p.guard.state == "open"
+    p.world.rain = True
+    beat(p, 5000)
+    assert p.guard.state == "closed"
+    assert p.guard.close_reason == "rain"
+
+
+def test_degraded_reply_stops_opening_without_reversing():
+    p = make()
+    assert p.guard.command(p.now, "OPEN") == "ACK OPEN"
+    p.run_ms(300)
+    assert p.guard.state == "opening"
+    p.guard.rg9.feed_line(p.now, "R 0 TooCold")
+    p.run_ms(100)
+    assert p.guard.state == "stopped"
+    assert not p.guard.want_open and p.guard.duty == 0
+    p.guard.rg9.feed_line(p.now, "R 0")
+    assert p.guard.command(p.now, "OPEN") == "ACK OPEN"
+
+
+def test_degraded_zero_does_not_clear_wet_and_optics_fault_survives_plain_reply():
+    rg9 = sim.lidguard.RG9Poller(sim.pico_config(), 0)
+    rg9.feed_line(1, "R 1")
+    rg9.feed_line(2, "R 0 TooCold")
+    assert rg9.ok() and rg9.wet() and rg9.status() == "degraded"
+    rg9.feed_line(3, "LensBad")
+    rg9.feed_line(4, "R 0")
+    assert rg9.wet() and rg9.status() == "degraded"
+    rg9.feed_line(5, "Reset N")
+    rg9.feed_line(6, "R 0")
+    assert not rg9.wet() and rg9.status() == "ok:0"
+
+
 def test_closes_when_pi_goes_silent():
     p = make()
     open_lid(p)
@@ -146,6 +200,34 @@ def test_opening_jam_locks_out_and_closes():
     p.from_pi("OPEN")
     beat(p, 6000)
     assert p.guard.state == "open"
+
+
+def test_current_sense_rejects_brake_samples_and_subtracts_drive_offset():
+    cfg = sim.pico_config()
+    assert sensed_current(cfg, 4.2) == pytest.approx(4.2, abs=0.01)
+    assert sensed_current(cfg, 0.0) == pytest.approx(0.0, abs=0.01)
+    assert sensed_current(cfg, 4.2, driving=False) == 0.0
+
+
+def test_sustained_drive_current_trips_while_encoder_is_still_moving(monkeypatch):
+    p = make()
+    step = p.world.step
+    drive_amps = 4.2
+
+    def step_with_sensed_current(dt_s, duty, direction, awake):
+        step(dt_s, duty, direction, awake)
+        p.world.amps = sensed_current(p.cfg, drive_amps, awake and direction > 0 and duty > 0)
+
+    monkeypatch.setattr(p.world, "step", step_with_sensed_current)
+    p.from_pi("OPEN")
+    beat(p, p.cfg.START_GRACE_MS + p.cfg.JAM_MS // 2)
+    assert p.guard.state == "opening"
+    drive_amps = 3.8
+    beat(p, p.cfg.JAM_MS)
+    assert p.guard.state == "opening"
+    drive_amps = 4.2
+    beat(p, p.cfg.JAM_MS + 30)
+    assert "current 4.2 A" in p.guard.lockout
 
 
 def test_closing_jam_retries_once_then_faults():

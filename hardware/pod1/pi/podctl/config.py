@@ -62,7 +62,7 @@ DEFAULTS = {
         "port": 4700,
         # Leave off until the bench test finds a press that turns it on.
         "auto_power_on": False,
-        "press_ms": 1000,
+        "press_ms": 2000,
         "boot_wait_s": 90,
         "max_tries_per_night": 2,
         # Pause Seestar charging while the lid moves (power budget).

@@ -36,6 +36,17 @@ JOGGING = "jogging"      # bench only: a short, slow nudge from the JOG command
 MOVING = (HOMING, OPENING, CLOSING)
 
 
+def sample_motor_current(read_u16, driving, offset_v, volts_per_amp):
+    if not driving:
+        return 0.0
+    # Sample a burst across multiple 20 kHz PWM cycles. The G2 drives CS low
+    # while braking, so use the peak to keep brake samples out of the estimate.
+    peak = 0
+    for _ in range(64):
+        peak = max(peak, read_u16())
+    return max(0.0, (peak * 3.3 / 65535 - offset_v) / volts_per_amp)
+
+
 class Inputs:
     """One reading of everything the guard listens to."""
 
@@ -73,12 +84,21 @@ class RG9Poller:
         self.next_poll = now + 2000
         self.sent_mode = False
         self.last_raw = ""
+        self.degraded = False
+        self.optics_fault = False
 
     def ok(self):
         return self.ever_answered and self.misses < self.cfg.RG9_MISSES_DEAD
 
     def wet(self):
         return self.level is not None and self.level > 0
+
+    def status(self):
+        if not self.ok():
+            return "silent"
+        if self.degraded:
+            return "degraded"
+        return "ok:%d" % self.level
 
     def tick(self, now):
         """Returns bytes to send to the sensor, or None."""
@@ -106,21 +126,28 @@ class RG9Poller:
         line = line.strip()
         if line:
             self.last_raw = line[:40]
-        if len(line) >= 3 and line[0] in "Rr" and line[1] == " ":
-            digits = ""
-            for ch in line[2:]:
-                if ch.isdigit():
-                    digits += ch
-                elif digits:
-                    break
-            if digits:
-                self.level = int(digits)
-                self.misses = 0
-                self.ever_answered = True
-                self.waiting_since = None
-                self.next_poll = now + self.cfg.RG9_POLL_MS
-                return True
-        return False
+        if line.startswith(";"):
+            return False
+        fields = line.lower().replace(",", " ").split()
+        if not fields:
+            return False
+        if fields[0] == "reset":
+            self.optics_fault = False
+            self.degraded = True
+        if "lensbad" in fields or "emsat" in fields:
+            self.optics_fault = True
+            self.degraded = True
+        if len(fields) < 2 or fields[0] != "r" or fields[1] not in "01234567" or len(fields[1]) != 1:
+            return False
+        self.degraded = self.optics_fault or len(fields) > 2
+        level = int(fields[1])
+        if level > 0 or not self.degraded:
+            self.level = level
+        self.misses = 0
+        self.ever_answered = True
+        self.waiting_since = None
+        self.next_poll = now + self.cfg.RG9_POLL_MS
+        return True
 
 
 class LidGuard:
@@ -255,6 +282,8 @@ class LidGuard:
             return "lid is still closing"
         if reasons:
             return ",".join(reasons)
+        if self.rg9.degraded:
+            return "rain-sensor-degraded"
         return ""
 
     # ------------------------------------------------------- Pi commands --
@@ -307,8 +336,11 @@ class LidGuard:
                 return "ERR JOG out of range (OPEN or CLOSE, 1 to 2000 ms)"
             if self.state not in (CLOSED, STOPPED, FAULT):
                 return "ERR JOG only while the lid is still"
-            if way == "OPEN" and self._last_reasons:
-                return "ERR JOG OPEN refused: " + ",".join(self._last_reasons)
+            if way == "OPEN":
+                if self._last_reasons:
+                    return "ERR JOG OPEN refused: " + ",".join(self._last_reasons)
+                if self.rg9.degraded:
+                    return "ERR JOG OPEN refused: rain-sensor-degraded"
             self.want_open = False
             self.homed = False
             self.jog_dir = 1 if way == "OPEN" else -1
@@ -356,6 +388,12 @@ class LidGuard:
                 self.close_reason = reasons[0]
                 self._event("closing: " + ",".join(reasons))
                 self._begin_move(CLOSING, now, count)
+
+        # Degraded readings inhibit opening without requesting a close.
+        if self.rg9.degraded and self.state in (CLOSED, STOPPED, OPENING):
+            self.want_open = False
+            if self.state == OPENING:
+                self._stop(STOPPED)
 
         # The Pi changed its mind.
         if self.state == OPENING and not self.want_open and not reasons:
@@ -518,6 +556,8 @@ class LidGuard:
             why = "current %.1f A" % inp.amps
         elif self.jog_dir > 0 and self._last_reasons:
             why = ",".join(self._last_reasons)
+        elif self.jog_dir > 0 and self.rg9.degraded:
+            why = "rain-sensor-degraded"
         if why or ticks_diff(now, self.jog_start) >= self.jog_ms:
             self._event("jog %s: %+d counts%s" % (
                 "open" if self.jog_dir > 0 else "close", inp.count - self.jog_start_count,
@@ -556,7 +596,7 @@ class LidGuard:
             self.state, 1 if self.homed else 0, 1 if self.want_open else 0,
             "-" if ang is None else "%.1f" % ang, inp.count, inp.amps,
             1 if "rain" in reasons else 0, 1 if inp.rain_pin else 0,
-            ("ok:%d" % self.rg9.level) if self.rg9.ok() else "silent",
+            self.rg9.status(),
             1 if inp.ac_ok else 0, 1 if self.pi_alive(now) else 0,
             1 if inp.button else 0, 1 if inp.closed_sw else 0, 1 if inp.open_sw else 0,
             ",".join(reasons) or "-",

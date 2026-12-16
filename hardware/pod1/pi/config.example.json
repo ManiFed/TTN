@@ -6,7 +6,7 @@
   "seestar": {
     "host": "",
     "auto_power_on": false,
-    "press_ms": 1000
+    "press_ms": 2000
   },
   "leds": {
     "count": 60,

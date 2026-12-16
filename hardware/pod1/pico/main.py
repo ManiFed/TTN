@@ -80,15 +80,6 @@ if button_pin.value() == 0:
 enc = encoder.make(cfg.ENCODER_MODE)
 zero_offset = enc.raw()
 
-# Measure the current-sense offset with the driver awake and the motor still.
-slp_pin.value(1)
-time.sleep_ms(50)
-total = 0
-for _ in range(64):
-    total += cs_adc.read_u16()
-    time.sleep_ms(1)
-cs_offset_v = total / 64 * 3.3 / 65535
-
 wdt = None
 if cfg.USE_WATCHDOG:
     from machine import WDT
@@ -97,7 +88,7 @@ if cfg.USE_WATCHDOG:
 now = time.ticks_ms()
 guard = lidguard.LidGuard(cfg, now)
 inp = lidguard.Inputs()
-amps_filtered = 0.0
+motor_driving = False
 pi_buf = b""
 rg9_buf = b""
 last_status = now
@@ -142,12 +133,8 @@ while True:
     ac_raw = ac_pin.value()
     inp.ac_ok = (ac_raw == 0) if cfg.AC_OK_READS_LOW else (ac_raw == 1)
     inp.button = button_pin.value() == 0
-    v = cs_adc.read_u16() * 3.3 / 65535
-    amps = (v - cs_offset_v) / cfg.CURRENT_SENSE_V_PER_A
-    if amps < 0:
-        amps = 0.0
-    amps_filtered = amps_filtered * 0.7 + amps * 0.3
-    inp.amps = amps_filtered
+    inp.amps = lidguard.sample_motor_current(
+        cs_adc.read_u16, motor_driving, cfg.CURRENT_SENSE_OFFSET_V, cfg.CURRENT_SENSE_V_PER_A)
     inp.count = cfg.ENCODER_SIGN * (enc.raw() - zero_offset)
 
     # Messages from the Pi.
@@ -160,6 +147,7 @@ while True:
                 ms = int(reply.split()[2])
                 servo_angle(cfg.SERVO_PRESS_DEG)
                 press_until = time.ticks_add(now, ms)
+                servo_rest_until = None
 
     # Rain sensor serial.
     out_bytes = guard.rg9.tick(now)
@@ -176,6 +164,7 @@ while True:
         zero_offset = enc.raw()
 
     # Motor.
+    motor_driving = out.awake and out.direction != 0 and out.duty > 0
     if not out.awake:
         motor_off()
     else:
