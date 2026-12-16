@@ -92,6 +92,8 @@ class Controller:
         if action == "open":
             if self.mode != "manual":
                 self.mode = "manual"
+            if self.hw.read_battery_low():
+                return False, "Battery low."
             if st is None:
                 return False, "The lid guard isn't answering."
             if st["why"]:
@@ -191,6 +193,7 @@ class Controller:
 
         # Battery low: close, then shut the Pi down cleanly.
         if batt_low:
+            self.manual_target = "closed"
             if self.battery_low_since is None:
                 self.battery_low_since = now
                 self.alert("Battery low: closing and shutting down.", now)
@@ -266,10 +269,11 @@ class Controller:
         self._relay("spare", False)
 
         # Seestar power-on after an outage (auto mode, at night).
-        self._seestar_power(now, night and self.mode == "auto", moving)
+        self._seestar_power(now, night and self.mode == "auto", moving, st is not None and not batt_low)
 
         # Lights.
-        observing = st is not None and st["lid"] == "open" and self.mode != "demo" and not paused
+        observing = (st is not None and st["lid"] == "open" and st["want"] and not st["why"]
+                     and want_open and self.mode != "demo" and not paused)
         pod = {"lid": st["lid"] if st else None, "fault": st["fault"] if st else "",
                "lockout": st["lockout"] if st else "", "reasons": st["reasons"] if st else [],
                "paused": paused, "demo": self.mode == "demo"}
@@ -336,13 +340,13 @@ class Controller:
         override = self.relay_override[name]
         self.hw.set_relay(name, auto_value if override is None else override)
 
-    def _seestar_power(self, now, active, moving):
+    def _seestar_power(self, now, active, moving, can_check):
         s = self.cfg["seestar"]
         if not active:
             self.seestar_tries = 0
             self.seestar_missed = 0
             return
-        if not s["host"] or now < self.seestar_next_check or moving:
+        if not can_check or not s["host"] or now < self.seestar_next_check or moving:
             return
         self.seestar_next_check = now + 60
         self.seestar_last = self.hw.seestar_reachable(s["host"], s["port"])

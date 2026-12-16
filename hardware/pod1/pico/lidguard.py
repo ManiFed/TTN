@@ -18,8 +18,11 @@
 #     and blocks opening (LOCKOUT) until CLEAR.
 
 try:
-    from time import ticks_diff
+    from time import ticks_add, ticks_diff
 except ImportError:  # ordinary Python: plain millisecond integers
+    def ticks_add(now, delta):
+        return now + delta
+
     def ticks_diff(a, b):
         return a - b
 
@@ -70,7 +73,7 @@ class RG9Poller:
         self.misses = 0
         self.ever_answered = False
         self.waiting_since = None
-        self.next_poll = now + 2000
+        self.next_poll = ticks_add(now, 2000)
         self.sent_mode = False
         self.last_raw = ""
 
@@ -88,7 +91,7 @@ class RG9Poller:
                 self.waiting_since = None
                 self.misses += 1
                 gap = cfg.RG9_RETRY_MS if self.misses < cfg.RG9_MISSES_DEAD else cfg.RG9_POLL_MS
-                self.next_poll = now + gap
+                self.next_poll = ticks_add(now, gap)
             return None
         if ticks_diff(now, self.next_poll) >= 0:
             self.waiting_since = now
@@ -118,7 +121,7 @@ class RG9Poller:
                 self.misses = 0
                 self.ever_answered = True
                 self.waiting_since = None
-                self.next_poll = now + self.cfg.RG9_POLL_MS
+                self.next_poll = ticks_add(now, self.cfg.RG9_POLL_MS)
                 return True
         return False
 
@@ -168,7 +171,7 @@ class LidGuard:
     def _begin_move(self, state, now, count):
         if self.direction != 0 and self.duty > 0:
             # Changing direction or restarting: let the motor stop first.
-            self.pause_until = now + self.cfg.REVERSE_PAUSE_MS
+            self.pause_until = ticks_add(now, self.cfg.REVERSE_PAUSE_MS)
         self.state = state
         self.move_start = now
         self.move_start_count = count
@@ -279,8 +282,10 @@ class LidGuard:
             return "ACK CLOSE"
         if cmd == "STOP":
             self.want_open = False
-            if self.state in MOVING:
-                self._stop(STOPPED)
+            if self.state in MOVING or self.state in (OPEN, JOGGING):
+                if self.direction != 0 and self.duty > 0:
+                    self.pause_until = ticks_add(now, self.cfg.REVERSE_PAUSE_MS)
+                self._stop(FAULT if self.fault else STOPPED)
                 self._event("stopped by Pi")
             return "ACK STOP"
         if cmd in ("CLEAR", "HOME"):
@@ -368,7 +373,9 @@ class LidGuard:
             self._begin_move(OPENING, now, count)
         if self.close_now:
             self.close_now = False
-            if self.state == STOPPED and self.retry_at is None:
+            if self.state == JOGGING and self.fault:
+                self._stop(FAULT)
+            elif self.state in (STOPPED, JOGGING) and self.retry_at is None:
                 self.close_reason = "pi"
                 self._begin_move(CLOSING, now, count)
 
@@ -455,7 +462,6 @@ class LidGuard:
         if self.homed:
             over = int(cfg.OVERSHOOT_DEG * self.counts_per_deg)
             if opening and count > self.open_counts + over:
-                self._stop(STOPPED)
                 self._set_lockout("open switch not seen")
                 self.close_reason = "open-switch-missed"
                 self._begin_move(CLOSING, now, count)
@@ -535,13 +541,13 @@ class LidGuard:
         elif self.state == CLOSING and self.close_retries == 0:
             self.close_retries = 1
             self._stop(STOPPED)
-            self.retry_at = now + self.cfg.RETRY_DELAY_MS
+            self.retry_at = ticks_add(now, self.cfg.RETRY_DELAY_MS)
             self._event("jam while closing (%s), retrying" % why)
         elif self.state == HOMING and self.homing_attempts == 0:
             self.homing_attempts = 1
             self._event("homing stuck (%s), retrying" % why)
             self._begin_move(HOMING, now, count)
-            self.pause_until = now + self.cfg.RETRY_DELAY_MS
+            self.pause_until = ticks_add(now, self.cfg.RETRY_DELAY_MS)
         else:
             what = "homing" if self.state == HOMING else "closing"
             self._set_fault("jam while %s twice: %s" % (what, why))

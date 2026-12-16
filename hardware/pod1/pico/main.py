@@ -160,6 +160,7 @@ while True:
                 ms = int(reply.split()[2])
                 servo_angle(cfg.SERVO_PRESS_DEG)
                 press_until = time.ticks_add(now, ms)
+                servo_rest_until = None
 
     # Rain sensor serial.
     out_bytes = guard.rg9.tick(now)

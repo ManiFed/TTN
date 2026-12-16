@@ -86,15 +86,18 @@ class CloudRule:
         v = {"ok_to_open": False, "pause": False, "close": False,
              "reasons": [], "cloud": None, "rain_pct": None, "gust": None, "age_min": None}
         if not snap:
+            self.cloudy_since = self.clear_since = None
             v["reasons"].append("no forecast yet")
             return v
         age_min = (now - snap["fetched"]) / 60.0
         v["age_min"] = round(age_min, 1)
         if age_min > w["stale_close_min"]:
+            self.cloudy_since = self.clear_since = None
             v["close"] = True
             v["reasons"].append("forecast too old")
             return v
         if age_min > w["stale_min"]:
+            self.cloudy_since = self.clear_since = None
             v["reasons"].append("forecast getting old")
             return v
 
@@ -114,15 +117,14 @@ class CloudRule:
 
         if cloud is None:
             v["reasons"].append("no cloud figure")
-            return v
 
         # Cloud timers.
-        if cloud >= w["close_cloud_pct"]:
+        if cloud is not None and cloud >= w["close_cloud_pct"]:
             if self.cloudy_since is None:
                 self.cloudy_since = now
         else:
             self.cloudy_since = None
-        if cloud < w["reopen_below_pct"]:
+        if cloud is not None and cloud < w["reopen_below_pct"]:
             if self.clear_since is None:
                 self.clear_since = now
         else:
@@ -146,11 +148,11 @@ class CloudRule:
         if gust is not None and gust > w["gust_close_kmh"]:
             v["close"] = True
             v["reasons"].append("gusts %d km/h" % gust)
-        if cloud > w["pause_cloud_pct"]:
+        if cloud is not None and cloud > w["pause_cloud_pct"]:
             v["pause"] = True
             if not v["close"]:
                 v["reasons"].append("%d%% cloud: observing paused" % cloud)
-        v["ok_to_open"] = not v["close"]
+        v["ok_to_open"] = cloud is not None and not v["close"]
         return v
 
 
