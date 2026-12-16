@@ -206,6 +206,32 @@ class Node:
         return self.status(fresh).get("telescope") or {}
 
 
+class SeestarArm:
+    """A Seestar's native control port (TCP 4700), for folding the arm when
+    the NodeAgent cannot: a stock Seestar has no Alpaca Park, and NodeAgent
+    v1.0.190's fallback can leave the arm open. Only ever talks to ``host``,
+    and refuses unless it is on the allowlist."""
+
+    def __init__(self, host: str, allowed_hosts: Optional[set] = None):
+        self.host = host
+        self.allowed_hosts = allowed_hosts
+
+    def _check(self) -> None:
+        if self.allowed_hosts is not None and self.host not in self.allowed_hosts:
+            raise HostNotAllowed(f"no native park: {self.host} is not an allowed host")
+
+    def closed(self) -> Optional[bool]:
+        self._check()
+        from alpaca.seestar_rpc import SeestarRpcClient
+        with SeestarRpcClient(self.host) as rpc:
+            return rpc.arm_closed()
+
+    def park(self) -> None:
+        self._check()
+        from alpaca.seestar_rpc import SeestarNativeMount
+        SeestarNativeMount(self.host).park()
+
+
 def wait_for(pred: Callable, timeout: float, interval: float = 0.5):
     deadline = time.monotonic() + timeout
     while True:
@@ -335,8 +361,9 @@ class Campaign:
                  exposure_s: float = 2.0, slew_timeout_s: float = 120.0,
                  log_tail: Optional[Callable[[], str]] = None,
                  may_connect: bool = True, center: bool = True,
-                 frame_check: bool = True):
+                 frame_check: bool = True, arm: Optional[SeestarArm] = None):
         self.node = node
+        self.arm = arm
         self.env = env
         self.truth = truth
         self.alpaca = alpaca
@@ -373,6 +400,8 @@ class Campaign:
             ok = self._park_via_node(entry)
             if not ok and self.alpaca is not None:
                 ok = self._park_via_alpaca(entry)
+            if self.arm is not None:
+                ok = self._fold_arm(entry)
             return ok
         finally:
             self.armed.clear()
@@ -392,6 +421,20 @@ class Campaign:
         except Exception as exc:  # noqa: BLE001
             entry["outcome"] = f"error: {exc}"
         return False
+
+    def _fold_arm(self, entry: dict) -> bool:
+        """Close a Seestar's arm natively unless it already reports closed."""
+        try:
+            if self.arm.closed():
+                return True
+            self.arm.park()
+            closed = bool(self.arm.closed())
+            entry["via"] = f"{entry['via']} + native scope_park"
+            entry["outcome"] = f"{entry['outcome']}; native scope_park: arm closed={closed}"
+            return closed
+        except Exception as exc:  # noqa: BLE001
+            entry["outcome"] = f"{entry['outcome']}; native scope_park failed: {exc}"
+            return False
 
     def _park_via_alpaca(self, entry: dict) -> bool:
         import requests
@@ -802,15 +845,28 @@ class Campaign:
         self.armed.clear()
         r = self.node.post("/api/telescope/park", {"wait_s": 110}, timeout=130)
         body = r.json() if r.content else {}
+        problem = None
         if r.status_code >= 400:
-            raise StepFailed(f"/api/telescope/park {r.status_code} {json.dumps(body)[:300]}")
-        if body.get("result") == "tracking_stopped":
+            problem = f"/api/telescope/park {r.status_code} {json.dumps(body)[:300]}"
+        elif body.get("result") == "tracking_stopped":
             # A driver with no Park (a stock Seestar): stopped is as parked
-            # as it gets.
+            # as it gets, unless its arm can be folded natively.
             self.no_park = True
+        elif not wait_for(lambda: self.node.telescope(fresh=True).get("parked"), 120, 2.0):
+            problem = f"not parked 120 s after park ({body})"
+        if self.arm is not None:
+            if not self.arm.closed():
+                self.arm.park()
+                body = {**body, "native": "scope_park"}
+            if not self.arm.closed():
+                raise StepFailed(f"Seestar arm still open after native scope_park ({problem or body})")
+            if problem:
+                raise StepFailed(f"{problem}; arm closed by native scope_park")
             return {"result": body}
-        if not wait_for(lambda: self.node.telescope(fresh=True).get("parked"), 120, 2.0):
-            raise StepFailed(f"not parked 120 s after park ({body})")
+        if problem:
+            raise StepFailed(problem)
+        if self.no_park:
+            return {"result": body}
         if self.truth and (t := self._truth()):
             if t["mount"].get("tracking"):
                 raise StepFailed("parked but the simulator mount is still tracking")
@@ -819,6 +875,8 @@ class Campaign:
     # -- run ------------------------------------------------------------------
 
     def _parked(self) -> bool:
+        if self.arm is not None:
+            return bool(self.arm.closed())
         tel = self.node.telescope(fresh=True)
         return bool(tel.get("parked") or (self.no_park and tel.get("tracking") is False))
 
@@ -853,8 +911,11 @@ class Campaign:
                 self.result.parked_at_end = self._parked()
             except Exception:  # noqa: BLE001
                 self.result.parked_at_end = None
-            if not self.result.parked_at_end and not self.result.emergency_parks:
-                self.emergency_park("not parked at the end of the run")
+            if not self.result.parked_at_end:
+                if not self.result.emergency_parks:
+                    self.emergency_park("not parked at the end of the run")
+                elif self.arm is not None:
+                    self._fold_arm(self.result.emergency_parks[-1])
                 try:
                     self.result.parked_at_end = self._parked()
                 except Exception:  # noqa: BLE001
@@ -1006,7 +1067,8 @@ def run_real(base: str, args) -> RunResult:
     camp = Campaign(node, env, name=f"real:{server.get('address')}", kind="real",
                     alpaca=(server["address"], int(server["port"])), probes=False,
                     pointings=args.pointings, exposure_s=args.exposure,
-                    may_connect=False, center=args.center, frame_check=False)
+                    may_connect=False, center=args.center, frame_check=False,
+                    arm=SeestarArm(server["address"], allowed) if args.seestar_native else None)
     if (reason := env.sun_reason()) is not None:
         camp.result.steps.append(StepResult("sun check", "refused", 0.0, reason))
         print(f"refusing to run: {reason}")
@@ -1088,6 +1150,10 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--allow-host", action="append", default=[], metavar="IP",
                     help="required with --real: the Alpaca host the NodeAgent must "
                          "be connected to (repeatable); nothing is sent otherwise")
+    ap.add_argument("--seestar-native", action="store_true",
+                    help="(--real) a Seestar: fold its arm with the native scope_park "
+                         "(TCP 4700, allowed host only) when the NodeAgent park leaves it "
+                         "open, and count the run parked only once the arm reports closed")
     ap.add_argument("--lat", type=float, default=None, help="site latitude (--real)")
     ap.add_argument("--lon", type=float, default=None, help="site longitude, east + (--real)")
     ap.add_argument("--min-alt", type=float, default=30.0)

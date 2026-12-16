@@ -239,6 +239,15 @@ simulators only, and a device fault parks a real telescope like a failure.
 It needs only `requests` and this repository, so it runs from a checkout on
 the Mac next to the telescope.
 
+For a Seestar, add `--seestar-native`. A stock Seestar has no Alpaca
+Park, and a NodeAgent without the #203 fix can leave its arm open. With
+this flag, every park (the final one, emergency parks and the end-of-run
+check) folds the arm with the Seestar's native `scope_park` (TCP 4700)
+unless `get_device_state` already reports `mount.close: true`. It only
+connects to the NodeAgent's allowed host. The run counts as parked only
+once the arm reports closed. If the NodeAgent's own park fails, the park
+step still fails, even when the native fold closes the arm.
+
 ## Safety
 
 The simulator names itself like a Seestar (`Seestar S50 (TTN sim)`, serial

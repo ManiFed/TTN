@@ -350,3 +350,116 @@ def test_tracking_waits_for_the_arm_to_finish_unfolding():
     node.post, node.telescope = post, telescope
     res = _campaign(node, env).run()
     assert res.ok, [(s.name, s.detail) for s in res.failed]
+
+
+class FakeArm:
+    """A Seestar's native control port: folds the arm on scope_park."""
+
+    def __init__(self, closed=True, folds=True):
+        self.is_closed, self.folds, self.parks = closed, folds, 0
+
+    def closed(self):
+        return self.is_closed
+
+    def park(self):
+        self.parks += 1
+        self.is_closed = self.folds
+
+
+def _stock_seestar(node, park_code=500):
+    """NodeAgent v1.0.190 on a stock S50: unpark opens the arm, park fails."""
+    orig = node.post
+
+    def post(path, body=None, **kw):
+        if path == "/api/telescope/park":
+            node.check_host()
+            node.calls.append(("POST", path, body or {}))
+            node.tel["tracking"] = False
+            if park_code < 400:
+                return _Resp(park_code, {"result": "tracking_stopped"})
+            return _Resp(park_code, {"error": "1279 SET_SCOPE_SET_TRACK_STATE fail"})
+        return orig(path, body, **kw)
+
+    node.post = post
+
+
+def _opening_arm(node, arm):
+    orig = node.post
+
+    def post(path, body=None, **kw):
+        if path == "/api/telescope/unpark":
+            arm.is_closed = False
+        return orig(path, body, **kw)
+
+    node.post = post
+
+
+def test_native_park_folds_the_arm_when_the_node_park_fails():
+    # Starfront 2026-12-15: the NodeAgent's park left the S50's arm open.
+    env = _env()
+    node = FakeNode(env)
+    arm = FakeArm()
+    _stock_seestar(node)
+    _opening_arm(node, arm)
+    res = _campaign(node, env, arm=arm).run()
+    assert arm.parks == 1 and arm.is_closed
+    assert res.parked_at_end is True
+    assert res.failed[-1].name == "park"
+    assert "arm closed by native scope_park" in res.failed[-1].detail
+
+
+def test_native_park_after_an_emergency_park_that_only_stopped_tracking():
+    env = _env()
+    node = FakeNode(env, slew_code=500)
+    arm = FakeArm()
+    _stock_seestar(node, park_code=200)
+    _opening_arm(node, arm)
+    res = _campaign(node, env, arm=arm).run()
+    assert res.failed[0].name == "slews"
+    assert arm.parks == 1 and res.parked_at_end is True
+    assert "native scope_park" in res.emergency_parks[0]["via"]
+
+
+def test_a_clean_seestar_run_closes_the_arm_once():
+    env = _env()
+    node = FakeNode(env)
+    arm = FakeArm()
+    orig = node.post
+
+    def post(path, body=None, **kw):
+        if path == "/api/telescope/park":
+            node.check_host()
+            node.calls.append(("POST", path, body or {}))
+            node.tel["tracking"] = False
+            return _Resp(200, {"result": "tracking_stopped"})
+        return orig(path, body, **kw)
+
+    node.post = post
+    _opening_arm(node, arm)
+    res = _campaign(node, env, arm=arm).run()
+    assert res.ok, [(s.name, s.detail) for s in res.failed]
+    assert arm.parks == 1 and res.parked_at_end is True
+
+
+def test_an_arm_that_stays_open_is_not_parked():
+    env = _env()
+    node = FakeNode(env)
+    arm = FakeArm(folds=False)
+    _stock_seestar(node)
+    _opening_arm(node, arm)
+    res = _campaign(node, env, arm=arm).run()
+    assert not res.ok and res.parked_at_end is False
+    assert "still open" in res.failed[-1].detail
+
+
+def test_native_park_only_goes_to_an_allowed_host(monkeypatch):
+    import alpaca.seestar_rpc as rpc
+    touched = []
+    monkeypatch.setattr(rpc, "SeestarRpcClient", lambda *a, **k: touched.append(a))
+    monkeypatch.setattr(rpc, "SeestarNativeMount", lambda *a, **k: touched.append(a))
+    arm = cmp.SeestarArm("172.22.5.55", {"172.22.6.32"})
+    with pytest.raises(cmp.HostNotAllowed):
+        arm.park()
+    with pytest.raises(cmp.HostNotAllowed):
+        arm.closed()
+    assert touched == []
