@@ -473,8 +473,10 @@ def submit_pending_batch(config: dict) -> dict:
               -- LIMIT and starve the rest.
               AND COALESCE(UPPER(t.target_type), '') <> 'EXOPLANET'
               AND m.target_name !~ %s
+              AND m.bjd >= %s
             ORDER BY m.target_name, m.bjd LIMIT 500""",
-        (cutoff, EXOPLANET_NAME_PATTERN),
+        (cutoff, EXOPLANET_NAME_PATTERN,
+         float(aavso_cfg.get("observed_after_jd") or 0)),
     )
     if not rows:
         return {"status": "empty", "message": "no pending measurements"}

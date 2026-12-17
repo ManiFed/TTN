@@ -112,6 +112,9 @@ aavso:
   session_cookie: '${AAVSO_SESSION_COOKIE}'
   chart_id: ''
   dry_run: false
+  # Never send anything observed before this (2026-12-17 00:00 UTC). The June
+  # test nights are held back by the operator's choice.
+  observed_after_jd: 2461391.5
   batch_interval_minutes: 360
   single_node_holdback_hours: 6
   audit_dir: /data/aavso_batches
