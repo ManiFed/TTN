@@ -2309,6 +2309,21 @@ def _read_exptime_s(fits_path: str) -> Optional[float]:
         return None
 
 
+def _auto_recenter_on_reject(cfg: dict, target: str, reason: str) -> bool:
+    """False when ``photometry.auto_recenter_on_reject`` is off; logs the skip."""
+    if (cfg.get("photometry") or {}).get("auto_recenter_on_reject", True):
+        return True
+    logger.warning(
+        "%s on %s — auto recenter is off (photometry.auto_recenter_on_reject); "
+        "leaving the frame rejected", reason, target,
+    )
+    _telemetry.event(
+        "recenter_disabled", severity="info", target=target,
+        detail={"reason": reason},
+    )
+    return False
+
+
 def _handle_poor_quality_result(result: dict, fits_path: str, cfg: dict) -> None:
     """Issue #96: quality=poor must not just mean "try a longer exposure".
 
@@ -2352,6 +2367,8 @@ def _handle_poor_quality_result(result: dict, fits_path: str, cfg: dict) -> None
     )
     if classification != "collapse":
         return  # borderline-faint: extra integration/frames is fine as-is
+    if not _auto_recenter_on_reject(cfg, target, "SNR collapse"):
+        return
 
     if retries_used >= _SNR_COLLAPSE_MAX_RETRIES:
         logger.warning(
@@ -2431,6 +2448,9 @@ def _handle_empty_field_rejection(rejection: dict, fits_path: str, cfg: dict) ->
             "Empty-field rejection on %s but no target name — cannot recenter",
             os.path.basename(fits_path),
         )
+        return
+    if not _auto_recenter_on_reject(
+            cfg, target, f"Empty-field reject ({rejection.get('reason_code')})"):
         return
 
     detail = rejection.get("detail") or {}

@@ -97,3 +97,42 @@ class StaleNameOnConnect(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PinnedDefaultServer(unittest.TestCase):
+    def test_pinned_server_never_rediscovers(self):
+        discover = MagicMock(return_value=[_entry("Seestar S50", "mine")])
+        connect = MagicMock(return_value=False)
+        cfg = {"alpaca": {"default_server": {"address": "10.0.0.1", "port": 32323},
+                          "pin_default_server": True},
+               "observatory": {"telescope_serial": "mine"}}
+        s = NodeSupervisor(
+            load_config=lambda: cfg, devices_connected=lambda: False,
+            connect_default=connect, watcher_ok=lambda: True,
+            restart_watcher=lambda: True, discover_servers=discover,
+            persist_default_server=MagicMock(),
+            fetch_identity=lambda h, p: {"device_name": "Seestar S50"})
+        s._check_device_connection(1.0)
+        discover.assert_not_called()
+        self.assertEqual([c.args for c in connect.call_args_list],
+                         [("10.0.0.1", 32323)])
+
+    def test_pinned_server_identity_reject_does_not_rescan(self):
+        discover = MagicMock(return_value=[_entry("Seestar S50", "mine")])
+        connect = MagicMock(return_value=True)
+        cfg = {"alpaca": {"default_server": {"address": "10.0.0.1", "port": 32323},
+                          "pin_default_server": True}}
+        s = NodeSupervisor(
+            load_config=lambda: cfg, devices_connected=lambda: False,
+            connect_default=connect, watcher_ok=lambda: True,
+            restart_watcher=lambda: True, discover_servers=discover,
+            fetch_identity=lambda h, p: {"device_name": "N.I.N.A."})
+        s._check_device_connection(1.0)
+        discover.assert_not_called()
+        self.assertEqual(connect.call_count, 1)
+
+    def test_unpinned_server_still_rediscovers(self):
+        connect = MagicMock(side_effect=lambda h, p: h == "10.0.0.2")
+        _supervisor([_entry("Seestar S50", "mine")], "mine",
+                    connect)._check_device_connection(1.0)
+        connect.assert_any_call("10.0.0.2", 32323)
