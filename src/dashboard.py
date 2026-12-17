@@ -6567,7 +6567,6 @@ def api_discover():
         timeout=alpaca_cfg.get("discovery_timeout", 5),
         configured_server=default_srv,
         connected_server=connected_srv,
-        sweep_subnet=True,
     )
     return jsonify({"servers": servers, "default_server": default_srv})
 
@@ -12252,7 +12251,6 @@ def launch(port: int = 5173) -> None:
         return discover_servers(
             port=int(alpaca_cfg.get("discovery_port") or 32227),
             timeout=float(alpaca_cfg.get("discovery_timeout") or 8),
-            sweep_subnet=True,
         )
 
     def _supervisor_persist_default(host: str, port: int) -> None:
