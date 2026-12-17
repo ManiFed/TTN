@@ -151,9 +151,9 @@ class Telescope:
         return raw if isinstance(raw, bool) else None
 
     def set_native_mount(self, native) -> None:
-        """Attach a native-control parker (Seestar scope_park, issue #203).
+        """Attach native Seestar control on a verified LAN device.
 
-        Used only when the ALPACA driver answers Park/Unpark with 1024.
+        Used for unsupported ALPACA park/unpark and manual clock recovery.
         """
         self._native = native
         self._native_parked = False
@@ -193,9 +193,17 @@ class Telescope:
         a power cycle tracks at the wrong rate while still reporting
         ``tracking: true`` (issue #149) -- this is how to see that.
         """
-        out: dict = {"utcdate": None, "sitelatitude": None,
-                     "sitelongitude": None, "siteelevation": None,
-                     "errors": {}}
+        out = self._read_mount_clock()
+        for attr in ("sitelatitude", "sitelongitude", "siteelevation"):
+            try:
+                out[attr] = float(self._c._get(attr))
+            except Exception as exc:  # noqa: BLE001 - read is diagnostic only
+                out[attr] = None
+                out["errors"][attr] = str(exc)
+        return out
+
+    def _read_mount_clock(self) -> dict:
+        out: dict = {"utcdate": None, "errors": {}}
         # Sample the node clock around the utcdate GET itself (request/response
         # midpoint), so slow or timed-out site reads never inflate the offset.
         before = datetime.now(timezone.utc)
@@ -205,18 +213,14 @@ class Telescope:
             out["errors"]["utcdate"] = str(exc)
         after = datetime.now(timezone.utc)
         node_now = before + (after - before) / 2
-        for attr in ("sitelatitude", "sitelongitude", "siteelevation"):
-            try:
-                out[attr] = float(self._c._get(attr))
-            except Exception as exc:  # noqa: BLE001 - read is diagnostic only
-                out["errors"][attr] = str(exc)
         out["node_utc"] = format_utc_iso(node_now)
         out["clock_offset_s"] = clock_offset_seconds(out["utcdate"], node_now)
         return out
 
     def sync_site_and_time(self, lat: float, lon: float,
                            elev_m: Optional[float] = None,
-                           now: Optional[datetime] = None) -> dict:
+                           now: Optional[datetime] = None, *,
+                           manual: bool = False) -> dict:
         """Push site latitude/longitude/elevation and UTC time to the mount.
 
         ``lon`` is east-positive (ASCOM convention; Texas is negative).
@@ -226,6 +230,10 @@ class Telescope:
         with a not-settable/not-implemented code are expected and logged at
         INFO. The values are read back afterwards and returned
         (see :meth:`read_site_and_time`), along with ``sent`` and ``ok``.
+        An explicit manual sync can try the native Seestar clock setter if
+        ALPACA leaves a measurable offset; ALPACA UTCDate verifies the result.
+        For a manual sync, ``ok`` requires a verified clock as well as successful
+        site writes.
         """
         sent: dict = {}
         errors: dict = {}
@@ -262,20 +270,53 @@ class Telescope:
             _put("utcdate", "UTCDate", format_utc_iso())
             readback = self.read_site_and_time()
             offset = readback.get("clock_offset_s")
+        native = getattr(self, "_native", None)
+        if (manual and native is not None
+                and isinstance(offset, (int, float))
+                and abs(offset) > CLOCK_TOLERANCE_S):
+            try:
+                native.set_utc_time()
+            except Exception as exc:  # noqa: BLE001 - native control is fail-soft
+                logger.warning("Native Seestar clock sync failed: %s", exc)
+                readback["warning"] = (
+                    "The Seestar's clock is still off and the native time update "
+                    "failed. Check the node log or set the time from the Seestar app.")
+            else:
+                clock = self._read_mount_clock()
+                readback["errors"].pop("utcdate", None)
+                readback["errors"].update(clock.pop("errors"))
+                readback.update(clock)
+                offset = clock["clock_offset_s"]
+                if offset is None:
+                    readback["warning"] = (
+                        "The Seestar accepted the native time update, but its "
+                        "clock could not be verified through ALPACA.")
+                elif abs(offset) > CLOCK_TOLERANCE_S:
+                    readback["warning"] = (
+                        f"The Seestar accepted the native time update, but its "
+                        f"clock is still {offset:+.1f} s off. Set the time from "
+                        "the Seestar app and read it back again.")
+                else:
+                    readback["clock_sync_method"] = "seestar_native"
         readback["sent"] = sent
         readback["put_errors"] = errors
         critical = [a for a in ("sitelatitude", "sitelongitude", "utcdate") if a in errors]
-        readback["ok"] = not critical
+        if readback.get("clock_sync_method") == "seestar_native":
+            critical = [attr for attr in critical if attr != "utcdate"]
         if isinstance(offset, (int, float)):
             readback["clock_corrected"] = abs(offset) <= CLOCK_TOLERANCE_S
-            if not readback["clock_corrected"] and "utcdate" not in errors:
+            if (not readback["clock_corrected"] and "utcdate" not in errors
+                    and "warning" not in readback):
                 readback["warning"] = (
                     f"The mount accepted the time but its clock is still "
-                    f"{offset:+.1f} s off, so it ignored the update. An alt-az "
-                    "mount with a wrong clock tracks at the wrong rate while "
-                    "reporting tracking: true. Setting the time from the "
+                    f"{offset:+.1f} s off, so it appears to have ignored the update. "
+                    "Setting the time from the "
                     "Seestar app, or power-cycling the mount and syncing "
                     "again, may be needed.")
+        readback["ok"] = not critical and (
+            not manual or readback.get("clock_corrected") is True)
+        if manual and offset is None:
+            readback.setdefault("warning", "The mount's clock could not be verified.")
         logger.info(
             "Mount site/time sync: lat=%.4f lon=%.4f elev=%s utc=%s -> device utc=%s "
             "offset=%ss%s",

@@ -14,8 +14,10 @@ import numpy as np
 from astropy.io import fits
 
 import src.dashboard as dash
-from alpaca.client import AlpacaClient
+from alpaca.client import AlpacaClient, AlpacaError, NOT_IMPLEMENTED
+from alpaca.seestar_rpc import SeestarRpcError
 from alpaca.telescope import CLOCK_TOLERANCE_S, Telescope, format_utc_iso
+from tests.test_issue_203_native_park import FakeSeestarSocket, client, ok
 
 
 def _mount(follows_utcdate: bool, offset_s: float = -8.0):
@@ -68,9 +70,107 @@ class ClockSyncVerifiedTest(unittest.TestCase):
                 patch.object(dash._telemetry, "event") as event:
             result = dash._sync_mount_site_time("manual")
         self.assertFalse(result["clock_corrected"])
+        self.assertFalse(result["ok"])
         self.assertIn("ignored the update", result["warning"])
         self.assertIn("mount_clock_not_corrected",
                       [c.args[0] for c in event.call_args_list])
+
+
+class NativeClockRecoveryTest(unittest.TestCase):
+    def test_manual_endpoint_recovers_clock_through_native_seestar_protocol(self):
+        tel, alpaca = _mount(follows_utcdate=False)
+        node_time = datetime(2026, 12, 11, 1, 44, 40, tzinfo=timezone.utc)
+        native_dt = None
+        get = alpaca._get.side_effect
+
+        def read(attr, **kw):
+            if attr == "utcdate":
+                return format_utc_iso(native_dt or node_time - timedelta(seconds=8))
+            return get(attr, **kw)
+
+        def set_time(msg):
+            nonlocal native_dt
+            params = msg["params"]
+            self.assertEqual(params["time_zone"], "UTC")
+            native_dt = datetime(params["year"], params["mon"], params["day"],
+                                 params["hour"], params["min"], params["sec"],
+                                 tzinfo=timezone.utc)
+            return [ok(msg)]
+
+        alpaca._get.side_effect = read
+        sock = FakeSeestarSocket({"pi_set_time": set_time})
+        rpc, _ = client(sock)
+        self.assertTrue(dash._attach_seestar_native_park(
+            tel, "172.22.6.32", "Seestar Alpaca Telescope", {}))
+        with patch.object(dash, "_tel", tel), \
+                patch.object(dash, "_observer_site_from_disk",
+                             return_value=(31.36, -99.44, 525.0)), \
+                patch.object(dash._telemetry, "event") as event, \
+                patch.object(tel._native, "_session", return_value=rpc), \
+                patch("alpaca.seestar_rpc.datetime") as native_clock, \
+                patch("alpaca.telescope.datetime") as node_clock:
+            native_clock.now.return_value = node_time
+            node_clock.now.return_value = node_time
+            node_clock.fromisoformat.side_effect = datetime.fromisoformat
+            response = dash.app.test_client().post("/api/telescope/site-time/sync")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(sock.methods(), ["get_verify_str", "pi_set_time"])
+        self.assertTrue(sock.closed)
+        self.assertEqual(native_dt, node_time)
+        result = response.get_json()
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["clock_corrected"])
+        self.assertEqual(result["clock_offset_s"], 0.0)
+        self.assertEqual(result["clock_sync_method"], "seestar_native")
+        event.assert_not_called()
+
+    def test_native_clock_is_not_tried_automatically_or_after_alpaca_success(self):
+        for follows_utcdate, manual in ((False, False), (True, True)):
+            with self.subTest(follows_utcdate=follows_utcdate, manual=manual):
+                tel, _ = _mount(follows_utcdate=follows_utcdate)
+                native = MagicMock()
+                tel.set_native_mount(native)
+                result = tel.sync_site_and_time(31.36, -99.44, manual=manual)
+                native.set_utc_time.assert_not_called()
+                self.assertEqual(result["clock_corrected"], follows_utcdate)
+
+    def test_native_ack_is_not_enough_and_failure_is_fail_soft(self):
+        for exc in (None, SeestarRpcError("private device error")):
+            with self.subTest(exc=exc):
+                tel, _ = _mount(follows_utcdate=False)
+                native = MagicMock()
+                native.set_utc_time.side_effect = exc
+                tel.set_native_mount(native)
+                result = tel.sync_site_and_time(31.36, -99.44, manual=True)
+                native.set_utc_time.assert_called_once_with()
+                self.assertFalse(result["ok"])
+                self.assertFalse(result["clock_corrected"])
+                self.assertNotIn("clock_sync_method", result)
+                self.assertIn("still", result["warning"])
+                self.assertNotIn("private device error", result["warning"])
+
+    def test_native_recovery_works_when_alpaca_setter_refuses(self):
+        tel, alpaca = _mount(follows_utcdate=False)
+        put, get = alpaca._put.side_effect, alpaca._get.side_effect
+        native = MagicMock()
+        tel.set_native_mount(native)
+
+        def refuse_time(attr, **kw):
+            if attr == "utcdate":
+                raise AlpacaError("Not implemented", NOT_IMPLEMENTED)
+            put(attr, **kw)
+
+        def read(attr, **kw):
+            if attr == "utcdate" and native.set_utc_time.called:
+                return format_utc_iso()
+            return get(attr, **kw)
+
+        alpaca._put.side_effect = refuse_time
+        alpaca._get.side_effect = read
+        result = tel.sync_site_and_time(31.36, -99.44, manual=True)
+        self.assertTrue(result["clock_corrected"])
+        self.assertTrue(result["ok"])
+        self.assertIn("utcdate", result["put_errors"])
 
 
 def _frame(path, exptime, trailed):

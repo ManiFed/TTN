@@ -5040,6 +5040,8 @@ def _public_site_time(raw: Any) -> Optional[dict]:
         out["ok"] = bool(raw.get("ok"))
         if isinstance(raw.get("clock_corrected"), bool):
             out["clock_corrected"] = raw["clock_corrected"]
+        if raw.get("clock_sync_method") == "seestar_native":
+            out["clock_sync_method"] = "seestar_native"
         if isinstance(raw.get("warning"), str):
             out["warning"] = raw["warning"]
     for key in ("reason", "synced_at"):
@@ -5068,7 +5070,10 @@ def _sync_mount_site_time(reason: str) -> Optional[dict]:
         return None
     try:
         with _device_lock:
-            result = tel.sync_site_and_time(lat, lon, elev)
+            if reason == "manual":
+                result = tel.sync_site_and_time(lat, lon, elev, manual=True)
+            else:
+                result = tel.sync_site_and_time(lat, lon, elev)
     except Exception as exc:  # noqa: BLE001 - must never block the caller
         logger.warning("Mount site/time sync (%s) failed: %s", reason, exc)
         return None
@@ -6761,10 +6766,10 @@ def api_connect():
 
 
 def _attach_seestar_native_park(tel, host: str, device_name: str, cfg: dict) -> bool:
-    """Give a Seestar a real park through its native control (issue #203).
+    """Enable native Seestar control for park and manual clock recovery.
 
     Only for a device whose ALPACA name identifies a Seestar, at a LAN
-    address. It is used only if the ALPACA driver answers Park with 1024.
+    address. Native park is used only if the ALPACA driver answers Park with 1024.
     Disable with seestar.native_park: false; seestar.rpc_key_path points at
     an operator-supplied key for firmware 7.18+ (none is shipped).
     """
@@ -6786,7 +6791,7 @@ def _attach_seestar_native_park(tel, host: str, device_name: str, cfg: dict) -> 
             logger.info("Seestar native park unavailable: %s", exc)
             return False
         tel.set_native_mount(native)
-        logger.info("Seestar native park enabled (fallback for ALPACA Park 1024)")
+        logger.info("Seestar native control enabled (park and manual clock fallbacks)")
         return True
     except Exception as exc:  # noqa: BLE001 -- connect must not fail on this
         logger.warning("Could not enable Seestar native park: %s", exc)
