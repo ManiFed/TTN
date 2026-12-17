@@ -326,6 +326,39 @@ def test_stop_then_close_moves_a_stopped_lid():
     assert p.guard.state == "closed"
 
 
+def test_stop_holds_fully_open_lid_until_safety_close():
+    p = make()
+    open_lid(p)
+    p.from_pi("STOP")
+    beat(p, 1000)
+    assert p.guard.state == "stopped"
+    assert p.world.open_sw()
+    p.world.rain = True
+    beat(p, 6000)
+    assert p.guard.state == "closed"
+
+
+def test_long_stop_does_not_delay_safety_close_at_tick_rollover(monkeypatch):
+    lg = sim.lidguard
+    period = 1 << 16
+    monkeypatch.setattr(lg, "ticks_add", lambda t, ms: (t + ms) % period)
+    monkeypatch.setattr(lg, "ticks_diff",
+                        lambda a, b: (a - b + period // 2) % period - period // 2)
+    p = make(RG9_POLL_MS=10000, HEARTBEAT_TIMEOUT_MS=10000)
+    p.from_pi("OPEN")
+    beat(p, 400)
+    assert p.guard.direction == 1
+    p.from_pi("STOP")
+    beat(p, 40000)
+    assert p.guard.state == "stopped"
+    assert not p.guard._last_reasons
+    p.world.button = True
+    beat(p, 100)
+    assert p.guard.state == "closing"
+    assert p.guard.close_reason == "button"
+    assert p.guard.direction == -1
+
+
 def test_press_is_validated():
     p = make()
     p.take_lines()
@@ -354,6 +387,31 @@ def test_ticks_diff_wraps():
     lg = sim.lidguard
     if hasattr(lg, "ticks_diff") and lg.ticks_diff.__module__ == lg.__name__:
         assert lg.ticks_diff(5, 3) == 2
+
+
+def test_rg9_poll_deadlines_wrap(monkeypatch):
+    lg = sim.lidguard
+    period = 1 << 30
+
+    def diff(a, b):
+        assert 0 <= a < period and 0 <= b < period
+        return (a - b + period // 2) % period - period // 2
+
+    monkeypatch.setattr(lg, "ticks_diff", diff)
+    monkeypatch.setattr(lg, "ticks_add", lambda t, ms: (t + ms) % period)
+    cfg = sim.pico_config()
+    poller = lg.RG9Poller(cfg, period - 1000)
+    assert poller.tick(period - 1) is None
+    assert poller.tick(1000) == b"P\nR\n"
+    assert poller.feed_line(1000, "R 0")
+    assert poller.tick(1000 + cfg.RG9_POLL_MS) == b"R\n"
+
+    poller = lg.RG9Poller(cfg, period - 3000)
+    assert poller.tick(period - 1000) == b"P\nR\n"
+    assert poller.feed_line(period - 1000, "R 0 TooCold")
+    assert poller.status() == "degraded"
+    assert poller.tick(cfg.RG9_POLL_MS - 1001) is None
+    assert poller.tick(cfg.RG9_POLL_MS - 1000) == b"R\n"
 
 
 WORM = dict(LID_GEAR_RATIO=28, MAX_DUTY=0.6, APPROACH_DUTY=0.2, HOME_DUTY=0.3)
@@ -417,6 +475,37 @@ def test_jog_stops_at_switch_and_refuses_bad_input():
     p.take_lines()
     p.from_pi("JOG OPEN 200")
     assert any("JOG OPEN refused" in line for line in lines(p))
+
+
+@pytest.mark.parametrize("command", ["STOP", "CLOSE"])
+def test_command_cancels_opening_jog(command):
+    p = make()
+    p.from_pi("JOG OPEN 2000")
+    beat(p, 100)
+    assert p.guard.state == "jogging" and p.guard.direction == 1
+    p.from_pi(command)
+    p.tick()
+    assert p.guard.duty == 0
+    beat(p, 5000)
+    if command == "CLOSE":
+        assert p.guard.state == "closed"
+    else:
+        assert p.guard.state == "stopped"
+
+
+def test_missed_open_switch_pauses_before_reversing():
+    p = make(OPEN_ANGLE_DEG=120, OVERSHOOT_DEG=5)
+    p.world.open_sw = lambda: False
+    p.from_pi("OPEN")
+    while p.guard.state in ("closed", "opening") and p.now < 8000:
+        p.tick()
+    assert p.guard.lockout == "open switch not seen"
+    assert p.guard.state == "closing"
+    for _ in range((p.cfg.REVERSE_PAUSE_MS - 1) // 10):
+        p.tick()
+        assert p.guard.duty == 0
+    p.tick()
+    assert p.guard.direction == -1
 
 
 def test_motor_and_encoder_both_backwards_is_caught_at_the_far_switch():

@@ -241,6 +241,27 @@ def test_cloud_rule_stale_or_missing_forecast_stays_shut():
     assert v["close"]
 
 
+@pytest.mark.parametrize("weather, reason", [
+    ({"rain_pct": 80}, "chance of rain"),
+    ({"gust": 60}, "gusts"),
+])
+def test_missing_cloud_does_not_hide_a_weather_closure(weather, reason):
+    cfg = config_mod.load()
+    w = FakeWeather(cfg, cloud=None, **weather)
+    v = w.verdict(NIGHT)
+    assert v["close"] and not v["ok_to_open"]
+    assert any(reason in item for item in v["reasons"])
+
+
+def test_missing_cloud_interrupts_the_overcast_timer():
+    w = FakeWeather(config_mod.load(), cloud=95)
+    assert not w.verdict(NIGHT)["close"]
+    w.cloud = None
+    assert not w.verdict(NIGHT + 40 * 60)["close"]
+    w.cloud = 95
+    assert not w.verdict(NIGHT + 46 * 60)["close"]
+
+
 def test_open_meteo_parsing():
     t0 = NIGHT - NIGHT % 3600
     data = {
@@ -266,6 +287,23 @@ def test_battery_low_closes_then_shuts_down():
     pod.run(8)
     assert pod.lid == "closed"
     assert pod.hw.shutdown_requested
+
+
+def test_battery_low_refuses_open_and_clears_manual_intent():
+    pod = Pod(shutdown_on_battery_low=False)
+    pod.run(3)
+    assert pod.ctl.request("open", now=pod.t)[0]
+    pod.run(5)
+    pod.hw.battery_low = True
+    current = pod.ctl.step(pod.t)
+    assert current["pico"]["lid"] == "open"
+    assert not current["observing_ok"]
+    assert not pod.ctl.request("open", now=pod.t)[0]
+    pod.run(8)
+    assert pod.lid == "closed"
+    pod.hw.battery_low = False
+    pod.run(20)
+    assert pod.lid == "closed"
 
 
 def test_seestar_charging_paused_while_lid_moves_and_fan_thermostat():
@@ -297,6 +335,15 @@ def test_seestar_auto_power_on_presses_and_gives_up():
     pod.run(15 * 60, step_ms=500)
     assert len(pod.link.pico.presses) == 2
     assert pod.link.pico.presses == [2000, 2000]
+
+
+def test_seestar_auto_power_on_does_not_press_on_low_battery():
+    pod = Pod(mode="auto", shutdown_on_battery_low=False)
+    pod.cfg["seestar"].update(host="simulated", auto_power_on=True)
+    pod.hw.seestar_on = False
+    pod.hw.battery_low = True
+    pod.run(5 * 60, step_ms=500)
+    assert pod.link.pico.presses == []
 
 
 def test_demo_cycles():
@@ -334,6 +381,15 @@ def test_sht45_decode_and_crc():
 def test_parse_status_rejects_junk():
     assert link.parse_status("hello") is None
     assert link.parse_status("ST homed=x lid=open") is None
+
+
+def test_truncated_status_does_not_replace_last_good_reading():
+    pod = Pod()
+    pod.run(3)
+    original = pod.link.get_status()
+    assert original["lid"] == "closed"
+    pod.link.handle_line("ST lid=open homed=1")
+    assert pod.link.get_status() == original
 
 
 def test_web_page_and_pin():

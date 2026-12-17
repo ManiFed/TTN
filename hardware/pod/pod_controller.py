@@ -145,11 +145,14 @@ class Pod:
         return bool(self.hw and self.rain.is_active)
 
     def sky_reading(self):
-        if not self.hw:
-            return {"sky_c": None, "ambient_c": None, "clear": None}
-        sky, amb = self.mlx.object_temperature, self.mlx.ambient_temperature
-        return {"sky_c": round(sky, 1), "ambient_c": round(amb, 1),
-                "clear": (sky - amb) < CLEAR_SKY_DELTA}
+        try:
+            if self.hw:
+                sky, amb = self.mlx.object_temperature, self.mlx.ambient_temperature
+                return {"sky_c": round(sky, 1), "ambient_c": round(amb, 1),
+                        "clear": (sky - amb) < CLEAR_SKY_DELTA}
+        except OSError:
+            pass
+        return {"sky_c": None, "ambient_c": None, "clear": None}
 
     def status(self):
         return {"state": self.state, "moving": self.moving, "wet": self.is_wet(), **self.sky_reading()}
@@ -253,7 +256,19 @@ def cycle_test(pod, n, pause_s=5.0):
                     # Nothing else closes the dome here: rain_watch only runs in server mode.
                     pod.move("closed")
                     return
-                time.sleep(pause_s)
+                if target == "open":
+                    until = time.monotonic() + pause_s
+                    while True:
+                        if pod.is_wet():
+                            pod.move("closed")
+                            print("rain sensor wet: closing and stopping")
+                            return
+                        remaining = until - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        time.sleep(min(0.2, remaining))
+                else:
+                    time.sleep(pause_s)
             print(f"cycle {i}/{n} ok")
     print(f"done, log in {log}. Now touch both servos: they should be barely warm.")
 

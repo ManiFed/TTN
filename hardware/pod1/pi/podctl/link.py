@@ -15,6 +15,7 @@ import time
 
 INT_KEYS = ("homed", "want", "count", "rain", "rainpin", "ac", "pi", "btn", "csw", "osw")
 TEXT_KEYS = ("why", "fault", "lockout")
+STATUS_KEYS = INT_KEYS + TEXT_KEYS + ("lid", "angle", "amps", "reasons", "rg9", "last_close")
 
 
 def parse_status(line):
@@ -28,22 +29,21 @@ def parse_status(line):
             continue
         key, value = token.split("=", 1)
         st[key] = value
+    if not all(st.get(key) for key in STATUS_KEYS):
+        return None
     try:
         for key in INT_KEYS:
-            if key in st:
-                st[key] = int(st[key])
-        st["amps"] = float(st.get("amps", 0))
-        angle = st.get("angle", "-")
+            st[key] = int(st[key])
+        st["amps"] = float(st["amps"])
+        angle = st["angle"]
         st["angle"] = None if angle == "-" else float(angle)
     except ValueError:
         return None
-    reasons = st.get("reasons", "-")
+    reasons = st["reasons"]
     st["reasons"] = [] if reasons == "-" else reasons.split(",")
     for key in TEXT_KEYS + ("last_close",):
-        value = st.get(key, "-")
+        value = st[key]
         st[key] = "" if value == "-" else value.replace("_", " ")
-    if "lid" not in st:
-        return None
     return st
 
 
