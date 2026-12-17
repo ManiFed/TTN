@@ -59,6 +59,7 @@ class FakeSession:
 
     def __init__(self, responses):
         self._responses = list(responses)
+        self.post_headers = []
         self.calls = []
 
     def get(self, url, **kwargs):
@@ -67,6 +68,7 @@ class FakeSession:
 
     def post(self, url, data=None, files=None, **kwargs):
         self.calls.append(("POST", url, data, files))
+        self.post_headers.append(kwargs.get("headers") or {})
         return self._next()
 
     def close(self):
@@ -451,3 +453,22 @@ def test_session_cookie_is_passed_through_to_the_transport(tmp_path, monkeypatch
         {"session_cookie": "sessionid=abc"})
 
     assert seen["cfg"]["session_cookie"] == "sessionid=abc"
+
+
+def test_every_form_post_names_the_page_it_came_from():
+    """WebObs 2.0 rejects an HTTPS form post with no Referer (403)."""
+    session = FakeSession([FakeResponse(UPLOAD_PAGE), FakeResponse(SUCCESS)])
+    W.submit("HEADER\nrow\n", "batch.txt", {"session_cookie": "s=1"}, session=session)
+    assert session.post_headers and all(h.get("Referer") for h in session.post_headers)
+
+
+def test_a_refused_password_is_not_sent_again():
+    """Repeating a wrong password every batch could lock the AAVSO account."""
+    login = ('<form method="post" action="/u/login"><input name="username">'
+             '<input type="password" name="password"><button>Continue</button></form>')
+    url = "https://auth.aavso.org/u/login"
+    session = FakeSession([FakeResponse(login, url=url),
+                           FakeResponse(login, status_code=400, url=url)])
+    result = W.submit("HEADER\nrow\n", "batch.txt",
+                      {"username": "u", "password": "wrong"}, session=session)
+    assert result.status == "error" and len(_posts(session)) == 1

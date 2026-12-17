@@ -323,6 +323,16 @@ def _password_fields(form: Form) -> List[str]:
     return [n for n in form.text_fields if _PASSWORD_FIELD_RE.match(n)] or ["password"]
 
 
+def _referer(page) -> dict:
+    """The Referer a browser would send when posting a form on ``page``.
+
+    WebObs 2.0 answers 403 to any HTTPS form post without one (its CSRF
+    check), which stopped every sign-in at the first button.
+    """
+    url = getattr(page, "url", "") or ""
+    return {"Referer": url} if url else {}
+
+
 def _sign_in(session, resp, username: str, password: str, timeout: float,
              app_url: str = SUBMIT_URL):
     """Walk the login pages, filling credentials where a form asks for them.
@@ -330,6 +340,7 @@ def _sign_in(session, resp, username: str, password: str, timeout: float,
     Returns the page that got us back into the application, or None when the
     chain stopped somewhere this module cannot answer (Auth0 challenge, MFA).
     """
+    password_sent = False
     for _ in range(_MAX_LOGIN_HOPS):
         forms = parse_forms(getattr(resp, "text", "") or "",
                             getattr(resp, "url", "") or "")
@@ -340,13 +351,16 @@ def _sign_in(session, resp, username: str, password: str, timeout: float,
         if form is None:
             return None                      # a page with no way forward
 
+        if form.has_password and password_sent:
+            return None          # refused; retrying could lock the account
         data = form.payload()
         if form.has_password:
+            password_sent = True
             data = _fill(data, _username_fields(form), username)
             data = _fill(data, _password_fields(form), password)
         logger.info("AAVSO sign-in: POST %s", form.action)
         resp = session.post(form.action, data=data, timeout=timeout,
-                            allow_redirects=True)
+                            headers=_referer(resp), allow_redirects=True)
         # Only a page back on the application counts as signed in; an Auth0
         # host (challenge, MFA, consent) means the chain is not finished.
         if not _needs_sign_in(resp) and _host(getattr(resp, "url", "")) == _host(app_url):
@@ -479,7 +493,7 @@ def submit(text: str, filename: str, aavso_cfg: dict = None, *,
             resp = session.post(
                 form.action, data=form.payload(),
                 files={form.file_field: (filename, text, "text/plain")},
-                timeout=timeout, allow_redirects=True,
+                headers=_referer(page), timeout=timeout, allow_redirects=True,
             )
         except requests.exceptions.Timeout:
             return Result("error", message=f"WebObs 2.0 upload timed out after {timeout:.0f} s")
@@ -507,7 +521,8 @@ def submit(text: str, filename: str, aavso_cfg: dict = None, *,
                 logger.info("Confirming WebObs 2.0 preview: POST %s", confirm.action)
                 try:
                     resp = session.post(confirm.action, data=confirm.payload(),
-                                        timeout=timeout, allow_redirects=True)
+                                        headers=_referer(resp), timeout=timeout,
+                                        allow_redirects=True)
                 except requests.exceptions.Timeout:
                     return Result("error",
                                   message=f"WebObs 2.0 confirm timed out after {timeout:.0f} s")
