@@ -6,6 +6,7 @@ from any ALPACA servers on the LAN. Each response contains an 'AlpacaPort'
 field giving the HTTP port the server listens on.
 """
 
+import concurrent.futures
 import json
 import ipaddress
 import time
@@ -18,6 +19,90 @@ logger = logging.getLogger(__name__)
 
 DISCOVERY_MESSAGE = b"alpacadiscovery1"
 BROADCAST_ADDR = "255.255.255.255"
+
+# Some shared networks (apartment Wi-Fi, guest Wi-Fi, hotspots) drop UDP
+# broadcasts between clients. Direct TCP still works there, so when the
+# broadcast gets no answer we can sweep the local /24 for ALPACA servers.
+# 32323 is the Seestar's on-device ALPACA port; 11111 is the ASCOM default.
+SWEEP_PORTS = (32323, 11111)
+_SWEEP_CONNECT_TIMEOUT = 0.25
+_SWEEP_WORKERS = 64
+
+
+def _local_ipv4_addresses() -> list[str]:
+    """Return this host's private IPv4 address for the default route."""
+    addrs = []
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            # connect() on UDP only picks a route; it sends no packets.
+            sock.connect(("8.8.8.8", 80))
+            ip = ipaddress.ip_address(sock.getsockname()[0])
+            if ip.version == 4 and ip.is_private:
+                addrs.append(str(ip))
+    except Exception:
+        pass
+    return addrs
+
+
+def _broadcast_targets() -> list[str]:
+    """Directed broadcast address of each local /24, plus limited broadcast."""
+    targets = [BROADCAST_ADDR]
+    for addr in _local_ipv4_addresses():
+        try:
+            net = ipaddress.ip_network(f"{addr}/24", strict=False)
+        except ValueError:
+            continue
+        bcast = str(net.broadcast_address)
+        if bcast not in targets:
+            targets.append(bcast)
+    return targets
+
+
+def _tcp_port_open(address: str, port: int, timeout: float = _SWEEP_CONNECT_TIMEOUT) -> bool:
+    """True when a TCP connection to address:port opens within timeout."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            return sock.connect_ex((address, port)) == 0
+    except OSError:
+        return False
+
+
+def _sweep_local_subnets(seen: set, ports=SWEEP_PORTS) -> list[dict]:
+    """Find ALPACA servers on the local /24 without relying on UDP broadcast."""
+    local = _local_ipv4_addresses()
+    if not local:
+        return []
+    hosts = []
+    for addr in local:
+        try:
+            net = ipaddress.ip_network(f"{addr}/24", strict=False)
+        except ValueError:
+            continue
+        for host in net.hosts():
+            ip = str(host)
+            if ip != addr:
+                hosts.append(ip)
+    targets = [(ip, int(port)) for ip in hosts for port in ports]
+    open_endpoints = []
+    if targets:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=_SWEEP_WORKERS) as ex:
+            results = ex.map(lambda hp: (hp, _tcp_port_open(*hp)), targets)
+            open_endpoints = [hp for hp, is_open in results if is_open]
+    found = []
+    for address, port in open_endpoints:
+        endpoint = (address, port)
+        if endpoint in seen:
+            continue
+        seen.add(endpoint)
+        info = _fetch_device_info(address, port)
+        if info:
+            found.append({"address": address, "port": port, "source": "sweep", **info})
+            logger.info(
+                "ALPACA server at %s:%d found by subnet sweep (broadcast got no reply)",
+                address, port,
+            )
+    return found
 
 # A Starfront-night LAN is full of ALPACA decoys that will happily answer the
 # discovery broadcast and accept a connection: N.I.N.A.'s built-in Alpaca
@@ -192,11 +277,16 @@ def discover_servers(
     *,
     configured_server: dict | None = None,
     connected_server: dict | None = None,
+    sweep_subnet: bool = False,
 ) -> list[dict]:
     """
     Broadcast the ALPACA discovery datagram and return a list of discovered
     servers, with a direct management probe for known endpoints that did not
-    respond. Each result identifies its source as udp, connected or configured.
+    respond. Each result identifies its source as udp, sweep, connected or
+    configured.
+
+    With sweep_subnet=True, a TCP sweep of the local /24 is used as a fallback
+    when the UDP broadcast gets no reply (some shared networks block broadcast).
     """
     found = []
     seen = set()
@@ -215,7 +305,11 @@ def discover_servers(
             sock.bind(("", 0))  # lgtm[py/bind-socket-all-network-interfaces]
 
             logger.debug("Broadcasting ALPACA discovery on port %d", port)
-            sock.sendto(DISCOVERY_MESSAGE, (BROADCAST_ADDR, port))
+            for target in _broadcast_targets():
+                try:
+                    sock.sendto(DISCOVERY_MESSAGE, (target, port))
+                except OSError as exc:
+                    logger.debug("Broadcast to %s failed: %s", target, exc)
 
             while True:
                 try:
@@ -238,6 +332,8 @@ def discover_servers(
     except OSError as exc:
         logger.error("Discovery socket error: %s", exc)
 
+    udp_found = bool(found)
+
     for entry in found:
         info = _fetch_device_info(entry["address"], entry["port"])
         entry.update(info)
@@ -246,6 +342,9 @@ def discover_servers(
                 "  → %s (serial: %s)",
                 info["device_name"], info.get("serial", "unknown"),
             )
+
+    if sweep_subnet and not udp_found:
+        found.extend(_sweep_local_subnets(seen))
 
     for source, server in (("connected", connected_server), ("configured", configured_server)):
         if not isinstance(server, dict):

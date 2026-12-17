@@ -7,6 +7,7 @@ dockerfilePath = "Dockerfile.cloud"
 watchPatterns = [
   "cloud/**",
   "src/**",
+  "alpaca/**",
   "realtime/**",
   "website/**",
   "Dockerfile.cloud",

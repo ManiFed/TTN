@@ -9,6 +9,7 @@ RUN pip install --no-cache-dir -r cloud/requirements.txt
 
 COPY cloud/ cloud/
 COPY src/ src/
+COPY alpaca/ alpaca/
 COPY realtime/ realtime/
 COPY website/ website/
 
