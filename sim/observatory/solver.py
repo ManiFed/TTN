@@ -108,7 +108,7 @@ def detect_stars(img: np.ndarray, nsigma: float = 5.0, max_stars: int = 200) -> 
 def _pairs(pts: np.ndarray):
     i, j = np.triu_indices(len(pts), 1)
     d = pts[j] - pts[i]
-    return i, j, np.hypot(d[:, 0], d[:, 1]), np.arctan2(d[:, 1], d[:, 0])
+    return np.hypot(d[:, 0], d[:, 1]), np.arctan2(d[:, 1], d[:, 0])
 
 
 def _fit_rotation(img_uv: np.ndarray, cat_xy: np.ndarray) -> tuple:
@@ -126,29 +126,22 @@ def _fit_rotation(img_uv: np.ndarray, cat_xy: np.ndarray) -> tuple:
     return th, t
 
 
-def _match_field(img_uv: np.ndarray, cat_xy: np.ndarray, tol_deg: float):
+def _match_field(img_uv: np.ndarray, img_pairs: tuple, cat_xy: np.ndarray,
+                 sorted_cat_pairs: tuple, tol_deg: float):
     """Find rotation + translation mapping image to catalogue (both in deg).
     Returns (theta, t, matched_index_pairs) or None."""
-    if len(img_uv) < 3 or len(cat_xy) < 3:
-        return None
-    ii, ij, il, ia = _pairs(img_uv)
-    ci, cj, cl, ca = _pairs(cat_xy)
-    min_len = 15 * tol_deg
-    use_i = il > min_len
-    ii, ij, il, ia = ii[use_i], ij[use_i], il[use_i], ia[use_i]
-    order = np.argsort(cl)
-    cl_s, ca_s = cl[order], ca[order]
+    il, ia = img_pairs
+    cl_s, ca_s = sorted_cat_pairs
     lo = np.searchsorted(cl_s, il - tol_deg)
     hi = np.searchsorted(cl_s, il + tol_deg)
-    thetas = []
-    for k in range(len(il)):
-        if hi[k] > lo[k]:
-            d = ia[k] - ca_s[lo[k]:hi[k]]
-            thetas.append(d)
-            thetas.append(d + math.pi)     # the pair may be listed the other way
-    if not thetas:
+    sizes = hi - lo
+    ends = sizes.cumsum()
+    if not ends.size or not ends[-1]:
         return None
-    th_all = np.concatenate(thetas) % (2 * math.pi)
+    # Gather the matching length ranges without a Python loop per image pair.
+    indices = np.repeat(hi - ends, sizes) + np.arange(ends[-1])
+    thetas = np.repeat(ia, sizes) - ca_s[indices]
+    th_all = np.concatenate((thetas, thetas + math.pi)) % (2 * math.pi)
     bins = 180
     hist, edges = np.histogram(th_all, bins=bins, range=(0, 2 * math.pi))
     hist = hist + np.roll(hist, 1)                 # tolerate bin edges
@@ -172,11 +165,15 @@ def _match_field(img_uv: np.ndarray, cat_xy: np.ndarray, tol_deg: float):
         flat = diff.reshape(-1, 2)
         cell = 2.0 * tol_deg
         keys = np.round(flat / cell).astype(np.int64)
-        _, inv, counts = np.unique(keys, axis=0, return_inverse=True, return_counts=True)
+        # Pack the two cell coordinates in lexicographic order. Sorting 1-D
+        # integers avoids a structured-array sort at every trial centre.
+        y = keys[:, 1] - keys[:, 1].min()
+        packed = (keys[:, 0] - keys[:, 0].min()) * (y.max() + 1) + y
+        cells, counts = np.unique(packed, return_counts=True)
         top = int(np.argmax(counts))
         if counts[top] < 4:
             continue
-        t = flat[np.asarray(inv).ravel() == top].mean(axis=0)
+        t = flat[packed == cells[top]].mean(axis=0)
         for _ in range(3):
             c, s = math.cos(th), math.sin(th)
             pred = img_uv @ np.array([[c, -s], [s, c]]) + t
@@ -245,6 +242,11 @@ def solve(img: np.ndarray, hint_ra: float, hint_dec: float, radius_deg: float,
     # transposes the Alpaca image array before writing the FITS it solves.
     # Real ASTAP handles either parity, so try the image as is and flipped.
     uv_by_parity = {1: img_uv, -1: img_uv * np.array([-1.0, 1.0])}
+    img_pairs = {}
+    for parity, uv in uv_by_parity.items():
+        lengths, angles = _pairs(uv)
+        use = lengths > 15 * tol
+        img_pairs[parity] = lengths[use], angles[use]
     best = None
     for ra_g, dec_g in centers:
         if deadline is not None and time.monotonic() > deadline:
@@ -254,8 +256,12 @@ def solve(img: np.ndarray, hint_ra: float, hint_dec: float, radius_deg: float,
         if len(sel) < MIN_MATCHES:
             continue
         xi, eta, _ = project(cra[sel], cdec[sel], ra_g, dec_g)
+        cat_xy = np.column_stack([xi, eta])
+        lengths, angles = _pairs(cat_xy)
+        order = np.argsort(lengths)
+        sorted_cat_pairs = lengths[order], angles[order]
         for parity, uv in uv_by_parity.items():
-            res = _match_field(uv, np.column_stack([xi, eta]), tol)
+            res = _match_field(uv, img_pairs[parity], cat_xy, sorted_cat_pairs, tol)
             if res is None:
                 continue
             th, t, pairs = res

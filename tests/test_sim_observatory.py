@@ -355,6 +355,14 @@ def test_solver_respects_the_search_radius(tmp_path):
     assert _astap(path, 287.3, 43.1, 0.3).returncode == 0
 
 
+def test_solver_recovers_a_wide_hint_offset(tmp_path):
+    path = _frame(tmp_path)
+    out = _astap(path, 287.3, 43.1 + 8.5, 10.0)
+    assert out.returncode == 0, out.stdout + out.stderr
+    _, h = fits_lite.read_image(str(path))
+    assert _sep_arcsec((h["CRVAL1"], h["CRVAL2"]), (287.3, 43.1)) < 5
+
+
 def test_solver_fails_like_astap(tmp_path):
     path = _frame(tmp_path)
     far = _astap(path, 287.3 + 30, 43.1, 1.56)
