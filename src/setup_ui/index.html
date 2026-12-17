@@ -151,7 +151,7 @@ h1:focus-visible{outline:none}
       <div class="words">
         <div id="g2words"></div>
         <div class="dots" id="g2dots"></div>
-        <div class="nav"><button class="quiet" id="g2back">Back</button><button id="g2next">Next</button></div>
+        <div class="nav"><button class="quiet" id="g2back">Back</button><button id="g2next">Next</button><button class="quiet" id="g2skip">Skip for now</button></div>
         <div class="status" id="claude" role="status" style="margin-top:18px"><i></i><span></span></div>
       </div>
       <div class="stage" id="g2stage" aria-hidden="true"></div>
@@ -162,15 +162,15 @@ h1:focus-visible{outline:none}
     <span class="kicker">All set</span>
     <h1 tabindex="-1">You’re online.</h1>
     <p class="lead" id="doneLead">Your telescope observes on its own on clear nights.</p>
-    <p class="lead">Open a new chat in <span class="aName">Claude</span> and say:</p>
-    <p class="say">“What’s the plan tonight?”</p>
+    <p class="lead chat">Open a new chat in <span class="aName">Claude</span> and say:</p>
+    <p class="say chat">“What’s the plan tonight?”</p>
     <ul class="list" style="margin-top:20px">
       <li>Put the telescope where it can see the sky, and keep it powered.</li>
       <li>Leave this Mac on. A MacBook needs to be plugged in with its lid open.</li>
-      <li>Want to keep your history if this Mac is lost? Ask <span class="aName">Claude</span> to add your email.</li>
+      <li class="chat">Want to keep your history if this Mac is lost? Ask <span class="aName">Claude</span> to add your email.</li>
     </ul>
     <button id="finish">Finish and remove this assistant</button>
-    <p class="note" id="closeNote" hidden>You can close this window. Everything else happens in <span class="aName">Claude</span>.</p>
+    <p class="note" id="closeNote" hidden>You can close this window.<span class="chat"> Everything else happens in <span class="aName">Claude</span>.</span></p>
   </section>
 </main>
 <script>
@@ -257,9 +257,16 @@ h1:focus-visible{outline:none}
   function go(n,d){var g=guides[n]; g.i=Math.max(0,Math.min(g.frames.length-1,g.i+d)); render(n)}
   $('g0back').onclick=function(){go(0,-1)}; $('g0next').onclick=function(){go(0,1)};
   $('g2back').onclick=function(){go(2,-1)};
+  // Scheduled observing needs no assistant, so nobody has to install one.
+  $('g2skip').onclick=function(){
+    document.querySelectorAll('section[data-step="3"] .chat').forEach(function(e){e.hidden=true});
+    show(3);
+  };
   $('g2next').onclick=function(){
     var g=guides[2];
-    if(g.i===g.frames.length-1) show(3); else go(2,1);
+    if(g.i!==g.frames.length-1){go(2,1);return}
+    document.querySelectorAll('section[data-step="3"] .chat').forEach(function(e){e.hidden=false});
+    show(3);
   };
   function bindClaude(){
     var r=$('restart'); if(!r) return;

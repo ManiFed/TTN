@@ -233,6 +233,16 @@ def science_program_for_type(target_type: str) -> str:
     return _SCIENCE_PROGRAM_MAP.get((target_type or "").upper(), "other")
 
 
+#: Planet designations end in a lone letter from b onwards ("WASP-77 A b").
+#: Variable stars end in a constellation ("T CrB", "SS Cyg"). Also used as a
+#: PostgreSQL regex, so keep the syntax common to both.
+EXOPLANET_NAME_PATTERN = r" [b-h]$"
+
+
+def is_exoplanet_name(name: str) -> bool:
+    return re.search(EXOPLANET_NAME_PATTERN, str(name or "").strip()) is not None
+
+
 @dataclass
 class TargetInfo:
     """A deduplicated, cross-matched science target."""

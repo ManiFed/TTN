@@ -9459,18 +9459,18 @@ def api_aavso_submit():
                 "error": "aavso.observer_code is not set in config.yaml",
                 "problems": ["aavso.observer_code"],
             }), 400
-        if not pf.get("ok") or pf.get("dry_run"):
-            return jsonify({
-                "ok": False, "submitted": False, "observer_code": observer_code,
-                "error": pf.get("message") or "AAVSO preflight failed",
-                "problems": pf.get("problems") or ["aavso.dry_run: true"],
-            }), 409
-        if not pf.get("submit_from_node"):
+        if pf.get("ok") and not pf.get("submit_from_node"):
             return jsonify({
                 "ok": False, "submitted": False, "observer_code": observer_code,
                 "error": "the cloud owns AAVSO submission for this node "
                          "(aavso.submit_from_node is false); nothing was posted",
                 "problems": ["aavso.submit_from_node: false"],
+            }), 409
+        if not pf.get("ok") or pf.get("dry_run"):
+            return jsonify({
+                "ok": False, "submitted": False, "observer_code": observer_code,
+                "error": pf.get("message") or "AAVSO preflight failed",
+                "problems": pf.get("problems") or ["aavso.dry_run: true"],
             }), 409
         # Same snapshot as the preflight and the reported observer_code: the
         # lock is already held, so no second reload.

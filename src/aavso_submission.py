@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Optional
 
 from src import aavso_webobs
-from src.shared_models import expand_env
+from src.shared_models import expand_env, is_exoplanet_name
 
 logger = logging.getLogger("aavso_submission")
 
@@ -102,15 +102,21 @@ def preflight(config: dict, *, cloud_connected: bool = False) -> dict:
     rehearsal_asked = bool(aavso_cfg.get("rehearsal", False)) and dry_run
     rehearsal = rehearsal_asked and not cloud_enabled and not cloud_connected
 
+    # When the cloud submits, the node's own dry_run and observer_code never
+    # reach AAVSO, so they must not hold up the night. A fresh install ships
+    # with both unset and was refusing every cloud plan.
+    cloud_submits = ((cloud_enabled or cloud_connected) and not submit_from_node
+                     and not rehearsal_asked)
+
     problems: list[str] = []
-    if dry_run and not rehearsal:
+    if dry_run and not rehearsal and not cloud_submits:
         if rehearsal_asked and cloud_enabled:
             problems.append("cloud.enabled: true (a rehearsal needs the cloud off)")
         elif rehearsal_asked:
             problems.append("cloud still connected (restart NodeAgent)")
         else:
             problems.append("aavso.dry_run: true")
-    if not observer_code:
+    if not observer_code and not cloud_submits:
         problems.append("aavso.observer_code")
     if submit_from_node and not signed_in:
         problems.append("aavso.username/password")
@@ -134,6 +140,8 @@ def preflight(config: dict, *, cloud_connected: bool = False) -> dict:
     if problems:
         named = "; ".join(problems)
         message = f"AAVSO research blocked — {named}. {how}"
+    elif cloud_submits:
+        message = "Ready. The network submits this node's observations to AAVSO."
     elif rehearsal:
         message = ("AAVSO rehearsal: schedules run, files are saved locally "
                    "and nothing is sent to AAVSO (aavso.rehearsal with dry_run, cloud off).")
@@ -179,6 +187,18 @@ def submit(measurement: dict, config: dict) -> dict:
     # defaults to True only for a standalone node with no cloud.
     cloud_enabled    = bool(config.get("cloud", {}).get("enabled", False))
     submit_from_node = bool(aavso_cfg.get("submit_from_node", not cloud_enabled))
+
+    if is_exoplanet_name(measurement.get("target_name", "")):
+        return {
+            "status":        "skipped",
+            "accepted":      0,
+            "rejected":      0,
+            "file_path":     None,
+            "response_path": None,
+            "record_path":   None,
+            "message":       "exoplanet transit data is not variable-star photometry, "
+                             "submission skipped",
+        }
 
     if not observer_code:
         logger.error("aavso.observer_code not set in config — cannot submit")
