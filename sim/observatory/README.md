@@ -183,6 +183,72 @@ observatory with `--comparison-file comps.json` and set the NodeAgent's
 to the file (V 9 to 14.5, none within 30″ of a variable). A rig sets this
 up on its own.
 
+## Test campaign
+
+`python -m sim campaign` (`make campaign`) drives a real NodeAgent through the
+nightly flow and checks each step against what the telescope really did:
+connect, re-arm, unpark, tracking, a few short gotos, plate-solve
+centering, a 20 s tracking check, an exposure, a frame check (trailing),
+focuser and filter wheel, the NodeAgent's own refusals (below-horizon
+gotos, a one-hour exposure, NaN coordinates), and park.
+
+```bash
+python -m sim campaign                    # healthy simulated Seestar
+python -m sim campaign --matrix           # + every Starfront scenario
+python -m sim campaign --fault tracking_ignored
+python -m sim campaign --omnisim 127.0.0.1:11111   # ASCOM Alpaca Simulators
+```
+
+A step is `fail` when TTN misbehaved or missed a fault (a bug to fix) and
+`fault` when the telescope misbehaved: under `starfront_2026_10_05` the
+gotos land 30° off, which is a fault, and centering must then put the mount
+on target or the `center` step fails. The report goes to
+`sim_results/campaign/<time>/` as `REPORT.md` and `campaign.json`, with the
+NodeAgent's log tail and the simulator's last Alpaca errors for each
+failure. The exit code is non-zero when any step failed.
+
+`--omnisim` runs the same flow (without centering and the frame check) on
+the [ASCOM Alpaca Simulators](https://github.com/ASCOMInitiative/ASCOM.Alpaca.Simulators),
+a second Alpaca implementation that checks the protocol strictly. Start it
+on loopback first: `./ascom.alpaca.simulators --urls=http://127.0.0.1:11111`.
+
+### Safety envelope and real telescopes
+
+Every goto is checked by the campaign before it is sent, not left to the
+NodeAgent: altitude floor and ceiling (`--min-alt 30 --max-alt 80`), an
+azimuth window (`--az-min/--az-max`, may wrap through north), a cap per
+goto (`--max-slew 90`; the first goto out of park is bounded by altitude
+only), a cap on exposure (`--max-exposure 10`) and, on a real telescope, a
+sun limit (`--max-sun-alt -12`). A watchdog checks the mount's reported
+position against the same envelope every 2 s. A failed step, an envelope
+breach, a NodeAgent that stops answering, SIGTERM or Ctrl-C parks the
+telescope, falling back to Alpaca `park` (and tracking off) when the
+NodeAgent cannot, and the run stops there.
+
+```bash
+python -m sim campaign --real http://127.0.0.1:5173 --confirm-real \
+    --allow-host 172.22.6.32
+```
+
+`--real` drives a NodeAgent that is already connected to the telescope.
+The campaign never connects, discovers or reconnects. Before every command
+it checks that the NodeAgent is connected to a host in `--allow-host` and
+sends nothing otherwise: on a shared site such as Starfront, the LAN has
+other observers' telescopes on it. The below-horizon refusal probes run on
+simulators only, and a device fault parks a real telescope like a failure.
+It needs only `requests` and this repository, so it runs from a checkout on
+the Mac next to the telescope.
+
+For a Seestar, add `--seestar-native`. A stock Seestar has no Alpaca
+Park, and a NodeAgent without the #203 fix can leave its arm open. With
+this flag, every park (the final one, emergency parks and the end-of-run
+check) folds the arm with the Seestar's native `scope_park` (TCP 4700)
+unless `get_device_state` already reports `mount.close: true`, and opens
+a natively folded arm with `scope_move_to_horizon` before tracking. It only
+connects to the NodeAgent's allowed host. The run counts as parked only
+once the arm reports closed. If the NodeAgent's own park fails, the park
+step still fails, even when the native fold closes the arm.
+
 ## Safety
 
 The simulator names itself like a Seestar (`Seestar S50 (TTN sim)`, serial

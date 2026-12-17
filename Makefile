@@ -27,6 +27,14 @@ gauntlet:
 e2e:
 	$(PYTHON) -m pytest tests/test_e2e_mcp.py tests/test_e2e_node_mcp.py -v
 
+# Autonomous test campaign: a real NodeAgent through connect, gotos,
+# centering, tracking, exposure and park on the simulated Seestar under every
+# Starfront scenario, inside a safety envelope that parks on any failure.
+# Writes sim_results/campaign/<time>/REPORT.md. See sim/observatory/README.md.
+.PHONY: campaign
+campaign:
+	$(PYTHON) -m sim campaign --matrix
+
 # What the chat interface does when the telescope misbehaves: the real MCP
 # surface against a real agent talking to a deliberately faulty ALPACA server.
 .PHONY: faults
