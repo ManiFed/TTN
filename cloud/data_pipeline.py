@@ -25,8 +25,9 @@ from typing import Optional
 import psycopg2.errors
 from werkzeug.utils import secure_filename
 
-from cloud import db, incidents
+from cloud import db, incidents, ops_alerts
 from src import aavso_webobs
+from src.shared_models import EXOPLANET_NAME_PATTERN
 from src.shared_models import Measurement
 
 logger = logging.getLogger("cloud.data_pipeline")
@@ -467,8 +468,13 @@ def submit_pending_batch(config: dict) -> dict:
               AND m.quality_flag IN ('good', 'acceptable')
               AND (m.validation_status = 'consistent'
                    OR (m.validation_status = 'single' AND m.received_at < %s))
+              -- Transit photometry belongs in AAVSO's exoplanet database, not
+              -- in a variable-star file. Filtered here so it cannot fill the
+              -- LIMIT and starve the rest.
+              AND COALESCE(UPPER(t.target_type), '') <> 'EXOPLANET'
+              AND m.target_name !~ %s
             ORDER BY m.target_name, m.bjd LIMIT 500""",
-        (cutoff,),
+        (cutoff, EXOPLANET_NAME_PATTERN),
     )
     if not rows:
         return {"status": "empty", "message": "no pending measurements"}
@@ -515,9 +521,26 @@ def submit_pending_batch(config: dict) -> dict:
          status, accepted, rejected, message),
     )
     logger.info("AAVSO batch: %d obs, status=%s (%s)", len(rows), status, message)
+    _alert_if_undelivered(config, status, accepted, len(rows), message)
     return {"status": status, "n_obs": len(rows), "file_path": str(file_path),
             "response_path": response_path,
             "accepted": accepted, "rejected": rejected, "message": message}
+
+
+def _alert_if_undelivered(config: dict, status: str, accepted: int,
+                          n_obs: int, message: str) -> None:
+    """Tell the operator when observations exist and AAVSO did not take them.
+
+    Repeats every batch interval until fixed: an expired WebObs cookie would
+    otherwise go unnoticed for weeks.
+    """
+    if status == "dry_run" or (status == "accepted" and accepted >= n_obs):
+        return
+    if status == "accepted":
+        problem = f"AAVSO accepted only {accepted} of {n_obs} observations"
+    else:
+        problem = f"{n_obs} observation(s) did not reach AAVSO ({status})"
+    ops_alerts.send(f"🔴 {problem}: {message}", config)
 
 
 def _partition_by_reportable_date(rows: list) -> tuple:

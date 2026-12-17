@@ -166,23 +166,21 @@ def test_credentials_optional_when_cloud_owns_submission():
     assert "aavso.username/password" not in pf["problems"]
 
 
-def test_template_defaults_refuse_research():
-    """build/config.template.yaml ships dry_run true and empty identity."""
-    pf = preflight({
-        "aavso": {
-            "observer_code": "",
-            "username": "",
-            "password": "",
-            "dry_run": True,
-        },
-        "cloud": {"enabled": True},
-    })
+def test_template_defaults_refuse_research_only_without_the_cloud():
+    """build/config.template.yaml ships dry_run true and empty identity.
+
+    A standalone node with those defaults would submit nothing, so it still
+    refuses (issue #65). With the cloud on, the cloud submits and the node's
+    settings never reach AAVSO.
+    """
+    aavso = {"observer_code": "", "username": "", "password": "", "dry_run": True}
+    pf = preflight({"aavso": aavso, "cloud": {"enabled": False}})
     assert pf["ok"] is False
     assert "aavso.dry_run: true" in pf["problems"]
     assert "aavso.observer_code" in pf["problems"]
-    # cloud.enabled => submit_from_node defaults False, so creds not required
-    assert "aavso.username/password" not in pf["problems"]
     assert "dry_run: false" in pf["message"]
+
+    assert preflight({"aavso": aavso, "cloud": {"enabled": True}})["ok"] is True
 
 
 def test_how_to_set_mentions_env_vars():
