@@ -406,9 +406,9 @@ def register(server, agent: AgentClient) -> None:
 
         Sets SiteLatitude, SiteLongitude, SiteElevation (skipped if the driver
         refuses it) and UTCDate, then reads them back with the clock offset.
-        On a Seestar with native control enabled, a manual sync tries the
-        native time setter if the ALPACA read-back still shows an offset.
-        Check clock_corrected and warning as well as ok.
+        On a Seestar with native control enabled, a sync tries the native
+        time setter if the ALPACA read-back still shows an offset (automatic
+        syncs do this too). Check clock_corrected and warning as well as ok.
         This also runs automatically on connect, schedule start, before
         slews and after tracking is enabled. It does not move the mount.
         """

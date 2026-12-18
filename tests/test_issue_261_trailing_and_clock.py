@@ -124,15 +124,22 @@ class NativeClockRecoveryTest(unittest.TestCase):
         self.assertEqual(result["clock_sync_method"], "seestar_native")
         event.assert_not_called()
 
-    def test_native_clock_is_not_tried_automatically_or_after_alpaca_success(self):
-        for follows_utcdate, manual in ((False, False), (True, True)):
-            with self.subTest(follows_utcdate=follows_utcdate, manual=manual):
-                tel, _ = _mount(follows_utcdate=follows_utcdate)
-                native = MagicMock()
-                tel.set_native_mount(native)
-                result = tel.sync_site_and_time(31.36, -99.44, manual=manual)
-                native.set_utc_time.assert_not_called()
-                self.assertEqual(result["clock_corrected"], follows_utcdate)
+    def test_native_clock_is_tried_automatically_but_not_after_alpaca_success(self):
+        # An ignored automatic UTCDate update must be recovered too (#261).
+        tel, _ = _mount(follows_utcdate=False)
+        native = MagicMock()
+        tel.set_native_mount(native)
+        result = tel.sync_site_and_time(31.36, -99.44, manual=False)
+        native.set_utc_time.assert_called_once_with()
+        self.assertFalse(result["clock_corrected"])
+        self.assertIn("still", result["warning"])
+        # When ALPACA already corrected the clock, native control is not used.
+        tel, _ = _mount(follows_utcdate=True)
+        native = MagicMock()
+        tel.set_native_mount(native)
+        result = tel.sync_site_and_time(31.36, -99.44, manual=True)
+        native.set_utc_time.assert_not_called()
+        self.assertTrue(result["clock_corrected"])
 
     def test_native_ack_is_not_enough_and_failure_is_fail_soft(self):
         for exc in (None, SeestarRpcError("private device error")):
@@ -251,6 +258,15 @@ class TrailingCheckTest(unittest.TestCase):
 
     def test_unreadable_file_never_raises(self):
         self.assertIsNone(dash._check_frame_trailing(self.path("missing.fits")))
+
+    def test_trailed_frame_requests_mount_clock_resync(self):
+        frame = _frame(self.path("g.fits"), 4.0, trailed=True)
+        with patch.object(dash, "_tel", object()), \
+                patch.object(dash, "_sync_mount_site_time") as sync, \
+                patch.object(dash._telemetry, "event"):
+            out = dash._check_frame_trailing(frame)
+        self.assertTrue(out["trailed"])
+        sync.assert_called_once_with("stars_trailing")
 
 
 class TrackingSampledAtCaptureTest(unittest.TestCase):

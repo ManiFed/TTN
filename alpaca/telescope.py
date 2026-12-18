@@ -153,7 +153,7 @@ class Telescope:
     def set_native_mount(self, native) -> None:
         """Attach native Seestar control on a verified LAN device.
 
-        Used for unsupported ALPACA park/unpark and manual clock recovery.
+        Used for unsupported ALPACA park/unpark and clock recovery.
         """
         self._native = native
         self._native_parked = False
@@ -230,8 +230,10 @@ class Telescope:
         with a not-settable/not-implemented code are expected and logged at
         INFO. The values are read back afterwards and returned
         (see :meth:`read_site_and_time`), along with ``sent`` and ``ok``.
-        An explicit manual sync can try the native Seestar clock setter if
-        ALPACA leaves a measurable offset; ALPACA UTCDate verifies the result.
+        If ALPACA leaves a measurable clock offset, the native Seestar clock
+        setter is tried when native control is attached; ALPACA UTCDate
+        verifies the result. This runs on automatic and manual syncs, so an
+        ignored UTCDate update cannot leave the clock wrong all night.
         For a manual sync, ``ok`` requires a verified clock as well as successful
         site writes.
         """
@@ -271,7 +273,10 @@ class Telescope:
             readback = self.read_site_and_time()
             offset = readback.get("clock_offset_s")
         native = getattr(self, "_native", None)
-        if (manual and native is not None
+        # Issue #261: a Seestar can accept UTCDate without moving its clock.
+        # Recover through native control on every sync, not only manual ones,
+        # or the automatic connect/slew sync leaves the mount wrong all night.
+        if (native is not None
                 and isinstance(offset, (int, float))
                 and abs(offset) > CLOCK_TOLERANCE_S):
             try:

@@ -2803,6 +2803,14 @@ def _check_frame_trailing(fits_path: str) -> Optional[dict]:
                     detail={k: result[k] for k in
                             ("file", "exposure_s", "elongation")}
                     | {"clock_offset_s": offset})
+                # Issue #261: a bad clock/site is the usual cause of trails
+                # while the mount claims to track. Push the correct values
+                # (including native Seestar clock recovery) once per warning.
+                if _tel is not None:
+                    try:
+                        _sync_mount_site_time("stars_trailing")
+                    except Exception as exc:  # noqa: BLE001 - keep the warning
+                        logger.debug("Trailing-triggered clock sync failed: %s", exc)
         with _state_lock:
             _state["telescope"]["trailing"] = result
         return result
@@ -6792,7 +6800,7 @@ def api_connect():
 
 
 def _attach_seestar_native_park(tel, host: str, device_name: str, cfg: dict) -> bool:
-    """Enable native Seestar control for park and manual clock recovery.
+    """Enable native Seestar control for park and clock recovery.
 
     Only for a device whose ALPACA name identifies a Seestar, at a LAN
     address. Native park is used only if the ALPACA driver answers Park with 1024.
@@ -6817,7 +6825,7 @@ def _attach_seestar_native_park(tel, host: str, device_name: str, cfg: dict) -> 
             logger.info("Seestar native park unavailable: %s", exc)
             return False
         tel.set_native_mount(native)
-        logger.info("Seestar native control enabled (park and manual clock fallbacks)")
+        logger.info("Seestar native control enabled (park and clock fallbacks)")
         return True
     except Exception as exc:  # noqa: BLE001 -- connect must not fail on this
         logger.warning("Could not enable Seestar native park: %s", exc)
