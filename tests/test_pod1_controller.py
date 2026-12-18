@@ -203,6 +203,45 @@ def test_auto_closes_for_dew_inside():
     assert "dew risk inside" in pod.ctl.summary["inside_problems"]
 
 
+@pytest.mark.parametrize("forecast_age_min", [0, 50])
+def test_auto_closes_when_indoor_reading_drops_and_recovers(forecast_age_min):
+    pod = Pod(mode="auto")
+    pod.run(15)
+    assert pod.lid == "open"
+    assert pod.ctl.summary["observing_ok"]
+    pod.weather.age_min = forecast_age_min
+    pod.hw.inside = None
+
+    for _ in range(201):
+        pod.run(0.05)
+        if pod.ctl.summary["inside"] is None:
+            break
+    assert pod.ctl.summary["inside"] is None
+    assert pod.ctl.summary["pico"]["lid"] == "open"
+    assert not pod.ctl.summary["observing_ok"]
+    assert "no indoor sensor reading" in pod.ctl.summary["not_open_because"]
+    pod.run(15)
+    assert pod.lid == "closed"
+    assert not pod.ctl.summary["observing_ok"]
+
+    pod.hw.inside = (18.0, 55.0)
+    pod.weather.age_min = 0
+    pod.run(20)
+    assert pod.lid == "open"
+    assert pod.ctl.summary["observing_ok"]
+    assert pod.ctl.summary["inside_problems"] == []
+
+
+def test_manual_can_open_and_stay_open_without_indoor_reading():
+    pod = Pod()
+    pod.hw.inside = None
+    pod.run(3)
+    assert pod.ctl.request("open", now=pod.t)[0]
+    pod.run(20)
+    assert pod.lid == "open"
+    assert pod.ctl.summary["observing_ok"]
+
+
 def test_cloud_rule_pause_close_reopen():
     cfg = config_mod.load()
     rule = CloudRule(cfg["weather"])

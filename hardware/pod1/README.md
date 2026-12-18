@@ -47,6 +47,11 @@ The Pi pauses Seestar charging while the lid moves, runs the fan from the
 inside temperature, and on a low-battery signal closes the lid and shuts
 itself down.
 
+In Auto mode, a missing indoor temperature or humidity reading blocks
+opening and closes an open lid, even if the forecast would otherwise let
+it stay open. A valid reading lets the normal Auto checks decide whether
+to reopen. Manual lid control is unchanged.
+
 ## The web page
 
 `http://<pi's address>:8080/` on your home WiFi shows the lid, every safety
