@@ -31,10 +31,11 @@ class WelcomeTest(unittest.TestCase):
     def test_it_says_you_run_it_by_asking(self):
         self.assertIn("asking", WELCOME.lower())
 
-    def test_station_mode_is_a_stated_requirement(self):
-        """The single most common setup failure, and the telescope's own app
-        reports "connected" in either mode."""
-        self.assertIn("Station Mode", WELCOME)
+    def test_it_leaves_station_mode_to_the_setup_window(self):
+        """The setup window walks through Station Mode with pictures, so the
+        welcome pane does not repeat the instructions."""
+        self.assertIn("setup window", WELCOME.lower())
+        self.assertNotIn("Station Mode", WELCOME)
 
     def test_it_names_claude_desktop_and_nothing_else(self):
         """One supported path. Every "or Cursor, or Windsurf" is a sentence
@@ -169,11 +170,19 @@ class ConclusionTest(unittest.TestCase):
     def test_it_says_where_to_say_it(self):
         self.assertIn("Claude Desktop", CONCLUSION)
 
-    def test_it_covers_not_having_claude_yet(self):
-        self.assertIn("claude.ai/download", CONCLUSION)
+    def test_it_leaves_assistant_install_to_the_setup_window(self):
+        """The setup window offers both downloads and waits for them, so the
+        conclusion pane does not repeat the download instructions."""
+        setup_ui = (REPO / "src/setup_ui/index.html").read_text()
+        self.assertIn("https://claude.ai/download", setup_ui)
+        self.assertIn("https://openai.com/chatgpt/desktop/", setup_ui)
+        self.assertNotIn("claude.ai/download", CONCLUSION)
 
-    def test_it_leads_with_station_mode(self):
-        self.assertIn("Station Mode", CONCLUSION)
+    def test_it_leaves_station_mode_to_the_setup_window(self):
+        """The setup window walks through Station Mode with pictures, so the
+        installer does not repeat the warning on every pane."""
+        self.assertIn("setup window", CONCLUSION.lower())
+        self.assertNotIn("Station Mode", CONCLUSION)
 
     def test_it_tells_them_to_restart_claude(self):
         """The invisible step: it only notices new tools on start."""

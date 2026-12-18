@@ -33,18 +33,15 @@ NO_TELESCOPE_FOUND = (
     "No telescope answered on this network.\n\n"
     "The usual cause is Access Point mode: the telescope is broadcasting its "
     "own Wi-Fi network rather than having joined yours, so this computer cannot "
-    "see it. On a Seestar the ALPACA server only runs in Station Mode — and the "
-    "Seestar app reports 'connected' in both modes, so it will not tell you "
-    "which one you are in.\n\n"
+    "see it. On a Seestar the ALPACA server only runs once it has joined your "
+    "Wi-Fi — and the Seestar app reports 'connected' in both modes, so it will "
+    "not tell you which one you are in.\n\n"
     "Switch the telescope to Station Mode (join it to your home Wi-Fi), make "
     "sure this computer is on that same network, then try again."
 )
 
 #: Worked through in order of how often each is the actual problem.
 NETWORK_CHECKS = [
-    "Is the telescope in Station Mode, joined to your home Wi-Fi? In the vendor "
-    "app this is usually 'Station Mode' or 'Join network'. Access Point or "
-    "hotspot mode will not work.",
     "Is this computer on the same network as the telescope — not a guest "
     "network, and not the 5GHz half of a split network the scope cannot join?",
     "Does your router have client isolation or AP isolation switched on? Many "
@@ -129,11 +126,11 @@ def _needs_confirmation(steps: list, servers: list) -> dict:
             "apartment building) it may belong to someone else, and connecting "
             "to it would take over that person's telescope.\n\n"
             "Do NOT connect to it yet. Ask the member to check that their own "
-            "telescope is powered on and in Station Mode, and to confirm the "
-            "address below is theirs (the telescope's own app shows its IP "
-            "address). If it is not, the telescope is probably still in Access "
-            "Point mode (see `network_help`). Only when they say it is theirs, "
-            "call this tool again with that `host` and `port`."),
+            "telescope is powered on and joined to their home Wi-Fi, and to "
+            "confirm the address below is theirs (the telescope's own app shows "
+            "its IP address). If it is not, the telescope is probably still in "
+            "Access Point mode (see `network_help`). Only when they say it is "
+            "theirs, call this tool again with that `host` and `port`."),
         "next_step": "confirm_with_member",
     }
 

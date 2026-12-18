@@ -10511,10 +10511,11 @@ def _next_step() -> dict:
             "state": "no_telescope",
             "headline": "Let's find your telescope.",
             "say": "connect my telescope",
-            "detail": ("First check it is on your home Wi-Fi — in its own app "
-                       "that is called Station Mode. Out of the box most smart "
-                       "telescopes make their own network, and while they do "
-                       "this computer cannot see them."),
+            "detail": ("First check it is on your home Wi-Fi, not making its "
+                       "own network. Out of the box most smart telescopes make "
+                       "their own network, and while they do this computer "
+                       "cannot see them. The setup window shows how to switch "
+                       "it over."),
         })
         return step
 
