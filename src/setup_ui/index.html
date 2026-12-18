@@ -376,7 +376,10 @@ h1:focus-visible{outline:none}
       if(s.location.latitude!=null){$('lat').value=s.location.latitude;$('lon').value=s.location.longitude}
       paint(s);
       guides[2].i=0;
-      show(s.linked?2:0);
+      // A saved sign-in alone is not enough to resume at the assistant: a
+      // reinstall keeps it, and the telescope may not be set up yet.
+      var located=s.location.latitude!=null&&s.location.longitude!=null;
+      show(s.linked&&s.telescope.connected&&located?2:0);
     }
     paint(s);
     // The page moves on by itself as soon as the thing it asked for happens.
