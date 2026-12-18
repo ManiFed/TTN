@@ -68,6 +68,8 @@ def register(server, agent: AgentClient) -> None:
 
         Telescope and camera connection, safety state and reason, whether
         photometry is running, queued frame count, and commissioning progress.
+        Check telescope.arm_control ("cover", "telescope", or null) and
+        arm_state (1 closed, 2 moving, 3 open) before promising arm moves.
         Also the running agent's version, build, app bundle, executable path
         and data directory, so you can tell which build is live after an
         update. Compare version with latest_version.
@@ -591,8 +593,11 @@ def register(server, agent: AgentClient) -> None:
     def node_arm_open() -> dict:
         """Open the enclosure arm.
 
-        Success means the command was accepted, not that the arm has finished
-        moving: read arm_state from node_status (1 closed, 2 moving, 3 open).
+        Works through the ALPACA cover device when there is one, or through
+        the telescope's own ALPACA Unpark when there is not (for example a
+        Seestar). Success means the command was accepted, not that the arm has
+        finished moving: read arm_state from node_status (1 closed, 2 moving,
+        3 open).
         """
         require_non_production("open the enclosure")
         return agent.post("/api/arm/open", timeout=60.0)
