@@ -57,6 +57,10 @@ def ingest_measurement(node_id: str, payload: dict,
     m = Measurement.from_dict(payload)
     m.node_id = node_id
     if not m.is_valid():
+        logger.warning(
+            "Measurement refused from %s: target=%r bjd=%r mag=%r unc=%r quality=%r",
+            node_id, m.target_name, m.bjd, m.magnitude, m.uncertainty,
+            m.quality_flag)
         incidents.log(
             node_id,
             "measurement_validation_failed",
@@ -64,7 +68,8 @@ def ingest_measurement(node_id: str, payload: dict,
             target_name=m.target_name,
             detail={"reason": "bounds", "payload": payload},
         )
-        return {"ok": False, "error": "measurement failed validation bounds"}
+        return {"ok": False, "rejected": True,
+                "error": "measurement failed validation bounds"}
 
     try:
         row_id = db.execute(
@@ -94,7 +99,12 @@ def ingest_measurement(node_id: str, payload: dict,
             target_name=m.target_name,
             detail={"error": str(exc)},
         )
-        return {"ok": False, "error": "storage error"}
+        # Bad values will fail every time; anything else (database restarting,
+        # connection lost) is worth the node's retry.
+        refused = isinstance(exc, (psycopg2.DataError, psycopg2.IntegrityError,
+                                   ValueError))
+        return {"ok": False, "error": "storage error",
+                **({"rejected": True} if refused else {"retry": True})}
 
     logger.info("Measurement stored: %s %s mag=%.3f±%.3f quality=%s",
                 node_id, m.target_name, m.magnitude, m.uncertainty, m.quality_flag)
@@ -543,6 +553,26 @@ def _alert_if_undelivered(config: dict, status: str, accepted: int,
     else:
         problem = f"{n_obs} observation(s) did not reach AAVSO ({status})"
     ops_alerts.send(f"🔴 {problem}: {message}", config)
+
+
+def check_aavso_access(config: dict) -> str:
+    """Find out that AAVSO sign-in is broken before there is anything to send.
+
+    A batch only signs in when observations are pending, so a wrong password or
+    a changed page would otherwise first show on the night it matters.
+    """
+    cfg = config.get("aavso", {})
+    if cfg.get("dry_run", True) or not (cfg.get("observer_code") or "").strip():
+        return "skipped"
+    result = aavso_webobs.check_access(cfg)
+    if result.status != "ready":
+        ops_alerts.send(f"🔴 AAVSO sign-in check failed: {result.message}", config)
+        return result.status
+    code = cfg["observer_code"].upper().strip()
+    logger.info("AAVSO sign-in check passed: upload form found; observer code %s "
+                "%s on the page", code,
+                "appears" if code in result.response_text else "does not appear")
+    return result.status
 
 
 def _partition_by_reportable_date(rows: list) -> tuple:

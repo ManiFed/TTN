@@ -93,6 +93,12 @@ class DurableOutbox:
         with self._lock, self._connect() as conn:
             conn.execute("UPDATE outbox SET attempts=attempts+1 WHERE id=?", (int(row_id),))
 
+    def set_aside(self, row_id: int) -> None:
+        """Move a record out of its send queue without losing it."""
+        with self._lock, self._connect() as conn:
+            conn.execute("UPDATE outbox SET topic=topic||'_refused', priority=40 "
+                         "WHERE id=?", (int(row_id),))
+
     def count(self, topic: str | None = None) -> int:
         with self._lock, self._connect() as conn:
             if topic:

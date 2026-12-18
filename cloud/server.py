@@ -794,7 +794,12 @@ def api_measurements(node):
     measurement = body.get("measurement") or body   # accept bare measurement dicts
     result = data_pipeline.ingest_measurement(
         node["node_id"], measurement, body.get("conditions"))
-    return (jsonify(result), 200) if result.get("ok") else (jsonify(result), 400)
+    # A refusal is answered with 200 and "rejected": nodes before 1.0.205 retry
+    # any other status forever, and one bad measurement then holds back every
+    # one queued behind it.
+    if result.get("ok") or result.get("rejected"):
+        return jsonify(result), 200
+    return jsonify(result), 503 if result.get("retry") else 400
 
 
 @app.route("/api/v1/survey", methods=["POST"])

@@ -124,6 +124,8 @@ def start_background_loops(config: dict) -> None:
     _loop("aavso-batch",
           float(aavso_cfg.get("batch_interval_minutes", 360)) * 60,
           lambda: data_pipeline.submit_pending_batch(config))
+    _loop("aavso-access", 24 * 3600,
+          lambda: data_pipeline.check_aavso_access(config))
     def crossmatch_pass():
         crossmatch.run_pending(config)
         crossmatch.run_pending_retro(config)

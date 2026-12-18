@@ -425,6 +425,86 @@ def _classify(resp) -> Result:
                   http_status=status_code, response_text=text)
 
 
+def _open_submission_page(session, url: str, username: str, password: str,
+                          timeout: float):
+    """GET the submission page, signing in if asked. (page, None) or (None, Result)."""
+    import requests
+
+    logger.info("Opening WebObs 2.0 submission page: GET %s", url)
+    try:
+        page = session.get(url, timeout=timeout, allow_redirects=True)
+    except requests.exceptions.Timeout:
+        return None, Result("error", message=f"WebObs 2.0 GET timed out after {timeout:.0f} s")
+    except requests.exceptions.ConnectionError as exc:
+        return None, Result("error", message=f"connection error: {exc}")
+
+    if _needs_sign_in(page):
+        if not username or not password:
+            return None, Result(
+                "error",
+                message=("not signed in to WebObs 2.0 — set aavso.session_cookie "
+                         "(the cookie string from a signed-in browser) or "
+                         "aavso.username/password"),
+                http_status=getattr(page, "status_code", None),
+                response_text=getattr(page, "text", "") or "",
+            )
+        page = _sign_in(session, page, username, password, timeout, url)
+        if page is None or _needs_sign_in(page):
+            return None, Result(
+                "error",
+                message=("WebObs 2.0 sign-in did not complete (Auth0 may require a "
+                         "browser challenge) — set aavso.session_cookie from a "
+                         "signed-in browser"),
+                http_status=getattr(page, "status_code", None),
+                response_text=getattr(page, "text", "") or "",
+            )
+        page = session.get(url, timeout=timeout, allow_redirects=True)
+
+    if (error := _http_error(page, "submission page")) is not None:
+        return None, error
+    if _find_upload_form(parse_forms(getattr(page, "text", "") or "",
+                                     getattr(page, "url", "") or url)) is None:
+        return None, Result(
+            "error",
+            message=("could not find the WebObs 2.0 upload form on the submission "
+                     "page (the page layout may have changed)"),
+            http_status=getattr(page, "status_code", None),
+            response_text=getattr(page, "text", "") or "",
+        )
+    return page, None
+
+
+def check_access(aavso_cfg: dict = None, *, session=None) -> Result:
+    """Sign in and find the upload form, without uploading anything.
+
+    Status "ready" means a batch could be attempted now. It does not show that
+    AAVSO would accept one. Never raises.
+    """
+    cfg = aavso_cfg or {}
+    owns_session = session is None
+    try:
+        url = submission_url(cfg)
+        session = session or build_session(cfg)
+        page, failure = _open_submission_page(
+            session, url,
+            str(expand_env(cfg.get("username")) or "").strip(),
+            str(expand_env(cfg.get("password")) or "").strip(),
+            float(cfg.get("timeout_seconds") or 60))
+        if failure is not None:
+            return failure
+        return Result("ready", message="signed in and found the upload form",
+                      http_status=getattr(page, "status_code", None),
+                      response_text=getattr(page, "text", "") or "")
+    except Exception as exc:
+        return Result("error", message=f"access check failed: {exc}")
+    finally:
+        if owns_session and session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
+
+
 def submit(text: str, filename: str, aavso_cfg: dict = None, *,
            session=None, timeout: float = None) -> Result:
     """Upload one Extended Format document to WebObs 2.0.
@@ -445,48 +525,11 @@ def submit(text: str, filename: str, aavso_cfg: dict = None, *,
     try:
         url = submission_url(cfg)
         session = session or build_session(cfg)
-        logger.info("Opening WebObs 2.0 submission page: GET %s", url)
-        try:
-            page = session.get(url, timeout=timeout, allow_redirects=True)
-        except requests.exceptions.Timeout:
-            return Result("error", message=f"WebObs 2.0 GET timed out after {timeout:.0f} s")
-        except requests.exceptions.ConnectionError as exc:
-            return Result("error", message=f"connection error: {exc}")
-
-        if _needs_sign_in(page):
-            if not username or not password:
-                return Result(
-                    "error",
-                    message=("not signed in to WebObs 2.0 — set aavso.session_cookie "
-                             "(the cookie string from a signed-in browser) or "
-                             "aavso.username/password"),
-                    http_status=getattr(page, "status_code", None),
-                    response_text=getattr(page, "text", "") or "",
-                )
-            page = _sign_in(session, page, username, password, timeout, url)
-            if page is None or _needs_sign_in(page):
-                return Result(
-                    "error",
-                    message=("WebObs 2.0 sign-in did not complete (Auth0 may require a "
-                             "browser challenge) — set aavso.session_cookie from a "
-                             "signed-in browser"),
-                    http_status=getattr(page, "status_code", None),
-                    response_text=getattr(page, "text", "") or "",
-                )
-            page = session.get(url, timeout=timeout, allow_redirects=True)
-
-        if (error := _http_error(page, "submission page")) is not None:
-            return error
+        page, failure = _open_submission_page(session, url, username, password, timeout)
+        if failure is not None:
+            return failure
         form = _find_upload_form(parse_forms(getattr(page, "text", "") or "",
                                              getattr(page, "url", "") or url))
-        if form is None:
-            return Result(
-                "error",
-                message=("could not find the WebObs 2.0 upload form on the submission "
-                         "page (the page layout may have changed)"),
-                http_status=getattr(page, "status_code", None),
-                response_text=getattr(page, "text", "") or "",
-            )
 
         logger.info("Uploading %d bytes to WebObs 2.0: POST %s", len(text), form.action)
         try:

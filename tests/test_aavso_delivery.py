@@ -48,3 +48,37 @@ def test_operator_hears_about_undelivered_observations(status, accepted, alerts)
     with mock.patch.object(data_pipeline.ops_alerts, "send") as send:
         data_pipeline._alert_if_undelivered({}, status, accepted, 3, "why")
     assert send.called is alerts
+
+
+def test_access_check_alerts_when_sign_in_fails(monkeypatch):
+    from cloud import data_pipeline
+    from src import aavso_webobs
+
+    alerts = []
+    monkeypatch.setattr(data_pipeline.ops_alerts, "send",
+                        lambda text, config=None, **k: alerts.append(text))
+    monkeypatch.setattr(data_pipeline.aavso_webobs, "check_access",
+                        lambda cfg: aavso_webobs.Result("error", message="refused"))
+    cfg = {"aavso": {"observer_code": "EGBA", "dry_run": False}}
+
+    assert data_pipeline.check_aavso_access(cfg) == "error"
+    assert alerts and "refused" in alerts[0]
+
+
+def test_access_check_never_uploads():
+    from src import aavso_webobs
+
+    class Page:
+        status_code, headers = 200, {}
+        url = aavso_webobs.SUBMIT_URL
+        text = ('<form method="post" enctype="multipart/form-data">'
+                '<input type="file" name="f"></form>')
+
+    class Session:
+        def get(self, *a, **k):
+            return Page()
+
+        def post(self, *a, **k):
+            raise AssertionError("the check must not post anything")
+
+    assert aavso_webobs.check_access({}, session=Session()).status == "ready"

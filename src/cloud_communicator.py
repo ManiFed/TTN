@@ -106,6 +106,22 @@ def _event_time(event: dict) -> datetime:
         return datetime.now(timezone.utc)
 
 
+class CloudRejected(RuntimeError):
+    """The cloud read an upload and refused it; sending it again cannot help."""
+
+
+#: Statuses that mean the payload itself is unacceptable. Everything else
+#: (network, 401, 429, 5xx) is worth another try.
+_REFUSED_STATUSES = (400, 413, 422)
+
+
+def _check_upload_response(resp) -> None:
+    if resp.status_code in _REFUSED_STATUSES:
+        raise CloudRejected(f"HTTP {resp.status_code}: {resp.text[:200]}")
+    if resp.status_code != 200:
+        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+
+
 class CloudCommunicator:
     def __init__(
         self,
@@ -634,8 +650,7 @@ class CloudCommunicator:
                              headers=self._headers() if auth else {}, timeout=30)
         if auth and resp.status_code == 401:
             self._handle_unauthorized(resp, attempted_key)
-        if resp.status_code != 200:
-            raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+        _check_upload_response(resp)
         return resp.json()
 
     def _get(self, path: str) -> dict:
@@ -1189,10 +1204,17 @@ class CloudCommunicator:
             self._enqueue(payload)
             return False
         try:
-            self._post("/api/v1/measurements", payload)
+            reply = self._post("/api/v1/measurements", payload)
+            if (reply or {}).get("rejected"):
+                raise CloudRejected(str(reply.get("error") or "rejected"))
             logger.info("Measurement uploaded to cloud: %s mag=%.3f",
                         measurement.get("target_name", "?"),
                         measurement.get("magnitude", 0.0))
+        except CloudRejected as exc:
+            logger.error("The cloud refused a measurement of %s: %s",
+                         measurement.get("target_name", "?"), exc)
+            self._outbox.enqueue("measurement_refused", payload, priority=40)
+            return False
         except Exception as exc:
             logger.warning("Measurement upload failed — queued for retry: %s", exc)
             queued = dict(payload)
@@ -1237,8 +1259,7 @@ class CloudCommunicator:
         headers["Content-Encoding"] = "gzip"
         resp = requests.post(self._url + "/api/v1/survey", data=body,
                              headers=headers, timeout=60)
-        if resp.status_code != 200:
-            raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+        _check_upload_response(resp)
 
     def update_location(self, lat: float, lon: float, elevation: float) -> bool:
         """Tell the registry the node's corrected fixed site, so scheduling
@@ -1303,6 +1324,9 @@ class CloudCommunicator:
                 break
             try:
                 self._post("/api/v1/incidents", row["payload"])
+            except CloudRejected as exc:
+                self._set_aside(row, exc)
+                continue
             except Exception:
                 self._outbox.failed(row["id"])
                 break
@@ -1368,6 +1392,16 @@ class CloudCommunicator:
                                        "legacy_view": _QUEUE_MAX})
             self._mirror_legacy_queues()
 
+    def _set_aside(self, row: dict, reason: Exception) -> None:
+        """Take a refused upload out of the retry queue so the rest can go.
+
+        Kept on disk under ``<topic>_refused`` for inspection, at a priority the
+        outbox may prune, so it is never mistaken for work still to be sent.
+        """
+        logger.error("The cloud refused a queued %s upload; setting it aside: %s",
+                     row["topic"], reason)
+        self._outbox.set_aside(row["id"])
+
     def _flush_queue(self, max_items: int = 25, max_seconds: float = 60.0) -> None:
         """Retry queued uploads, time-boxed.
 
@@ -1388,7 +1422,12 @@ class CloudCommunicator:
                 try:
                     public = dict(row["payload"])
                     public.pop("_raw_fits_path", None)
-                    self._post("/api/v1/measurements", public)
+                    reply = self._post("/api/v1/measurements", public)
+                    if (reply or {}).get("rejected"):
+                        raise CloudRejected(str(reply.get("error") or "rejected"))
+                except CloudRejected as exc:
+                    self._set_aside(row, exc)
+                    continue
                 except Exception:
                     self._outbox.failed(row["id"])
                     break
@@ -1434,6 +1473,9 @@ class CloudCommunicator:
                     break
                 try:
                     self._post_survey(row["payload"])
+                except CloudRejected as exc:
+                    self._set_aside(row, exc)
+                    continue
                 except Exception:
                     self._outbox.failed(row["id"])
                     break

@@ -109,6 +109,9 @@ def log(
     try:
         detail = dict(detail or {})
         detail.setdefault("classification", classify(incident_type, detail))
+        if severity in ("error", "critical"):
+            logger.warning("Node %s reported %s (%s): %.300s", node_id,
+                           incident_type, severity, json.dumps(detail))
         db.execute(
             """INSERT INTO reliability_incidents
                    (node_id, incident_type, severity, target_name, measurement_id,
