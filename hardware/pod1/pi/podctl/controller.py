@@ -318,7 +318,7 @@ class Controller:
 
     def _inside_problems(self):
         if not self.inside:
-            return []
+            return ["no indoor sensor reading"]
         c = self.cfg["inside"]
         temp, rh = self.inside
         out = []
