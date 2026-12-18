@@ -41,7 +41,7 @@ from alpaca.client import AlpacaError, NOT_IMPLEMENTED
 from alpaca.discovery import discover_servers
 import src.science_preload  # noqa: F401  (must precede any thread; #238)
 from alpaca.safety_manager import SafetyManager, is_twilight_stop_reason
-from alpaca.telescope import Telescope
+from alpaca.telescope import Telescope, PARK_PARKED
 from alpaca.camera import Camera, ExposureCancelled
 from alpaca.focuser import Focuser
 from alpaca.filterwheel import FilterWheel
@@ -202,6 +202,8 @@ _state: dict[str, Any] = {
         # cover, or None if unknown (see _state["cover"]["error"])
         "arm_state": None,
         "arm_busy":  False,
+        # "cover" (ALPACA cover device), "native" (Seestar TCP 4700), or None
+        "arm_control": None,
         "site_time": None,      # last mount site/UTC sync + read-back (issue #149)
         # Star shape of the last frame checked while the mount said it was
         # tracking (issue #261): trailed stars mean it is not, whatever it says.
@@ -1702,6 +1704,9 @@ sys.stdout = _StdoutCapture()  # type: ignore[assignment]
 _tel:   Optional[Telescope]        = None
 _cam:   Optional[Camera]           = None
 _cover: Optional[CoverCalibrator]  = None
+# Connected Seestar whose arm is moved with ALPACA Unpark/Park when it has no
+# ALPACA cover device.
+_seestar_arm: Optional[Telescope] = None
 _foc:   Optional[Focuser]          = None
 _wheel: Optional[FilterWheel]      = None
 _last_image_b64: Optional[str] = None
@@ -6826,8 +6831,9 @@ def _do_connect(host: str, port: int, set_as_default: bool = False) -> tuple[dic
     reconnect path, so a service restart at 2 a.m. re-establishes devices
     without anyone opening the browser dashboard.
     """
-    global _tel, _cam, _cover, _foc, _wheel, _manual_disconnect
+    global _tel, _cam, _cover, _foc, _wheel, _seestar_arm, _manual_disconnect
     _manual_disconnect = False
+    _seestar_arm = None
     cfg     = _load_config()
     api_ver = cfg.get("alpaca", {}).get("api_version", 1)
     devices = cfg.get("devices", {})
@@ -6877,6 +6883,12 @@ def _do_connect(host: str, port: int, set_as_default: bool = False) -> tuple[dic
                 except Exception as exc:
                     logger.warning("Could not save telescope identity: %s", exc)
             _attach_seestar_native_park(_tel, host, tel_device_name, cfg)
+            try:
+                from alpaca.discovery import is_verified_seestar
+                if is_verified_seestar(tel_device_name):
+                    _seestar_arm = _tel
+            except Exception:  # noqa: BLE001 -- connect must not fail on this
+                pass
             if _safety_mgr is not None:
                 _safety_mgr.attach_telescope(_tel)
             # Issue #149: the Seestar forgets its clock/site on power-off.
@@ -6944,6 +6956,20 @@ def _do_connect(host: str, port: int, set_as_default: bool = False) -> tuple[dic
                     else f"Could not connect to the arm (cover): {reason}")
                 if unsupported:
                     _state["telescope"]["arm_state"] = _ARM_NOT_SUPPORTED
+
+    # A Seestar has no ALPACA cover device and its native port needs a signed
+    # key on current firmware, so move the arm with ALPACA Park/Unpark on the
+    # telescope device instead: Unpark opens it, Park folds it.
+    if _seestar_arm is not None:
+        with _state_lock:
+            _state["cover"]["error"] = None
+            _state["telescope"]["arm_state"] = None
+            _state["telescope"]["arm_control"] = (
+                "cover" if _cover is not None else "telescope")
+    else:
+        with _state_lock:
+            _state["telescope"]["arm_control"] = (
+                "cover" if _cover is not None else None)
 
     if not (tel_ok or cam_ok):
         with _state_lock:
@@ -7388,15 +7414,65 @@ def api_park():
     return jsonify(reply)
 
 
+_ARM_REPLY_WAIT_S = 5
+
+
+def _command_arm_telescope(action: str, tel):
+    """Open or close a Seestar's arm through ALPACA Unpark and Park."""
+    outcome: dict = {}
+
+    def _do():
+        try:
+            with _device_lock:
+                if action == "open":
+                    tel.unpark()
+                    outcome["arm_state"] = 3
+                else:
+                    result = tel.park()
+                    if result == PARK_PARKED:
+                        outcome["arm_state"] = 1
+                    else:
+                        outcome["error"] = (
+                            getattr(tel, "last_park_detail", None)
+                            or result or "the telescope did not park")
+        except Exception as exc:  # noqa: BLE001 - reported to the caller
+            outcome["error"] = str(exc)
+        with _state_lock:
+            _state["telescope"]["arm_busy"] = False
+            # The arm may be part-way; do not claim a position we did not see.
+            _state["telescope"]["arm_state"] = outcome.get("arm_state")
+
+    with _state_lock:
+        _state["telescope"]["arm_busy"] = True
+        _state["telescope"]["arm_state"] = 2  # moving
+    t = threading.Thread(target=_do, daemon=True, name="seestar-arm")
+    t.start()
+    logger.info("Arm %s commanded through telescope Park/Unpark", action)
+    t.join(timeout=_ARM_REPLY_WAIT_S)
+    if "arm_state" in outcome:
+        return jsonify({"ok": True, "started": True,
+                        "arm_state": outcome["arm_state"]})
+    if "error" in outcome:
+        logger.error("Arm %s failed: %s", action, outcome["error"])
+        return jsonify({"error": f"Arm {action} failed: {outcome['error']}",
+                        "arm_state": None}), 502
+    # Still moving: the command was accepted; node_status shows arm_state 2.
+    return jsonify({"ok": True, "started": True, "arm_state": 2})
+
+
 def _command_arm(action: str):
-    """Send open/close to the cover and report whether it was accepted."""
+    """Open or close the arm through the cover device or the telescope itself."""
     cover = _cover
-    if cover is None:
+    tel = _seestar_arm
+    if cover is None and tel is None:
         with _state_lock:
             reason = _state["cover"]["error"]
             arm_state = _state["telescope"]["arm_state"]
         return jsonify({"error": reason or "CoverCalibrator not connected",
                         "arm_state": arm_state}), 400
+
+    if cover is None:
+        return _command_arm_telescope(action, tel)
 
     with _state_lock:
         _state["telescope"]["arm_busy"] = True
