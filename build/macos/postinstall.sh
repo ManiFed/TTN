@@ -266,23 +266,20 @@ if [ "${AGENT_READY}" -eq 0 ]; then
 fi
 
 # ── Setup assistant ──────────────────────────────────────────────────────────
-# Opened only on a computer that is not set up yet; an update has nothing to
-# ask. It moves itself to the Trash when finished.
+# Opened after every install, including a reinstall after setup was finished
+# (the assistant moves itself to the Trash when finished). A saved sign-in is
+# not a reason to skip it: the member may be reinstalling to run setup again.
 SETUP_APP="${APP_ROOT}/Telescope Net Setup.app"
 SETUP_OPENED=0
 if [ -d "${SETUP_APP}" ]; then
-    if [ -f "${USER_HOME}/.telescopenet/mcp_session" ]; then
-        rm -rf "${SETUP_APP}"
-    else
-        if [ "${AS_ROOT}" -eq 1 ]; then
-            chown -R "${INSTALL_USER}:staff" "${SETUP_APP}"
-            if launchctl asuser "${INSTALL_UID}" sudo -u "${INSTALL_USER}" -H \
-                    /usr/bin/open "${SETUP_APP}"; then
-                SETUP_OPENED=1
-            fi
-        elif /usr/bin/open "${SETUP_APP}"; then
+    if [ "${AS_ROOT}" -eq 1 ]; then
+        chown -R "${INSTALL_USER}:staff" "${SETUP_APP}"
+        if launchctl asuser "${INSTALL_UID}" sudo -u "${INSTALL_USER}" -H \
+                /usr/bin/open "${SETUP_APP}"; then
             SETUP_OPENED=1
         fi
+    elif /usr/bin/open "${SETUP_APP}"; then
+        SETUP_OPENED=1
     fi
 fi
 if [ "${SETUP_OPENED}" -eq 1 ]; then

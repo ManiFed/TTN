@@ -117,14 +117,18 @@ class NoDesktopAppTest(unittest.TestCase):
 
 
 class OpeningTest(unittest.TestCase):
-    """The installer opens the setup assistant, and only on a new install.
+    """The installer opens the setup assistant after every install.
 
     It once opened a browser before the agent had bound its port, and got a
     refused connection. The assistant waits and retries by itself.
     """
 
-    def test_an_already_set_up_computer_gets_no_window(self):
-        self.assertIn(".telescopenet/mcp_session", POSTINSTALL)
+    def test_setup_opens_again_after_it_trashed_itself(self):
+        """A saved sign-in must not suppress the setup window. The assistant
+        trashes itself when finished, so a reinstall is how a member runs setup
+        again; checking mcp_session made it never open again."""
+        self.assertNotIn(".telescopenet/mcp_session", POSTINSTALL)
+        self.assertNotIn('rm -rf "${SETUP_APP}"', POSTINSTALL)
 
     def test_the_assistant_waits_for_the_agent(self):
         swift = (REPO / "build/macos/setup_assistant/main.swift").read_text()
