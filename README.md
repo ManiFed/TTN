@@ -848,7 +848,7 @@ image_watcher:
 - Verify the Seestar is powered on and on the same subnet as the node machine
 - Bump `alpaca.discovery_timeout` in `config.yaml` to 8–10s if discovery is intermittent — the native firmware responder can be slower to answer than third-party ALPACA servers
 - On a shared LAN (an observatory with other observers' Seestars), set `alpaca.pin_default_server: true` so a dropped connection only retries the saved server and never rescans the LAN
-- Some routers/APs block UDP broadcast between clients (common on apartment or guest Wi-Fi, and across 2.4/5 GHz bands). Discovery falls back to a TCP sweep of the local /24, but the Seestar's ALPACA server must still be turned on (Seestar app: Advanced Feature → Assistive Features → Seestar Alpaca) and the node must be on the same subnet
+- Some routers/APs block UDP broadcast between clients (common on apartment or guest Wi-Fi, and across 2.4/5 GHz bands). Discovery falls back to a TCP sweep of the local /24 when the broadcast gets no reply; the node must still be on the same subnet as the telescope. Also turn on the Seestar's ALPACA server in the Seestar app: Me → Device Settings → Assistive Features → Seestar Alpaca
 - macOS may require allowing Python in System Preferences → Privacy & Security
 
 ### "ErrorNumber 1: Device not connected"

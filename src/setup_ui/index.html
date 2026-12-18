@@ -117,7 +117,7 @@ h1:focus-visible{outline:none}
         <div id="g0words"></div>
         <div class="dots" id="g0dots"></div>
         <div class="nav"><button class="quiet" id="g0back">Back</button><button id="g0next">Next</button></div>
-        <p class="note">The telescope’s app can say “connected” while it is still on its own network. Station Mode has to be on. On current firmware, also turn on <b>Seestar Alpaca</b> in the Seestar app (Advanced Feature → Assistive Features). <a href="https://thetelescope.net/wifi-setup.html" target="_blank" rel="noopener" style="color:var(--accent)">Not a Seestar?</a></p>
+        <p class="note">The telescope’s app can say “connected” while it is still on its own network. Station Mode has to be on. <a href="https://thetelescope.net/wifi-setup.html" target="_blank" rel="noopener" style="color:var(--accent)">Not a Seestar?</a></p>
       </div>
       <div class="stage" id="g0stage" aria-hidden="true"></div>
     </div>
@@ -196,7 +196,11 @@ h1:focus-visible{outline:none}
      m:phone('<div class="hd">Wi-Fi</div><div class="row dim">Frequency · 2.4G / 5G</div><div class="row dim">Name & Password</div><div class="row">Station Mode · Off'+R+'</div>')},
     {t:'Turn Station Mode on and pick your home network.',d:'Choose the same Wi-Fi this Mac is on, then type its password. Not on the list? Tap “Add Other Network”. The telescope will leave its own network and join yours.',
      m:phone('<div class="hd">Station Mode<span class="sw on"></span>'+R+'</div><div class="row dim">Available Networks</div><div class="row">Your home network</div><div class="row dim">Neighbour’s network</div><div class="row dim">Add Other Network</div>')},
-    {t:'Turn on Seestar Alpaca.',d:'This lets this Mac control the telescope, and it is off by default. Go back to the Me tab, open Advanced Feature → Assistive Features, and turn on Seestar Alpaca. Then wait a minute or two for it to start.',
+    {t:'Tap “Device Settings”.',d:'It’s on the Me tab, below the Wi-Fi row. If your app shows different words, look for the settings for your telescope.',
+     m:phone('<div class="hd">Me</div><div class="row dim">S50_xxxxxxxx · 55%</div><div class="row dim">Wi-Fi · Station Mode On</div><div class="row">Device Settings'+R+'</div><div class="row dim">App Settings</div>',tabbar(''))},
+    {t:'Tap “Assistive Features”.',d:'It’s in the Device Settings list.',
+     m:phone('<div class="hd">Device Settings</div><div class="row dim">Image Quality</div><div class="row">Assistive Features'+R+'</div><div class="row dim">Storage</div>')},
+    {t:'Turn on “Seestar Alpaca”.',d:'This lets this Mac control the telescope over your home Wi-Fi. Wait a minute or two after turning it on.',
      m:phone('<div class="hd">Assistive Features</div><div class="row dim">Seestar Station Mode</div><div class="row">Seestar Alpaca<span class="sw on"></span>'+R+'</div>')},
     {t:'Switch your phone back to your home Wi-Fi.',d:'Open Wi-Fi settings on your phone and pick your home network. It is the same network this Mac uses. Do not pick the Seestar’s own network. The Seestar app will then say the telescope is disconnected. That is normal. The app looks for the telescope on the Seestar’s own network, and the telescope has now left that network. Close the app. This setup window takes over from here.',
      m:phone('<div class="hd">Seestar</div><div class="row">Disconnected'+R+'</div><div class="row dim">Your phone is on your home Wi-Fi</div>',tabbar("Seestar"))}
