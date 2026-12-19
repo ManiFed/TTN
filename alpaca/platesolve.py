@@ -347,15 +347,16 @@ def center_on_target(
             return CenterResult(True, target_ra, target_dec, solved_ra, solved_dec,
                                 error, iterations)
 
-        # Never issue another blind correction when the previous measured
-        # correction moved farther from the target. In particular, blind
-        # solves can be poorly constrained and make the learned Jacobian
-        # point the wrong way (issue #348).
+        # Stop when the last correction (or sync) left the mount farther from
+        # the target: the mount or a solve is not behaving as measured, so
+        # another goto would be a guess (issue #348). A rise within the
+        # tolerance is goto and solve jitter, not divergence.
         if len(iterations) >= 2:
             previous_error = next(
                 (prev.error_arcmin for prev in reversed(iterations[:-1])
                  if prev.error_arcmin is not None), None)
-            if previous_error is not None and error > previous_error:
+            if (previous_error is not None
+                    and error > previous_error + tolerance_arcmin):
                 message = (
                     f"Centering stopped because the pointing error increased "
                     f"from {previous_error:.1f}′ to {error:.1f}′ after the "

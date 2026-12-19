@@ -701,7 +701,8 @@ def register(server, agent: AgentClient) -> None:
         ``slew_dec_deg`` are the exact command sent to the mount, and
         ``error_arcmin`` is arcminutes (issue #265). ``state`` is one of
         idle, running, cancelling or done, and ``phase`` says what the run is
-        doing (starting, slewing, exposing, solving).
+        doing (starting, slewing, exposing, solving). ``error`` says why a run
+        stopped, including a correction that made the pointing error worse.
         """
         return agent.get("/api/center/status")
 

@@ -4311,6 +4311,9 @@ def _center_run_body(
         )
         with _center_lock:
             _center_state["result"] = result.as_dict()
+            # Why the run gave up early, where status readers look (#348).
+            if not result.success and result.message:
+                _center_state["error"] = result.message
         if result.success:
             _confirm_centered_record()
             logger.info("Auto-centering succeeded — target centered within %.2f′",
