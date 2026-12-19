@@ -186,6 +186,15 @@ class SilenceBecomesConsentTest(_Base):
         self.assertEqual(verdict["status"], nightly.AUTO)
         self.assertEqual(verdict["decided_via"], "auto")
 
+    def test_auto_run_disabled_keeps_unanswered_plan_waiting(self):
+        nightly.get_or_create(NODE)
+        self.past_deadline()
+        node = {**NODE, "last_conditions": {"auto_run_plans": False}}
+        verdict = self.resolve(node=node)
+        self.assertFalse(verdict["observing"])
+        self.assertEqual(verdict["status"], nightly.PROPOSED)
+        self.assertIn("manually", verdict["reason"])
+
 
 class MemberDecisionTest(_Base):
 

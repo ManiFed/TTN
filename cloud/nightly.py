@@ -392,7 +392,10 @@ def resolve(node: dict, check_weather: bool = True, night: str | None = None) ->
             status = intent.get("status")
 
     # 3. Silence becomes consent once the deadline passes.
-    if status == PROPOSED and _deadline_passed(intent):
+    conditions = db.loads(node.get("last_conditions"), {}) or {}
+    auto_run_plans = conditions.get("auto_run_plans")
+    if (status == PROPOSED and _deadline_passed(intent)
+            and auto_run_plans is not False):
         db.execute(
             """UPDATE night_intents
                   SET status = %s, decided_at = %s, decided_via = 'auto'
@@ -408,9 +411,12 @@ def resolve(node: dict, check_weather: bool = True, night: str | None = None) ->
                                 if status == AUTO else
                                 "Accepted by the member."))
 
-    return _verdict(intent, observing=False,
-                    reason="Awaiting a decision; the recommendation will run "
-                           "automatically if nobody answers.")
+    if status == PROPOSED and auto_run_plans is False and _deadline_passed(intent):
+        reason = "Awaiting a decision; start the recommendation manually when ready."
+    else:
+        reason = ("Awaiting a decision; the recommendation will run "
+                  "automatically if nobody answers.")
+    return _verdict(intent, observing=False, reason=reason)
 
 
 def _deadline_passed(intent: dict) -> bool:
