@@ -2359,7 +2359,13 @@ def _invoke_astap(fits_path: str, ra_deg: float, dec_deg: float,
             logger.error("ASTAP failed (rc=%d): %s", result.returncode, detail)
             message = f"ASTAP failed (rc={result.returncode}): {detail}" if detail \
                 else f"ASTAP failed (rc={result.returncode})"
-            return AstapResult(False, message), result.returncode == 1
+            # Issue #353: ASTAP exits 2 ("Only N stars found in image") when
+            # too few stars match, which is also "ran and found nothing".
+            # Counting only exit 1 skipped the retry and the blind fallback.
+            ran_no_solution = result.returncode == 1 or (
+                result.returncode == 2 and ("no solution" in output.lower()
+                                            or "stars found" in output.lower()))
+            return AstapResult(False, message), ran_no_solution
     except FileNotFoundError:
         message = (
             f"ASTAP not found at '{astap_path}'. Download from "
