@@ -121,6 +121,24 @@ def _mount_sync_hint(solved_center: dict, offset_deg: Optional[float]) -> str:
             f"dec_deg={solved_center['solved_dec_deg']}, confirm=true{large})")
 
 
+def _solved_orientation(wcs, x: float, y: float) -> dict:
+    """Field rotation, pixel scale and parity of a solved frame at (x, y).
+
+    ``field_rotation_deg`` is the sky position angle (east of north) of the
+    direction in which the FITS row number (+y) increases. ``mirrored`` is
+    False when +x lies 90 degrees west of +y (sky as seen), True when east.
+    """
+    center, along_x, along_y = (wcs.pixel_to_world(px, py).icrs
+                                for px, py in ((x, y), (x + 1, y), (x, y + 1)))
+    pa_x = center.position_angle(along_x).deg
+    pa_y = center.position_angle(along_y).deg
+    scale = (center.separation(along_x).arcsec
+             + center.separation(along_y).arcsec) / 2.0
+    return {"field_rotation_deg": round(float(pa_y), 2) % 360.0,
+            "pixel_scale_arcsec": round(float(scale), 3),
+            "mirrored": bool((pa_x - pa_y) % 360.0 < 180.0)}
+
+
 def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
     """
     Run the full photometry pipeline on a single FITS file.
@@ -389,7 +407,8 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
             pointing_offset_deg = float(target_sky.separation(image_center).deg)
             center = image_center.icrs
             solved_center = {"solved_ra_hours": round(float(center.ra.hour), 5),
-                             "solved_dec_deg": round(float(center.dec.deg), 5)}
+                             "solved_dec_deg": round(float(center.dec.deg), 5),
+                             **_solved_orientation(wcs, w / 2.0, h / 2.0)}
         except Exception as exc:
             logger.debug("Could not compare target with solved image center: %s", exc)
     # A pointing-derived WCS only reflects the FITS header, not a
