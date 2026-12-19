@@ -44,6 +44,26 @@ def _mount(follows_utcdate: bool, offset_s: float = -8.0):
 
 
 class ClockSyncVerifiedTest(unittest.TestCase):
+    def test_stale_local_time_readback_is_rechecked_before_retry(self):
+        tel, client = _mount(follows_utcdate=True)
+        get = client._get.side_effect
+        reads = {"utcdate": 0}
+
+        def stale_once(attr, **kw):
+            if attr == "utcdate":
+                reads[attr] += 1
+                if reads[attr] == 1:
+                    return format_utc_iso(datetime.now(timezone.utc)
+                                          - timedelta(hours=6, seconds=1))
+            return get(attr, **kw)
+
+        client._get.side_effect = stale_once
+        with patch("alpaca.telescope.time.sleep"):
+            out = tel.sync_site_and_time(31.36, -99.44, 525)
+        utc_puts = [c for c in client._put.call_args_list if c.args[0] == "utcdate"]
+        self.assertEqual(len(utc_puts), 1)
+        self.assertTrue(out["clock_corrected"])
+
     def test_ignored_time_is_retried_once_and_reported(self):
         tel, client = _mount(follows_utcdate=False)
         out = tel.sync_site_and_time(31.36, -99.44, 525)

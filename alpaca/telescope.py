@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 # (its position cache is mid-refresh). That is a transient read, not a lost
 # connection (Starfront 2026-09-26, related #133): retry after a short backoff.
 _POSITION_RETRY_DELAYS_S = (0.25, 0.75)
+_UTCDate_VERIFY_DELAY_S = 0.5
 
 
 # Results of Telescope.park() (issue #203).
@@ -302,6 +303,13 @@ class Telescope:
 
         readback = self.read_site_and_time()
         offset = readback.get("clock_offset_s")
+        if ("utcdate" not in errors and isinstance(offset, (int, float))
+                and abs(offset) > CLOCK_TOLERANCE_S):
+            # Some Seestar firmware applies UTCDate asynchronously. A stale
+            # immediate read can expose its local-time cache (issue #345).
+            time.sleep(_UTCDate_VERIFY_DELAY_S)
+            readback = self.read_site_and_time()
+            offset = readback.get("clock_offset_s")
         if ("utcdate" not in errors and isinstance(offset, (int, float))
                 and abs(offset) > CLOCK_TOLERANCE_S):
             # Issue #261: the mount took the time without error and its clock
