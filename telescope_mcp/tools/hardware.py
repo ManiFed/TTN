@@ -486,10 +486,18 @@ def register(server, agent: AgentClient) -> None:
 
     @server.tool()
     def node_nudge(direction: str, arcsec: float = 60.0) -> dict:
-        """Nudge the telescope a small amount. Direction: north|south|east|west."""
+        """Nudge the telescope by 1-3600 arcsec.
+
+        Direction: north|south|east|west (or N|S|E|W). The result gives the
+        ``arcsec`` commanded and the target position.
+        """
         require_non_production("nudge the telescope")
+        # Older node agents read only "step" and single letters.
+        short = {"north": "N", "south": "S", "east": "E", "west": "W"}.get(
+            direction.strip().lower(), direction)
         return agent.post("/api/telescope/nudge",
-                          {"direction": direction, "arcsec": arcsec})
+                          {"direction": short, "arcsec": arcsec,
+                           "step": arcsec})
 
     @server.tool()
     def node_expose(
