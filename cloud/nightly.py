@@ -402,15 +402,37 @@ def resolve(node: dict, check_weather: bool = True, night: str | None = None) ->
         intent = _hydrate(_row(node["node_id"], intent["night"]))
         status = intent.get("status")
 
-    if status in OBSERVING:
-        return _verdict(intent, observing=True,
-                        reason=("Running the recommended programme."
-                                if status == AUTO else
-                                "Accepted by the member."))
+    # With automatic start off the node holds the cloud's plan until someone
+    # starts it (issue #346). The night is still planned, so there is a plan
+    # to start; only what we say about it changes.
+    held = _holds_plans(node, is_tonight)
 
-    return _verdict(intent, observing=False,
-                    reason="Awaiting a decision; the recommendation will run "
-                           "automatically if nobody answers.")
+    if status in OBSERVING:
+        if status != AUTO:
+            return _verdict(intent, observing=True,
+                            reason="Accepted by the member.")
+        return _verdict(
+            intent, observing=True, manual_start_required=held,
+            reason=("The plan is waiting for review or manual start: "
+                    "automatic start is off on this telescope."
+                    if held else "Running the recommended programme."))
+
+    return _verdict(
+        intent, observing=False, manual_start_required=held,
+        reason=("Awaiting a decision. Automatic start is off on this "
+                "telescope, so the plan waits for review or manual start."
+                if held else
+                "Awaiting a decision; the recommendation will run "
+                "automatically if nobody answers."))
+
+
+def _holds_plans(node: dict, is_tonight: bool) -> bool:
+    """Whether the node's last heartbeat says a plan will sit until started."""
+    conditions = db.loads(node.get("last_conditions"), {}) or {}
+    if conditions.get("auto_run_plans") is not False:
+        return False
+    # Already started by hand: it really is running.
+    return not (is_tonight and conditions.get("schedule_running"))
 
 
 def _deadline_passed(intent: dict) -> bool:
@@ -426,13 +448,15 @@ def _deadline_passed(intent: dict) -> bool:
     return _now() >= deadline
 
 
-def _verdict(intent: dict, observing: bool, reason: str) -> dict:
+def _verdict(intent: dict, observing: bool, reason: str,
+             manual_start_required: bool = False) -> dict:
     return {
         "node_id": intent.get("node_id"),
         "night": intent.get("night"),
         "status": intent.get("status"),
         "observing": observing,
         "reason": reason,
+        "manual_start_required": manual_start_required,
         "decided_via": intent.get("decided_via") or "",
         "respond_by": intent.get("respond_by"),
         "proposal": intent.get("proposal") or {},

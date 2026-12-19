@@ -186,6 +186,35 @@ class SilenceBecomesConsentTest(_Base):
         self.assertEqual(verdict["status"], nightly.AUTO)
         self.assertEqual(verdict["decided_via"], "auto")
 
+    def test_auto_run_off_says_the_plan_waits_for_a_manual_start(self):
+        """Issue #346. The night stays planned so there is a plan to start."""
+        nightly.get_or_create(NODE)
+        self.past_deadline()
+        node = {**NODE, "last_conditions": {"auto_run_plans": False}}
+        verdict = self.resolve(node=node)
+        self.assertEqual(verdict["status"], nightly.AUTO)
+        self.assertTrue(verdict["observing"])
+        self.assertTrue(verdict["manual_start_required"])
+        self.assertIn("manual start", verdict["reason"])
+        self.assertNotIn("Running", verdict["reason"])
+
+    def test_auto_run_off_does_not_promise_an_automatic_run(self):
+        nightly.get_or_create(NODE)
+        self.future_deadline()
+        node = {**NODE, "last_conditions": {"auto_run_plans": False}}
+        verdict = self.resolve(node=node)
+        self.assertTrue(verdict["manual_start_required"])
+        self.assertNotIn("automatically if", verdict["reason"])
+
+    def test_a_manually_started_schedule_reads_as_running(self):
+        nightly.get_or_create(NODE)
+        self.past_deadline()
+        node = {**NODE, "last_conditions": {"auto_run_plans": False,
+                                            "schedule_running": True}}
+        verdict = self.resolve(node=node)
+        self.assertFalse(verdict["manual_start_required"])
+        self.assertEqual(verdict["reason"], "Running the recommended programme.")
+
 
 class MemberDecisionTest(_Base):
 
