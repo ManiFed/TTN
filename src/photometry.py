@@ -109,6 +109,18 @@ def _rejection(stage: str, reason_code: str, message: str,
     }
 
 
+def _mount_sync_hint(solved_center: dict, offset_deg: Optional[float]) -> str:
+    """How to recover pointing from a solved frame (issue #339)."""
+    if not solved_center:
+        return ""
+    # Above 15 degrees /api/telescope/sync needs the explicit override.
+    large = ", allow_large_offset=true" if (offset_deg or 0) > 15.0 else ""
+    return (f". If the target coordinates are right and the mount has not moved "
+            f"since this frame, correct it with node_mount_sync("
+            f"ra_hours={solved_center['solved_ra_hours']}, "
+            f"dec_deg={solved_center['solved_dec_deg']}, confirm=true{large})")
+
+
 def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
     """
     Run the full photometry pipeline on a single FITS file.
@@ -370,10 +382,14 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
     margin = 20  # pixels — target must be this far from edges for reliable photometry
     target_on_frame = (margin <= tx < w - margin and margin <= ty < h - margin)
     pointing_offset_deg = None
+    solved_center = {}
     if not target_on_frame:
         try:
             image_center = wcs.pixel_to_world(w / 2.0, h / 2.0)
             pointing_offset_deg = float(target_sky.separation(image_center).deg)
+            center = image_center.icrs
+            solved_center = {"solved_ra_hours": round(float(center.ra.hour), 5),
+                             "solved_dec_deg": round(float(center.dec.deg), 5)}
         except Exception as exc:
             logger.debug("Could not compare target with solved image center: %s", exc)
     # A pointing-derived WCS only reflects the FITS header, not a
@@ -381,6 +397,10 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
     pointing_model_off = (wcs_source in {"solved_astrometry", "solved_astap"}
                           and pointing_offset_deg is not None
                           and pointing_offset_deg >= 1.0)
+    if not pointing_model_off:
+        # A header-derived centre was never measured: don't offer it for a sync.
+        solved_center = {}
+    recovery = _mount_sync_hint(solved_center, pointing_offset_deg)
     if not target_on_frame:
         if pointing_model_off:
             logger.error(
@@ -397,14 +417,14 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
             reason_code = "pointing_model_off" if pointing_model_off else "target_off_frame"
             message = (
                 f"Pointing model off: solved frame center is {pointing_offset_deg:.2f}° "
-                "from the requested target; verify target coordinates and mount pointing model"
+                f"from the requested target; verify target coordinates and mount pointing model{recovery}"
                 if pointing_model_off else "target outside frame or within edge margin"
             )
             return None, _rejection("field", reason_code, message,
                                     fits_path, target_name,
                                     x_px=round(tx, 1), y_px=round(ty, 1),
                                     width=w, height=h, margin=margin,
-                                    wcs_source=wcs_source,
+                                    wcs_source=wcs_source, **solved_center,
                                     pointing_offset_deg=(round(pointing_offset_deg, 3)
                                                          if pointing_offset_deg is not None else None))
 
@@ -468,7 +488,7 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
         reason_code = "pointing_model_off" if pointing_model_off else "target_off_frame"
         message = (
             f"Pointing model off: solved frame center is {pointing_offset_deg:.2f}° "
-            "from the requested target; verify target coordinates and mount pointing model"
+            f"from the requested target; verify target coordinates and mount pointing model{recovery}"
             if pointing_model_off else
             "target outside frame or within edge margin "
             "(VSP/comps queried via target override before abort)"
@@ -480,7 +500,7 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
             width=w, height=h, margin=margin,
             pointing_offset_deg=(round(pointing_offset_deg, 3)
                                  if pointing_offset_deg is not None else None),
-            wcs_source=wcs_source,
+            wcs_source=wcs_source, **solved_center,
             n_comp_candidates=len(comp_stars),
             vsp_id=vsp_id,
             override_auid=override_auid or None,
