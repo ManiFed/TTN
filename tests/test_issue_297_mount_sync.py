@@ -241,6 +241,16 @@ class MountSyncRouteTest(unittest.TestCase):
         self.assertTrue(r.get_json()["driver_refused"])
         self.assertNotIn("secret", r.get_data(as_text=True))
 
+    def test_large_offset_needs_the_override(self):
+        far_dec = SOLVED_DEC - 50.0
+        r = self._post(ra=SOLVED_RA_H, dec=far_dec)
+        self.assertEqual(r.status_code, 422)
+        self.tel.sync_to_coordinates.assert_not_called()
+        r = self._post(ra=SOLVED_RA_H, dec=far_dec, allow_large_offset=True)
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertTrue(r.get_json()["large_offset"])
+        self.tel.sync_to_coordinates.assert_called_once_with(SOLVED_RA_H, far_dec)
+
     def test_separation_helper(self):
         self.assertAlmostEqual(dash._sky_separation_deg(0, 0, 6, 0), 90.0, places=6)
         self.assertAlmostEqual(dash._sky_separation_deg(3, 10, 3, 10), 0.0, places=6)
@@ -266,6 +276,14 @@ class MountSyncMcpToolTest(unittest.TestCase):
         path, body = self.agent.post.call_args.args[:2]
         self.assertEqual(path, "/api/telescope/sync")
         self.assertEqual(body, {"ra": SOLVED_RA_H, "dec": SOLVED_DEC, "confirm": True})
+
+    def test_large_offset_override_reaches_the_node(self):
+        with patch.dict("os.environ", {"TELESCOPE_MCP_ENV": "sim"}, clear=True):
+            ok, text = call(self.server, "node_mount_sync",
+                            {"ra_hours": SOLVED_RA_H, "dec_deg": SOLVED_DEC,
+                             "confirm": True, "allow_large_offset": True})
+        self.assertTrue(ok, text)
+        self.assertIs(self.agent.post.call_args.args[1]["allow_large_offset"], True)
 
     def test_requires_confirm(self):
         with patch.dict("os.environ", {"TELESCOPE_MCP_ENV": "sim"}, clear=True):

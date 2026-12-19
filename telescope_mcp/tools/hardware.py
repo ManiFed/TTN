@@ -451,7 +451,8 @@ def register(server, agent: AgentClient) -> None:
 
     @server.tool()
     def node_mount_sync(ra_hours: float, dec_deg: float,
-                        confirm: bool = False) -> dict:
+                        confirm: bool = False,
+                        allow_large_offset: bool = False) -> dict:
         """Sync the mount to a solved sky position (Alpaca SyncToCoordinates).
 
         Use when a plate solve shows the mount's reported RA/Dec is off from
@@ -468,6 +469,11 @@ def register(server, agent: AgentClient) -> None:
         position is below the horizon, and when the requested position is more
         than 15 degrees from the mount's current readback (a wrong solve or the
         wrong RA unit). Returns the mount position before and after.
+
+        allow_large_offset=true lifts the 15 degree limit (issue #339). Use it
+        only when a plate solve of a frame taken at the mount's current
+        position shows the field that far from the readback, such as a
+        pointing_model_off rejection, which reports the solved coordinates.
         """
         require_non_production("sync the telescope mount")
         require_confirmation(confirm, "sync the telescope mount to new coordinates")
@@ -480,9 +486,10 @@ def register(server, agent: AgentClient) -> None:
                 "plate solve in degrees, divide by 15.")
         if not (-90.0 <= dec_deg <= 90.0):
             raise GuardError("dec_deg must be in degrees, -90 to 90")
-        return agent.post("/api/telescope/sync",
-                          {"ra": float(ra_hours), "dec": float(dec_deg),
-                           "confirm": True}, timeout=60.0)
+        body = {"ra": float(ra_hours), "dec": float(dec_deg), "confirm": True}
+        if allow_large_offset:
+            body["allow_large_offset"] = True
+        return agent.post("/api/telescope/sync", body, timeout=60.0)
 
     @server.tool()
     def node_nudge(direction: str, arcsec: float = 60.0) -> dict:
