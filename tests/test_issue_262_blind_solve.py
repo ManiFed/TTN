@@ -139,3 +139,50 @@ def test_timeout_is_not_given_a_guessed_cause(monkeypatch):
     monkeypatch.setattr(phot.subprocess, "run", timeout)
     result = phot._run_astap_on("missing.fits", 10, 20, "astap", 10, fov_deg=0.72)
     assert "timed out" in result.message and "Likely cause" not in result.message
+
+
+def _fake_astap_rc2(monkeypatch, codes, stars, solved_at=None):
+    """Like _fake_astap, but exit 2 carries ASTAP's 'Only N stars' verdict."""
+    calls = _fake_astap(monkeypatch, codes, stars, solved_at)
+    inner = phot.subprocess.run
+
+    def run(cmd, **kwargs):
+        res = inner(cmd, **kwargs)
+        if res.returncode == 2:
+            res.stdout = "Only 3 stars found in image.\nAbort No solution found!"
+        return res
+
+    monkeypatch.setattr(phot.subprocess, "run", run)
+    return calls
+
+
+def test_exit_2_on_the_retry_still_gets_the_blind_solve(tmp_path, monkeypatch):
+    """Starfront 2026-12-18: hinted rc=1, retry rc=2, blind -r 180 skipped (#353)."""
+    frame = _frame(tmp_path)
+    calls = _fake_astap_rc2(monkeypatch, [1, 2, 0], stars=452, solved_at=(34.367, 44.305))
+    result = phot._run_astap_on(frame, 31.62, 44.211, "astap", 10, fov_deg=0.72)
+    assert result.ok
+    assert [c[c.index("-r") + 1] for c in calls] == ["10", "10", "180"]
+    assert "without the pointing hint" in result.message
+
+
+def test_exit_2_on_the_first_try_still_retries_and_blind_solves(tmp_path, monkeypatch):
+    frame = _frame(tmp_path)
+    calls = _fake_astap_rc2(monkeypatch, [2, 2, 0], stars=488, solved_at=(34.367, 44.305))
+    result = phot._run_astap_on(frame, 31.62, 44.211, "astap", 10, fov_deg=0.72)
+    assert result.ok
+    assert [c[c.index("-r") + 1] for c in calls] == ["10", "10", "180"]
+
+
+def test_other_exit_2_errors_do_not_trigger_more_solves(monkeypatch):
+    calls = _fake_astap(monkeypatch, [2], stars=400)
+    inner = phot.subprocess.run
+
+    def run(cmd, **kwargs):
+        res = inner(cmd, **kwargs)
+        res.stdout = "Error: cannot open file"
+        return res
+
+    monkeypatch.setattr(phot.subprocess, "run", run)
+    result = phot._run_astap_on("missing.fits", 10, 20, "astap", 10, fov_deg=0.72)
+    assert not result.ok and len(calls) == 1
