@@ -6677,10 +6677,15 @@ def _read_arm_state():
             if tel is None or _state["telescope"]["arm_busy"]:
                 return _state["telescope"]["arm_state"]
         try:
-            return tel.arm_position()
+            value = tel.arm_position()
         except Exception as exc:  # noqa: BLE001 - unknown, never a stale value
             logger.debug("Could not read the arm position: %s", exc)
             return None
+        # arm_state is 1 closed, 2 moving, 3 open (or None when unknown).
+        # Anything else cannot be serialised into /api/status.
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        return value
     try:
         state, error = cover.cover_state(), None
     except Exception as exc:

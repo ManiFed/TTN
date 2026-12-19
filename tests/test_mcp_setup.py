@@ -179,7 +179,7 @@ class FlowTest(_Fixture):
         ok, text, _ = call(self.server, "connect_my_telescope",
                            {"telescope_display_name": "Starfront"})
         self.assertTrue(ok, text)
-        self.assertIn('"connected": true', text.lower())
+        self.assertRegex(text.lower(), r'"connected":\s*true')
         self.assertIn("Starfront", text)
 
     def test_the_discovered_host_reaches_api_connect(self):
@@ -268,7 +268,7 @@ class FlowTest(_Fixture):
         self.status = {"telescope": {"connected": False}}
         with patch("telescope_mcp.tools.setup.time.sleep"):
             _, text, _ = call(self.server, "connect_my_telescope", {})
-        self.assertIn('"connected": false', text.lower())
+        self.assertRegex(text.lower(), r'"connected":\s*false')
         self.assertIn("node_logs", text)
 
 
@@ -402,7 +402,7 @@ class ImagingProgramTest(unittest.TestCase):
         with patch.dict("os.environ", {"TELESCOPE_MCP_ENV": "sim"}, clear=True):
             ok, text, _ = call(self.server, "run_imaging_program", self.args)
         self.assertIn("horizon mask", text)
-        self.assertIn('"started": false', text.lower())
+        self.assertRegex(text.lower(), r'"started":\s*false')
 
     def test_a_failed_centring_does_not_abandon_the_imaging(self):
         """An uncentred frame is still a frame."""
@@ -415,7 +415,7 @@ class ImagingProgramTest(unittest.TestCase):
             ok, text, _ = call(self.server, "run_imaging_program", self.args)
         self.assertTrue(ok, text)
         self.assertIn("plate solve failed", text)
-        self.assertIn('"started": true', text.lower())
+        self.assertRegex(text.lower(), r'"started":\s*true')
 
     def test_targets_are_ranked_by_the_node_not_filtered_here(self):
         """Selection moved server-side so the browse list and the automatic
