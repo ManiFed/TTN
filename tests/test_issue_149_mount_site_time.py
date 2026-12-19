@@ -130,8 +130,15 @@ class ClockOffsetTest(unittest.TestCase):
 
 class SyncPayloadTest(unittest.TestCase):
     def test_put_payloads(self):
-        # A device whose clock is right after the sync (no retry, #261).
-        tel, client = _telescope_with_mock_client({"utcdate": format_utc_iso()})
+        # A wrong clock that takes the write, so there is one write and no retry.
+        tel, client = _telescope_with_mock_client()
+        read = client._get.side_effect
+
+        def _get(attr, **kw):
+            written = any(c.args[0] == "utcdate" for c in client._put.call_args_list)
+            return format_utc_iso() if attr == "utcdate" and written else read(attr, **kw)
+
+        client._get.side_effect = _get
         now = datetime(2026, 11, 13, 3, 4, 5, 678000, tzinfo=timezone.utc)
         out = tel.sync_site_and_time(31.3614, -99.4431, 525, now=now)
         calls = [(c.args[0], c.kwargs) for c in client._put.call_args_list]

@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 # (its position cache is mid-refresh). That is a transient read, not a lost
 # connection (Starfront 2026-09-26, related #133): retry after a short backoff.
 _POSITION_RETRY_DELAYS_S = (0.25, 0.75)
+_UTCDate_VERIFY_DELAY_S = 0.5
 
 
 # Results of Telescope.park() (issue #203).
@@ -121,6 +122,10 @@ def clock_offset_seconds(device_utc: Any, node_now: Optional[datetime] = None) -
 #: Mount clock error, in seconds, still counted as correct after a sync.
 #: Two ALPACA round trips sit between the node's clock and the device's.
 CLOCK_TOLERANCE_S = 2.0
+
+
+def _clock_is_off(offset: Any) -> bool:
+    return isinstance(offset, (int, float)) and abs(offset) > CLOCK_TOLERANCE_S
 
 
 # Seestar arm position by reported altitude, in degrees.
@@ -251,6 +256,16 @@ class Telescope:
         out["clock_offset_s"] = clock_offset_seconds(out["utcdate"], node_now)
         return out
 
+    def _settled_mount_clock(self) -> dict:
+        """The mount clock, read a second time if the first read looks wrong."""
+        clock = self._read_mount_clock()
+        if _clock_is_off(clock["clock_offset_s"]):
+            # Some Seestar firmware applies UTCDate asynchronously. A stale
+            # immediate read can expose its local-time cache (issue #345).
+            time.sleep(_UTCDate_VERIFY_DELAY_S)
+            clock = self._read_mount_clock()
+        return clock
+
     def sync_site_and_time(self, lat: float, lon: float,
                            elev_m: Optional[float] = None,
                            now: Optional[datetime] = None, *,
@@ -258,6 +273,7 @@ class Telescope:
         """Push site latitude/longitude/elevation and UTC time to the mount.
 
         ``lon`` is east-positive (ASCOM convention; Texas is negative).
+        The time is only written if the mount's clock is off or unreadable.
         Every PUT is fail-soft: a refusal is logged and recorded under
         ``errors`` but never raised, so a driver that does not implement a
         setter cannot block connect/slew/tracking. ``siteelevation`` refusals
@@ -293,18 +309,33 @@ class Telescope:
         if elev_m is not None:
             _put("siteelevation", "SiteElevation", float(elev_m), optional=True)
         # Time last, so it is as fresh as possible when the mount applies it.
-        _put("utcdate", "UTCDate", format_utc_iso(now))
+        # Issue #338: the Seestar's UTCDate setter can knock a good clock ~12 h
+        # off, so only write the time if the clock is wrong or unreadable.
+        before = self._settled_mount_clock()["clock_offset_s"]
+        if before is None or _clock_is_off(before):
+            _put("utcdate", "UTCDate", format_utc_iso(now))
 
-        readback = self.read_site_and_time()
+        def _read_back() -> dict:
+            readback = self.read_site_and_time()
+            if "utcdate" not in errors and _clock_is_off(readback["clock_offset_s"]):
+                time.sleep(_UTCDate_VERIFY_DELAY_S)  # issue #345, as above
+                readback = self.read_site_and_time()
+            return readback
+
+        readback = _read_back()
         offset = readback.get("clock_offset_s")
-        if ("utcdate" not in errors and isinstance(offset, (int, float))
-                and abs(offset) > CLOCK_TOLERANCE_S):
+        if "utcdate" not in errors and _clock_is_off(offset):
             # Issue #261: the mount took the time without error and its clock
             # did not move. Try once more with a fresh time before saying so.
-            logger.warning("Mount clock still %+.3f s off after UTCDate sync; "
-                           "retrying once", offset)
+            # If no time was sent yet, the clock went wrong during this sync.
+            if "utcdate" in sent:
+                logger.warning("Mount clock still %+.3f s off after UTCDate "
+                               "sync; retrying once", offset)
+            else:
+                logger.warning("Mount clock %+.3f s off after site sync; "
+                               "writing UTCDate", offset)
             _put("utcdate", "UTCDate", format_utc_iso())
-            readback = self.read_site_and_time()
+            readback = _read_back()
             offset = readback.get("clock_offset_s")
         native = getattr(self, "_native", None)
         # Issue #261: a Seestar can accept UTCDate without moving its clock.
@@ -321,7 +352,7 @@ class Telescope:
                     "The Seestar's clock is still off and the native time update "
                     "failed. Check the node log or set the time from the Seestar app.")
             else:
-                clock = self._read_mount_clock()
+                clock = self._settled_mount_clock()
                 readback["errors"].pop("utcdate", None)
                 readback["errors"].update(clock.pop("errors"))
                 readback.update(clock)
