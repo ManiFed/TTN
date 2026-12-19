@@ -9,6 +9,7 @@ runner, stopped the running SS Cyg stack and slewed to TOI-4137 b, with
 
 from __future__ import annotations
 
+import queue
 import threading
 import time
 import unittest
@@ -409,6 +410,15 @@ class InterruptGenerationTest(_Base):
 
 
 class InterruptGatesTest(_Base):
+    def setUp(self):
+        super().setUp()
+        # A test that launches the whole app leaves its dispatcher thread
+        # running, and that thread takes items off the shared queue before
+        # these tests can look at it. Give them a queue nothing else reads.
+        own_queue = patch.object(dash, "_interrupt_queue", queue.Queue())
+        own_queue.start()
+        self.addCleanup(own_queue.stop)
+
     def test_auto_run_off_drops_interrupts(self):
         with patch.object(dash, "_load_config",
                           return_value={"cloud": {"auto_run_plans": False}}):
