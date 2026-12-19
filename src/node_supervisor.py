@@ -294,6 +294,16 @@ class NodeSupervisor:
                 found,
                 key=lambda e: 0 if want_serial and str(
                     e.get("serial") or "").strip().lower() == want_serial else 1)
+            # Offer the verified telescopes to the setup assistant: the saved
+            # address just failed, so the member may need to pick the scope on
+            # its new address if automatic reconnection does not take over.
+            self.found = [
+                e for e in found
+                if str(e.get("address") or "") and e.get("port")
+                and (is_verified_seestar(str(e.get("device_name") or ""))
+                     or (want_serial and str(e.get("serial") or "").strip().lower()
+                         == want_serial))
+            ]
             # A blank serial proves nothing about *which* Seestar answered
             # (the name is shared by every unit), so only fall back to it when
             # it is unambiguous: exactly one verified blank-serial candidate.
@@ -381,6 +391,7 @@ class NodeSupervisor:
                     break
 
         if ok:
+            self.found = []
             # Backoff resets only once a later tick sees the telescope healthy,
             # so a half-successful reconnect cannot loop every 30 s.
             telemetry.event("device_reconnected", severity="info",

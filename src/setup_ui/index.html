@@ -354,8 +354,8 @@ h1:focus-visible{outline:none}
   function paint(s){
     var t=s.telescope;
     if(t.connected) status($('scope'),'ok','Connected to '+(t.name||'your telescope')+'.');
+    else if(t.found.length) status($('scope'),'','Found your telescope. Choose it below.');
     else if(t.error) status($('scope'),'bad',t.error);
-    else if(t.found.length) status($('scope'),'','Found one. Choose your telescope below.');
     else status($('scope'),'','Looking for your telescope… this can take a minute.');
     if(!retry(t)) picks(t.connected?[]:t.found);
     $('scopeNext').disabled=!t.connected;

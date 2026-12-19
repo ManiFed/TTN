@@ -41,7 +41,7 @@ from alpaca.client import AlpacaError, NOT_IMPLEMENTED
 from alpaca.discovery import discover_servers
 import src.science_preload  # noqa: F401  (must precede any thread; #238)
 from alpaca.safety_manager import SafetyManager, is_twilight_stop_reason
-from alpaca.telescope import Telescope, PARK_PARKED
+from alpaca.telescope import Telescope, PARK_PARKED, CLOCK_TOLERANCE_S
 from alpaca.camera import Camera, ExposureCancelled
 from alpaca.focuser import Focuser
 from alpaca.filterwheel import FilterWheel
@@ -5078,6 +5078,8 @@ def _public_site_time(raw: Any) -> Optional[dict]:
             out["clock_sync_method"] = "seestar_native"
         if isinstance(raw.get("warning"), str):
             out["warning"] = raw["warning"]
+        if raw.get("skipped"):
+            out["skipped"] = str(raw["skipped"])
     for key in ("reason", "synced_at"):
         if isinstance(raw.get(key), str):
             out[key] = raw[key]
@@ -5102,6 +5104,43 @@ def _sync_mount_site_time(reason: str) -> Optional[dict]:
         logger.warning("Mount site/time sync (%s) skipped: observer lat/lon not "
                        "configured", reason)
         return None
+    if reason != "manual":
+        # Issue #338: do not rewrite a clock/site that is already correct. The
+        # Seestar's ALPACA UTCDate setter can knock its clock ~12 h off; every
+        # tracking/slew/connect sync used to repeat that write and break a
+        # healthy clock until a native sync repaired it. Read first; only push
+        # when the device is wrong or cannot be read.
+        try:
+            with _device_lock:
+                current = tel.read_site_and_time()
+        except Exception as exc:  # noqa: BLE001 - unknown means sync
+            logger.debug("Mount site/time pre-check (%s) failed: %s", reason, exc)
+            current = None
+        if isinstance(current, dict):
+            offset = current.get("clock_offset_s")
+            site_lat = current.get("sitelatitude")
+            site_lon = current.get("sitelongitude")
+            clock_ok = (isinstance(offset, (int, float))
+                        and abs(offset) <= CLOCK_TOLERANCE_S)
+            site_ok = (isinstance(site_lat, (int, float))
+                       and isinstance(site_lon, (int, float))
+                       and abs(float(site_lat) - lat) <= 0.01
+                       and abs(float(site_lon) - lon) <= 0.01)
+            if clock_ok and site_ok:
+                result = dict(current)
+                result["sent"] = {}
+                result["put_errors"] = {}
+                result["ok"] = True
+                result["clock_corrected"] = True
+                result["skipped"] = "already_correct"
+                result["reason"] = reason
+                result["synced_at"] = datetime.now(timezone.utc).isoformat()
+                result = _public_site_time(result)
+                with _state_lock:
+                    _state["telescope"]["site_time"] = copy.deepcopy(result)
+                logger.info("Mount site/time sync (%s) skipped: clock %+.3f s "
+                            "and site already correct", reason, float(offset))
+                return result
     try:
         with _device_lock:
             if reason == "manual":
@@ -6599,11 +6638,10 @@ def _friendly_conn_error(device: str, host: str, port: int, exc: Exception) -> s
     )
     if unreachable:
         return (
-            f"Can't reach the {device} at {host}:{port} right now. The Seestar may be "
-            f"powered off or asleep, or this computer's network may have dropped for a "
-            f"moment. The node keeps retrying on its own, and you can retry now with "
-            f"\"Try again\". If it keeps failing, its address may have changed after it "
-            f"rejoined the network (a router's device list shows the current one)."
+            f"Can't reach the {device} right now. Make sure your telescope is turned "
+            f"on and joined to the same Wi-Fi as this computer, then press \"Try "
+            f"again\". This app keeps retrying on its own too. If the Wi-Fi changed, "
+            f"it will look for the telescope again by itself."
         )
     logger.error("Connect failed for %s at %s:%d: %s", device, host, port, exc)
     return f"Can't reach the {device} at {host}:{port}. See the node log for details."
@@ -7650,7 +7688,9 @@ def api_telescope_sync():
     Refused while a science capture runs, after a stand-down, while the
     mount slews, when the system is unsafe or the position is below the
     horizon, and when the correction exceeds MAX_MOUNT_SYNC_OFFSET_DEG
-    (issue #297).
+    (issue #297). Pass allow_large_offset=true with confirm=true to permit a
+    larger correction after a blind solve shows the field tens of degrees
+    from the mount readout (issue #339).
     """
     import math
     if _tel is None:
@@ -7752,7 +7792,9 @@ def api_telescope_sync():
                                              "position, so the sync offset "
                                              "can't be checked"}), 502
                 offset = _sky_separation_deg(before_ra, before_dec, ra, dec)
-                if offset > MAX_MOUNT_SYNC_OFFSET_DEG:
+                allow_large = (data.get("allow_large_offset") is True
+                               or str(data.get("allow_large_offset")).lower() == "true")
+                if offset > MAX_MOUNT_SYNC_OFFSET_DEG and not allow_large:
                     msg = (f"Mount sync rejected — requested position is "
                            f"{offset:.1f}° from the mount's reported position "
                            f"(limit {MAX_MOUNT_SYNC_OFFSET_DEG:.0f}°). Check "
@@ -7801,6 +7843,7 @@ def api_telescope_sync():
         "synced_ra_hours": ra,
         "synced_dec_deg": dec,
         "offset_deg": round(offset, 3),
+        "large_offset": bool(offset > MAX_MOUNT_SYNC_OFFSET_DEG),
         "mount_before": {"ra_hours": before_ra, "dec_deg": before_dec},
         "mount_after": {"ra_hours": after_ra, "dec_deg": after_dec},
     })
@@ -8842,6 +8885,7 @@ def api_photometry():
             "enabled":     _state["photometry"]["enabled"],
             "running":     _state["photometry"]["running"],
             "last_result": _state["photometry"]["last_result"],
+            "last_rejection": _state["photometry"].get("last_rejection"),
             "last_export": _state["photometry"]["last_export"],
             "history":     list(_state["photometry"]["history"]),
             "queued":      _state["photometry"].get("queued", 0),
