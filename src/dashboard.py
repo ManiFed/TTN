@@ -6634,8 +6634,15 @@ def _read_arm_state():
     """Current arm_state for status, recording any read failure."""
     cover = _cover
     if cover is None:
+        tel = _seestar_arm
         with _state_lock:
-            return _state["telescope"]["arm_state"]
+            if tel is None or _state["telescope"]["arm_busy"]:
+                return _state["telescope"]["arm_state"]
+        try:
+            return tel.arm_position()
+        except Exception as exc:  # noqa: BLE001 - unknown, never a stale value
+            logger.debug("Could not read the arm position: %s", exc)
+            return None
     try:
         state, error = cover.cover_state(), None
     except Exception as exc:
@@ -7423,7 +7430,46 @@ def api_park():
     return jsonify(reply)
 
 
-_ARM_REPLY_WAIT_S = 5
+# Below the MCP tool's 60 s timeout, so a failed move is reported to the caller.
+_ARM_REPLY_WAIT_S = 45
+# How long the arm gets to reach the commanded position.
+_ARM_MOVE_WAIT_S = 30.0
+
+
+def _wait_for_arm(tel, target: int) -> bool:
+    """True once the telescope itself reports the arm at *target*."""
+    deadline = time.monotonic() + _ARM_MOVE_WAIT_S
+    while True:
+        if tel.arm_position() == target:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(1.0)
+
+
+def _goto_open_arm(tel) -> None:
+    """Move a closed arm open with a goto, under the same gates as a slew.
+
+    Caller holds ``_device_lock``. Raises with the reason when refused.
+    """
+    if _safety_mgr is not None and not _safety_mgr.is_safe():
+        reason = _safety_mgr.status().get("reason") or "unknown"
+        raise RuntimeError(f"the system is in an unsafe state ({reason})")
+    if _stand_down_latched():
+        raise RuntimeError(f"stood down ({_stand_down_latch_detail()})")
+    lat, lon = _observer_lat_lon_from_disk()
+    if lat == 0.0 and lon == 0.0:
+        raise RuntimeError("opening the arm needs a goto, and the observer "
+                           "location is not set")
+    # 60 degrees up, due south in the north and due north in the south.
+    az = 180.0 if lat >= 0 else 0.0
+    if _safety_mgr is not None and not _safety_mgr.is_pointing_safe(60.0, az):
+        raise RuntimeError("the horizon mask blocks the goto that opens the arm")
+    _check_mount_idle_for_slew()
+    _sync_mount_site_time("slew")
+    _mark_pending_goto("arm_open")
+    tel.begin_arm_open_goto(lat)
+    _mark_slew_started()
 
 
 def _command_arm_telescope(action: str, tel):
@@ -7434,12 +7480,25 @@ def _command_arm_telescope(action: str, tel):
         try:
             with _device_lock:
                 if action == "open":
+                    # A Seestar can accept Unpark and leave the arm closed.
                     tel.unpark()
-                    outcome["arm_state"] = 3
+                    opened = _wait_for_arm(tel, 3)
+                    if not opened:
+                        _goto_open_arm(tel)
+                        opened = _wait_for_arm(tel, 3)
+                    if opened:
+                        outcome["arm_state"] = 3
+                    else:
+                        outcome["error"] = (
+                            "the telescope accepted the command but the arm "
+                            "did not open. Open it from the Seestar app.")
                 else:
                     result = tel.park()
-                    if result == PARK_PARKED:
+                    if result == PARK_PARKED and _wait_for_arm(tel, 1):
                         outcome["arm_state"] = 1
+                    elif result == PARK_PARKED:
+                        outcome["error"] = ("the telescope accepted Park but "
+                                            "the arm did not close")
                     else:
                         outcome["error"] = (
                             getattr(tel, "last_park_detail", None)

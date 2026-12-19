@@ -123,6 +123,12 @@ def clock_offset_seconds(device_utc: Any, node_now: Optional[datetime] = None) -
 CLOCK_TOLERANCE_S = 2.0
 
 
+# Seestar arm position by reported altitude, in degrees.
+ARM_CLOSED_MAX_ALT_DEG = -80.0
+ARM_OPEN_MIN_ALT_DEG = -10.0
+
+
+
 class Telescope:
     def __init__(self, host: str, port: int, device_number: int = 0, api_version: int = 1):
         self._c = AlpacaClient(host, port, "telescope", device_number, api_version)
@@ -167,6 +173,34 @@ class Telescope:
         if getattr(self, "_native_parked", False):
             return True
         return bool(self._c._get("atpark"))
+
+    def altitude(self) -> float:
+        return float(self._c._get("altitude"))
+
+    def arm_position(self) -> Optional[int]:
+        """Where a Seestar's arm is: 1 closed, 3 open, None if unclear.
+
+        A folded Seestar reports pointing straight down (about -90 degrees).
+        ``atpark`` stays false for an arm that is closed, so it cannot be used.
+        """
+        altitude = self.altitude()
+        if altitude <= ARM_CLOSED_MAX_ALT_DEG:
+            return 1
+        if altitude >= ARM_OPEN_MIN_ALT_DEG:
+            return 3
+        return None
+
+    def begin_arm_open_goto(self, latitude: float) -> None:
+        """Open a closed Seestar arm with a goto, which ``unpark`` does not do.
+
+        The target is on the meridian, 60 degrees up, toward the equator.
+        Alt-az slews are not implemented by the driver, so it is given as
+        RA/Dec. Tracking cannot be enabled first: the mount refuses it while
+        the arm points below the horizon.
+        """
+        ra = float(self._c._get("siderealtime")) % 24.0
+        dec = latitude - 30.0 if latitude >= 0 else latitude + 30.0
+        self.begin_slew(ra, dec)
 
     def is_tracking(self) -> bool:
         return bool(self._c._get("tracking"))
