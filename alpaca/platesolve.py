@@ -125,6 +125,7 @@ class CenterResult:
     final_dec: Optional[float]  # deg
     error_arcmin: Optional[float]
     iterations: list = field(default_factory=list)  # list[CenterIteration]
+    message: Optional[str] = None
 
     def as_dict(self) -> dict:
         def _r(v, n=5):
@@ -141,6 +142,7 @@ class CenterResult:
             "final_dec_deg": _r(self.final_dec),
             "final_ra_hours": _r(None if self.final_ra is None else self.final_ra / 15.0),
             "error_arcmin": _r(self.error_arcmin, 3),
+            "message": self.message,
             "iterations": [
                 {
                     "iteration": it.iteration,
@@ -344,6 +346,24 @@ def center_on_target(
                         error, tolerance_arcmin, i)
             return CenterResult(True, target_ra, target_dec, solved_ra, solved_dec,
                                 error, iterations)
+
+        # Never issue another blind correction when the previous measured
+        # correction moved farther from the target. In particular, blind
+        # solves can be poorly constrained and make the learned Jacobian
+        # point the wrong way (issue #348).
+        if len(iterations) >= 2:
+            previous_error = next(
+                (prev.error_arcmin for prev in reversed(iterations[:-1])
+                 if prev.error_arcmin is not None), None)
+            if previous_error is not None and error > previous_error:
+                message = (
+                    f"Centering stopped because the pointing error increased "
+                    f"from {previous_error:.1f}′ to {error:.1f}′ after the "
+                    "last correction."
+                )
+                logger.warning(message)
+                return CenterResult(False, target_ra, target_dec, solved_ra,
+                                    solved_dec, error, iterations, message)
 
         # A miss this large means the mount's idea of the sky is wrong; nudging
         # in clamped steps cannot recover it. Sync to the solved position and
