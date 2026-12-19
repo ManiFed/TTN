@@ -370,10 +370,16 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
     margin = 20  # pixels — target must be this far from edges for reliable photometry
     target_on_frame = (margin <= tx < w - margin and margin <= ty < h - margin)
     pointing_offset_deg = None
+    solved_center = None
     if not target_on_frame:
         try:
             image_center = wcs.pixel_to_world(w / 2.0, h / 2.0)
             pointing_offset_deg = float(target_sky.separation(image_center).deg)
+            if wcs_source in {"solved_astrometry", "solved_astap"}:
+                solved_center = {
+                    "ra_deg": round(float(image_center.ra.deg), 8),
+                    "dec_deg": round(float(image_center.dec.deg), 8),
+                }
         except Exception as exc:
             logger.debug("Could not compare target with solved image center: %s", exc)
     # A pointing-derived WCS only reflects the FITS header, not a
@@ -405,6 +411,9 @@ def run_pipeline_ex(fits_path: str, config: dict) -> tuple:
                                     x_px=round(tx, 1), y_px=round(ty, 1),
                                     width=w, height=h, margin=margin,
                                     wcs_source=wcs_source,
+                                    solved_center=solved_center,
+                                    wcs_header=(wcs.to_header(relax=True).tostring()
+                                                if solved_center else None),
                                     pointing_offset_deg=(round(pointing_offset_deg, 3)
                                                          if pointing_offset_deg is not None else None))
 
