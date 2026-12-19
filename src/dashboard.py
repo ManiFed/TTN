@@ -3104,9 +3104,10 @@ def _cloud_conditions() -> dict:
         out["camera_connected"] = _state["camera"].get("connected", False)
     try:
         cfg = _load_config()
-        out["auto_run_plans"] = bool(cfg.get("cloud", {}).get("auto_run_plans", False))
+        # Same default as _on_cloud_plan: a missing key means on.
+        out["auto_run_plans"] = bool(cfg.get("cloud", {}).get("auto_run_plans", True))
     except Exception:
-        out["auto_run_plans"] = False
+        pass
     if _cloud is not None:
         try:
             out["cloud_registered"] = bool(_cloud.status.get("registered"))

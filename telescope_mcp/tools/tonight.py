@@ -22,6 +22,9 @@ def _nudge(verdict: dict, when: str = "tonight") -> str:
     hours = proposal.get("research_hours")
     status = verdict.get("status")
 
+    if verdict.get("manual_start_required"):
+        return ("Automatic start is off on this telescope, so nothing runs "
+                f"{when} until someone reviews the plan and starts it.")
     if status == "weather_hold":
         return ("Nothing to do about the weather. The night is held, not lost — "
                 "if the forecast improves the run goes ahead automatically.")
