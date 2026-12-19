@@ -208,6 +208,9 @@ _state: dict[str, Any] = {
         # Star shape of the last frame checked while the mount said it was
         # tracking (issue #261): trailed stars mean it is not, whatever it says.
         "trailing":  None,
+        # Set when blind-solved frames move across the sky while the mount
+        # reports tracking and an unchanged RA/Dec (issue #347).
+        "sky_drift": None,
         # ISO-8601 UTC time of the last successful device read (issue #208);
         # /api/status adds age_s computed from it at request time.
         "updated_at": None,
@@ -1272,6 +1275,11 @@ _frame_tracking_at_capture: "collections.OrderedDict[str, Optional[bool]]" = (
     collections.OrderedDict())
 _frame_tracking_lock = threading.Lock()
 
+#: Mount state as each frame was queued, for the sky-drift check (issue #347).
+#: Same keys, size and lock as ``_frame_tracking_at_capture``.
+_frame_mount_at_capture: "collections.OrderedDict[str, dict]" = (
+    collections.OrderedDict())
+
 
 def _frame_tracking_key(fits_path: str) -> str:
     try:
@@ -1288,11 +1296,18 @@ def _record_frame_tracking(fits_path: str) -> None:
     """
     try:
         with _state_lock:
-            tracking = _state["telescope"].get("tracking")
+            tel = _state["telescope"]
+            tracking = tel.get("tracking")
+            mount = {"tracking": tracking, "slewing": tel.get("slewing"),
+                     "ra": tel.get("ra"), "dec": tel.get("dec"),
+                     "slew_gen": _slew_gen, "queued_at": time.time()}
         key = _frame_tracking_key(fits_path)
         with _frame_tracking_lock:
             if key in _frame_tracking_at_capture:
                 return
+            _frame_mount_at_capture[key] = mount
+            while len(_frame_mount_at_capture) > _FRAME_TRACKING_MAX:
+                _frame_mount_at_capture.popitem(last=False)
             _frame_tracking_at_capture[key] = (
                 None if tracking is None else bool(tracking))
             while len(_frame_tracking_at_capture) > _FRAME_TRACKING_MAX:
@@ -2819,6 +2834,134 @@ def _check_frame_trailing(fits_path: str) -> Optional[dict]:
         return None
 
 
+# Sky drift (issue #347). Two solved frames are compared only when they are
+# this far apart in time, and the mount's readout stayed within this angle.
+_DRIFT_MIN_GAP_S = 60.0
+_DRIFT_MAX_GAP_S = 1800.0
+_DRIFT_READOUT_TOLERANCE_DEG = 0.05
+# Well above pointing and periodic error. The sky turns 0.25 deg/min, so a
+# faster change is something moving the mount, not a failure to track.
+_DRIFT_MIN_MOVE_DEG = 0.5
+_DRIFT_MIN_RATE_DEG_PER_MIN = 0.05
+_DRIFT_MAX_RATE_DEG_PER_MIN = 0.5
+# A frame queued long after its exposure cannot be matched to a mount state.
+_DRIFT_MAX_QUEUE_LAG_S = 180.0
+
+_drift_reference: Optional[dict] = None
+_drift_last_event_mono: Optional[float] = None
+
+
+def _separation_deg(ra1_hours: float, dec1_deg: float,
+                    ra2_hours: float, dec2_deg: float) -> float:
+    d1, d2 = math.radians(dec1_deg), math.radians(dec2_deg)
+    dra = math.radians((ra1_hours - ra2_hours) * 15.0)
+    hav = (math.sin((d1 - d2) / 2.0) ** 2
+           + math.cos(d1) * math.cos(d2) * math.sin(dra / 2.0) ** 2)
+    return math.degrees(2.0 * math.asin(min(1.0, math.sqrt(hav))))
+
+
+def _solved_frame_sample(fits_path: str, rejection: dict) -> Optional[dict]:
+    """The solved centre, capture time and mount state of one frame, or None."""
+    ra = rejection.get("solved_ra_hours")
+    dec = rejection.get("solved_dec_deg")
+    if ra is None or dec is None:
+        return None
+    with _frame_tracking_lock:
+        mount = _frame_mount_at_capture.get(_frame_tracking_key(fits_path))
+    if (not mount or mount.get("tracking") is not True
+            or mount.get("slewing") is not False
+            or mount.get("ra") is None or mount.get("dec") is None):
+        return None
+    from astropy.io import fits as _fits
+    hdr = _fits.getheader(fits_path, ignore_missing_simple=True)
+    observed = datetime.fromisoformat(str(hdr["DATE-OBS"]).rstrip("Z"))
+    if observed.tzinfo is None:
+        observed = observed.replace(tzinfo=timezone.utc)
+    lag = mount["queued_at"] - observed.timestamp()
+    if not -5.0 <= lag <= _DRIFT_MAX_QUEUE_LAG_S:
+        return None
+    return {"file": os.path.basename(fits_path), "at": observed.timestamp(),
+            "solved_ra_hours": float(ra), "solved_dec_deg": float(dec),
+            "mount_ra_hours": float(mount["ra"]),
+            "mount_dec_deg": float(mount["dec"]),
+            "slew_gen": mount["slew_gen"]}
+
+
+def _reset_sky_drift() -> None:
+    global _drift_reference
+    _drift_reference = None
+    with _state_lock:
+        _state["telescope"]["sky_drift"] = None
+
+
+def _check_sky_drift(fits_path: str, rejection: dict) -> Optional[dict]:
+    """Issue #347: notice the sky moving under a mount that claims to track.
+
+    With tracking on, an unchanged RA/Dec readout and no slew in between, two
+    solved frames must land on the same patch of sky. Report only: the cause
+    may be inside the mount, so nothing is moved or synced. Never raises.
+    """
+    global _drift_reference, _drift_last_event_mono
+    try:
+        sample = _solved_frame_sample(fits_path, rejection)
+        if sample is None:
+            return None
+        ref = _drift_reference
+        if (ref is None or ref["slew_gen"] != sample["slew_gen"]
+                or _separation_deg(
+                    ref["mount_ra_hours"], ref["mount_dec_deg"],
+                    sample["mount_ra_hours"], sample["mount_dec_deg"])
+                > _DRIFT_READOUT_TOLERANCE_DEG):
+            _drift_reference = sample
+            return None
+        gap = sample["at"] - ref["at"]
+        if abs(gap) < _DRIFT_MIN_GAP_S:
+            return None  # keep the older frame as the longer baseline
+        _drift_reference = sample
+        if not 0 < gap <= _DRIFT_MAX_GAP_S:
+            return None
+        moved = _separation_deg(
+            ref["solved_ra_hours"], ref["solved_dec_deg"],
+            sample["solved_ra_hours"], sample["solved_dec_deg"])
+        rate = moved / (gap / 60.0)
+        if not (moved >= _DRIFT_MIN_MOVE_DEG and _DRIFT_MIN_RATE_DEG_PER_MIN
+                <= rate <= _DRIFT_MAX_RATE_DEG_PER_MIN):
+            with _state_lock:
+                _state["telescope"]["sky_drift"] = None
+            return None
+        result = {
+            "moved_deg": round(moved, 3),
+            "over_s": round(gap),
+            "rate_deg_per_min": round(rate, 3),
+            "frames": [ref["file"], sample["file"]],
+            "solved_from": [ref["solved_ra_hours"], ref["solved_dec_deg"]],
+            "solved_to": [sample["solved_ra_hours"], sample["solved_dec_deg"]],
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "message": (
+                f"The sky is moving under the telescope: solved frames moved "
+                f"{moved:.2f}° in {gap / 60.0:.1f} min ({rate:.2f}°/min) while "
+                "the mount reported tracking and an unchanged position. It is "
+                "not tracking the sky, so a slew or mount sync is unlikely to "
+                "hold. Check the telescope in the Seestar app or restart it."),
+        }
+        logger.warning("%s", result["message"])
+        with _state_lock:
+            _state["telescope"]["sky_drift"] = result
+        now = time.monotonic()
+        if (_drift_last_event_mono is None
+                or now - _drift_last_event_mono >= _TRAIL_EVENT_INTERVAL_S):
+            _drift_last_event_mono = now
+            _telemetry.event(
+                "sky_drift_while_tracking", severity="warning",
+                detail={k: result[k] for k in
+                        ("moved_deg", "over_s", "rate_deg_per_min",
+                         "solved_from", "solved_to")})
+        return result
+    except Exception as exc:  # noqa: BLE001 - diagnostics must never block photometry
+        logger.debug("Sky drift check failed for %s: %s", fits_path, exc)
+        return None
+
+
 def _run_photometry_bg(fits_path: str, target_name: str | None = None,
                        auid: str | None = None,
                        ra_deg: float | None = None,
@@ -2935,6 +3078,14 @@ def _run_photometry_bg(fits_path: str, target_name: str | None = None,
                 rejection.get("stage"), rejection.get("reason_code"),
                 rejection.get("message"),
             )
+        if rejection:
+            drift = _check_sky_drift(fits_path, rejection)
+            if drift:
+                rejection["message"] = (
+                    f"{rejection.get('message', '')} {drift['message']}".strip())
+        elif result:
+            with _state_lock:
+                _state["telescope"]["sky_drift"] = None
         # Survey sources ride the result out of the pipeline but travel to the
         # cloud on their own endpoint — pop them before the result is stored in
         # dashboard state or the measurement payload (up to ~800 entries).
@@ -6950,6 +7101,8 @@ def _do_connect(host: str, port: int, set_as_default: bool = False) -> tuple[dic
                 pass
             if _safety_mgr is not None:
                 _safety_mgr.attach_telescope(_tel)
+            # A new connection starts a new sky-drift baseline (issue #347).
+            _reset_sky_drift()
             # Issue #149: the Seestar forgets its clock/site on power-off.
             _sync_mount_site_time("connect")
         except Exception as exc:
