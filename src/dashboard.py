@@ -7380,7 +7380,9 @@ def api_unpark():
             _state["telescope"]["busy"] = True
         try:
             with _device_lock:
-                _tel.unpark()
+                tel = _tel
+                tel.unpark()
+                _publish_park_state(tel)
             logger.info("Unpark complete — mount ready")
         except Exception as exc:
             logger.error("Unpark failed: %s", exc)
@@ -7398,6 +7400,16 @@ def api_unpark():
 # Seestar park, which folds the arm in ~10-30 s), up to the cap.
 _PARK_REPLY_WAIT_S = 5
 _PARK_REPLY_WAIT_MAX_S = 110
+
+
+def _publish_park_state(tel) -> None:
+    """Give the safety status the mount's parked state after moving it."""
+    if _safety_mgr is None:
+        return
+    try:
+        _safety_mgr.record_park_state(tel, bool(tel.is_parked()))
+    except Exception as exc:  # noqa: BLE001 - the next heartbeat retries
+        logger.debug("Park state publish: atpark read failed: %s", exc)
 
 
 @app.route("/api/telescope/park", methods=["POST"])
@@ -7432,6 +7444,8 @@ def api_park():
                 # command's echo (issue #203).
                 try:
                     outcome["parked"] = bool(tel.is_parked())
+                    if _safety_mgr is not None:
+                        _safety_mgr.record_park_state(tel, outcome["parked"])
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("Park: atpark read failed: %s", exc)
                     outcome["parked"] = None
@@ -7541,6 +7555,7 @@ def _command_arm_telescope(action: str, tel):
                         outcome["error"] = (
                             getattr(tel, "last_park_detail", None)
                             or result or "the telescope did not park")
+                _publish_park_state(tel)
         except Exception as exc:  # noqa: BLE001 - reported to the caller
             outcome["error"] = str(exc)
         with _state_lock:
