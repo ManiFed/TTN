@@ -50,11 +50,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.load() }
     }
 
-    // target=_blank links (the Claude download) open in the real browser.
+    // target=_blank links (the Claude download, the help address) open in the
+    // real browser or mail app.
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction,
                  windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let url = navigationAction.request.url, url.scheme == "https" {
+        if let url = navigationAction.request.url, url.scheme == "https" || url.scheme == "mailto" {
             NSWorkspace.shared.open(url)
         }
         return nil

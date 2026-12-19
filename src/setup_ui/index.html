@@ -110,7 +110,7 @@ h1:focus-visible{outline:none}
 </nav>
 <main>
   <section data-step="0" hidden>
-    <span class="kicker">Your telescope</span>
+    <span class="kicker">Telescope Wi-Fi</span>
     <h1 tabindex="-1">Bring your telescope home.</h1>
     <div class="guide">
       <div class="words">
@@ -121,14 +121,22 @@ h1:focus-visible{outline:none}
       </div>
       <div class="stage" id="g0stage" aria-hidden="true"></div>
     </div>
-    <div class="live">
-      <div class="status" id="scope" role="status"><i></i><span>Looking for your telescope…</span></div>
-      <div class="picks" id="picks"></div>
-      <button data-next id="scopeNext" disabled>Continue</button>
-    </div>
   </section>
 
   <section data-step="1" hidden>
+    <span class="kicker">Your telescope</span>
+    <h1 tabindex="-1">Which one is yours?</h1>
+    <p class="lead">Keep it turned on and on the same Wi-Fi as this Mac.</p>
+    <div class="status" id="scope" role="status"><i></i><span>Looking for your telescope…</span></div>
+    <div class="picks" id="picks"></div>
+    <div id="notFound" hidden>
+      <p class="note">Email <a href="mailto:help@thetelescope.net?subject=Setup%3A%20telescope%20not%20detected" target="_blank" rel="noopener" style="color:var(--accent)">help@thetelescope.net</a> for help, or go through setup again.</p>
+      <button type="button" class="quiet" id="startOver">Restart setup</button>
+    </div>
+    <button data-next id="scopeNext" disabled>Continue</button>
+  </section>
+
+  <section data-step="2" hidden>
     <span class="kicker">About you</span>
     <h1 tabindex="-1">Where does it watch from?</h1>
     <p class="lead">No email or password. The network needs to know your sky so it only asks for things you can see.</p>
@@ -144,7 +152,7 @@ h1:focus-visible{outline:none}
     </form>
   </section>
 
-  <section data-step="2" hidden>
+  <section data-step="3" hidden>
     <span class="kicker">Your assistant</span>
     <h1 tabindex="-1">Meet your telescope’s voice.</h1>
     <div class="guide">
@@ -158,7 +166,7 @@ h1:focus-visible{outline:none}
     </div>
   </section>
 
-  <section data-step="3" hidden>
+  <section data-step="4" hidden>
     <span class="kicker">All set</span>
     <h1 tabindex="-1">You’re online.</h1>
     <p class="lead" id="doneLead">Your telescope observes on its own on clear nights.</p>
@@ -175,7 +183,9 @@ h1:focus-visible{outline:none}
 </main>
 <script>
 (function(){
-  var NAMES=['Telescope','About you','Assistant','All set'];
+  var NAMES=['Wi-Fi','Your telescope','About you','Assistant','All set'];
+  // How long the detection screen searches before offering help. It keeps looking after.
+  var SEARCH_MS=90000, searchSince=0;
   var $=function(id){return document.getElementById(id)};
   // Present only inside the setup app, which can do what a web page cannot.
   var native=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.setup;
@@ -200,7 +210,7 @@ h1:focus-visible{outline:none}
      m:phone('<div class="hd">Device Settings</div><div class="row dim">Image Quality</div><div class="row">Assistive Features'+R+'</div><div class="row dim">Storage</div>')},
     {t:'Turn on “Seestar Alpaca”.',d:'This lets this Mac control the telescope over your home Wi-Fi. Wait a minute or two after turning it on.',
      m:phone('<div class="hd">Assistive Features</div><div class="row dim">Seestar Station Mode</div><div class="row">Seestar Alpaca<span class="sw on"></span>'+R+'</div>')},
-    {t:'Switch your phone back to your home Wi-Fi.',d:'The Seestar app will now say the telescope is disconnected. That’s expected: the telescope is on your home Wi-Fi now, not the network the app was using. You’re done with the app. This setup window picks it up from here.',
+    {t:'Switch your phone back to your home Wi-Fi.',d:'The Seestar app will now say the telescope is disconnected. That’s expected: the telescope is on your home Wi-Fi now, not the network the app was using. You’re done with the app. Press Done and we’ll look for it.',
      m:phone('<div class="hd">Seestar</div><div class="row">Disconnected'+R+'</div><div class="row dim">Your phone is on your home Wi-Fi</div>',tabbar("Seestar"))}
   ];
   // The assistants a person can use. Both run on this Mac and read their own config.
@@ -234,13 +244,13 @@ h1:focus-visible{outline:none}
     return current()?all.slice(1):all;
   }
   function both(){return have.claude&&have.chatgpt}
-  function onChoose(){return both()&&guides[2].i===0&&step===2}
+  function onChoose(){return both()&&guides[3].i===0&&step===3}
   function restartIndex(){return both()?1:current()?0:1}
-  var guides={0:{frames:SCOPE_FRAMES,i:0,pre:'g0'},2:{frames:null,i:0,pre:'g2'}};
+  var guides={0:{frames:SCOPE_FRAMES,i:0,pre:'g0'},3:{frames:null,i:0,pre:'g2'}};
 
   function render(n){
     var g=guides[n]; if(!g) return;
-    if(n===2) g.frames=claudeFrames();
+    if(n===3) g.frames=claudeFrames();
     var f=g.frames[g.i], p=g.pre;
     $(p+'words').innerHTML='<h2></h2><p></p><div class="act"></div>';
     $(p+'words').querySelector('h2').textContent=f.t;
@@ -249,28 +259,29 @@ h1:focus-visible{outline:none}
     $(p+'stage').innerHTML=f.m+'<div class="caption">'+(g.i+1)+' of '+g.frames.length+'</div>';
     $(p+'dots').innerHTML=g.frames.map(function(_,i){return '<b class="'+(i===g.i?'on':i<g.i?'past':'')+'"></b>'}).join('');
     $(p+'back').hidden=g.i===0;
-    $(p+'next').hidden=g.i===g.frames.length-1&&n===0;
     $(p+'next').textContent=g.i===g.frames.length-1?'Done':'Next';
-    if(n===2){
+    if(n===3){
       bindClaude();
-      document.querySelectorAll('[data-pick]').forEach(function(b){b.onclick=function(){chosen=b.dataset.pick; render(2); go(2,1)}});
+      document.querySelectorAll('[data-pick]').forEach(function(b){b.onclick=function(){chosen=b.dataset.pick; render(3); go(3,1)}});
     }
     document.querySelectorAll('.aName').forEach(function(e){e.textContent=who()});
     if(last) paint(last);
   }
   function go(n,d){var g=guides[n]; g.i=Math.max(0,Math.min(g.frames.length-1,g.i+d)); render(n)}
-  $('g0back').onclick=function(){go(0,-1)}; $('g0next').onclick=function(){go(0,1)};
-  $('g2back').onclick=function(){go(2,-1)};
+  $('g0back').onclick=function(){go(0,-1)}; $('g0next').onclick=function(){
+    if(guides[0].i===guides[0].frames.length-1) show(1); else go(0,1);
+  };
+  $('g2back').onclick=function(){go(3,-1)};
   // Scheduled observing needs no assistant, so nobody has to install one.
   $('g2skip').onclick=function(){
-    document.querySelectorAll('section[data-step="3"] .chat').forEach(function(e){e.hidden=true});
-    show(3);
+    document.querySelectorAll('section[data-step="4"] .chat').forEach(function(e){e.hidden=true});
+    show(4);
   };
   $('g2next').onclick=function(){
-    var g=guides[2];
-    if(g.i!==g.frames.length-1){go(2,1);return}
-    document.querySelectorAll('section[data-step="3"] .chat').forEach(function(e){e.hidden=false});
-    show(3);
+    var g=guides[3];
+    if(g.i!==g.frames.length-1){go(3,1);return}
+    document.querySelectorAll('section[data-step="4"] .chat').forEach(function(e){e.hidden=false});
+    show(4);
   };
   function bindClaude(){
     var r=$('restart'); if(!r) return;
@@ -282,11 +293,12 @@ h1:focus-visible{outline:none}
     var r=$('restart'); if(!r) return;
     r.textContent=ok?who()+' restarted':'Restart '+who()+' for me';
     $('byHand').hidden=ok;
-    if(ok) setTimeout(function(){if(step===2&&guides[2].i===restartIndex()) go(2,1)},900);
+    if(ok) setTimeout(function(){if(step===3&&guides[3].i===restartIndex()) go(3,1)},900);
   };
 
   function show(n){
     step=n;
+    if(n===1){searchSince=Date.now(); setTimeout(function(){if(last) paint(last)},SEARCH_MS)}
     document.querySelectorAll('section').forEach(function(s){s.hidden=+s.dataset.step!==n});
     $('rail').innerHTML=NAMES.map(function(name,i){
       return '<li class="'+(i<n?'done':i===n?'now':'')+'"'+(i===n?' aria-current="step"':'')+'>'+name+'</li>';
@@ -296,6 +308,8 @@ h1:focus-visible{outline:none}
     if(owned) $('doneLead').textContent='This telescope already has an account. Ask your assistant to sign you in.';
     render(n);
   }
+  // Setup from the top, for when no telescope turned up.
+  $('startOver').onclick=function(){guides[0].i=0; guides[3].i=0; chosen=null; show(0)};
   function status(el, kind, text){
     el.className='status'+(kind?' '+kind:'');
     var span=el.querySelector('span');
@@ -338,7 +352,7 @@ h1:focus-visible{outline:none}
     found.forEach(function(f){
       var b=document.createElement('button');
       b.type='button'; b.className='quiet';
-      b.textContent='Connect '+(f.device_name||'telescope')+' at '+f.address;
+      b.textContent='This one is mine: '+(f.device_name||'telescope')+' at '+f.address;
       b.onclick=function(){
         b.disabled=true; b.textContent='Connecting…';
         post('/api/connect',{host:f.address,port:f.port,set_as_default:true}).then(function(j){
@@ -350,13 +364,16 @@ h1:focus-visible{outline:none}
     });
   }
 
-  var advanced=false;
   function paint(s){
     var t=s.telescope;
+    var waited=!!searchSince&&Date.now()-searchSince>=SEARCH_MS;
+    var missing=!t.connected&&!t.found.length&&(!!t.error||waited);
     if(t.connected) status($('scope'),'ok','Connected to '+(t.name||'your telescope')+'.');
-    else if(t.found.length) status($('scope'),'','Found your telescope. Choose it below.');
+    else if(t.found.length) status($('scope'),'',t.found.length>1?'Found '+t.found.length+' telescopes. Choose yours below.':'Found a telescope. Is it yours?');
     else if(t.error) status($('scope'),'bad',t.error);
+    else if(waited) status($('scope'),'bad','We didn’t detect a telescope.');
     else status($('scope'),'','Looking for your telescope… this can take a minute.');
+    $('notFound').hidden=!missing;
     if(!retry(t)) picks(t.connected?[]:t.found);
     $('scopeNext').disabled=!t.connected;
     var as=s.assistants||{claude:!!s.claude_installed,chatgpt:false};
@@ -365,7 +382,7 @@ h1:focus-visible{outline:none}
     var cur=current();
     status($('claude'), cur?'ok':'', cur?(have.claude&&have.chatgpt?'Found Claude and ChatGPT on this Mac.':'Found '+AS[cur].name+' on this Mac.'):'Looking for Claude or ChatGPT on this Mac…');
     var r=$('restart'); if(r) r.disabled=!cur;
-    if(changed&&step===2){guides[2].i=0; render(2)}
+    if(changed&&step===3){guides[3].i=0; render(3)}
     $('g2next').disabled=!current()||(onChoose()&&!chosen);
   }
   function apply(s){
@@ -373,15 +390,13 @@ h1:focus-visible{outline:none}
     if(first){
       if(s.location.latitude!=null){$('lat').value=s.location.latitude;$('lon').value=s.location.longitude}
       paint(s);
-      guides[2].i=0;
+      guides[3].i=0;
       // A saved sign-in alone is not enough to resume at the assistant: a
       // reinstall keeps it, and the telescope may not be set up yet.
       var located=s.location.latitude!=null&&s.location.longitude!=null;
-      show(s.linked&&s.telescope.connected&&located?2:0);
+      show(s.linked&&s.telescope.connected&&located?3:0);
     }
     paint(s);
-    // The page moves on by itself as soon as the thing it asked for happens.
-    if(step===0&&s.telescope.connected&&!advanced){advanced=true;setTimeout(function(){if(step===0)show(1)},1200)}
   }
   function tick(){
     return fetch('/api/setup/status').then(function(r){if(!r.ok) throw new Error(); return r.json()}).then(apply)
@@ -400,7 +415,7 @@ h1:focus-visible{outline:none}
     post('/api/setup/link',{display_name:$('name').value,latitude:$('lat').value,longitude:$('lon').value})
       .then(function(j){
         if(!j.ok) throw new Error(j.detail);
-        owned=j.owned; show(2);
+        owned=j.owned; show(3);
       })
       .catch(function(err){
         error.hidden=false;
