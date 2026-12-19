@@ -7957,10 +7957,18 @@ def api_tracking():
         return jsonify({
             "error": "Unable to set telescope tracking",
         }), 500
+    body: dict = {"ok": True}
     if enabled:
-        _sync_mount_site_time("tracking_on")
+        site_time = _sync_mount_site_time("tracking_on")
+        # Issue #338: tracking is on, but say so if it will point wrong.
+        if site_time and site_time.get("clock_corrected") is False:
+            body["clock_corrected"] = False
+            body["clock_offset_s"] = site_time.get("clock_offset_s")
+            body["warning"] = site_time.get("warning") or (
+                "Tracking is on, but the mount's clock is still wrong. "
+                "Sync the mount time before observing.")
     logger.info("Tracking %s", "enabled" if enabled else "disabled")
-    return jsonify({"ok": True})
+    return jsonify(body)
 
 
 class _MountAlreadySlewing(Exception):

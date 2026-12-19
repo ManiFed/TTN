@@ -258,6 +258,7 @@ class Telescope:
         """Push site latitude/longitude/elevation and UTC time to the mount.
 
         ``lon`` is east-positive (ASCOM convention; Texas is negative).
+        The time is only written if the mount's clock is off or unreadable.
         Every PUT is fail-soft: a refusal is logged and recorded under
         ``errors`` but never raised, so a driver that does not implement a
         setter cannot block connect/slew/tracking. ``siteelevation`` refusals
@@ -293,7 +294,11 @@ class Telescope:
         if elev_m is not None:
             _put("siteelevation", "SiteElevation", float(elev_m), optional=True)
         # Time last, so it is as fresh as possible when the mount applies it.
-        _put("utcdate", "UTCDate", format_utc_iso(now))
+        # Issue #338: the Seestar's UTCDate setter can knock a good clock ~12 h
+        # off, so only write the time if the clock is wrong or unreadable.
+        before = self._read_mount_clock()["clock_offset_s"]
+        if before is None or abs(before) > CLOCK_TOLERANCE_S:
+            _put("utcdate", "UTCDate", format_utc_iso(now))
 
         readback = self.read_site_and_time()
         offset = readback.get("clock_offset_s")

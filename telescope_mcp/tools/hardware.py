@@ -382,7 +382,11 @@ def register(server, agent: AgentClient) -> None:
 
     @server.tool()
     def node_set_tracking(enabled: bool) -> dict:
-        """Turn sidereal tracking on or off."""
+        """Turn sidereal tracking on or off.
+
+        If clock_corrected is false in the result, the mount's clock is still
+        wrong: read warning and fix it before observing.
+        """
         require_non_production("change telescope tracking")
         return agent.post("/api/telescope/tracking", {"enabled": bool(enabled)})
 
