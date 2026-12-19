@@ -132,7 +132,7 @@ class ConnectTelescopeTest(unittest.TestCase):
         self.assertNotIn("/api/connect", [c[0][0] for c in self.agent.post.call_args_list])
         ok, text = self._call("connect_telescope", {"host": "192.168.1.44", "port": 11111})
         self.assertTrue(ok, text)
-        self.assertIn('"connected": true', text.lower())
+        self.assertRegex(text.lower(), r'"connected":\s*true')
         paths = [c[0][0] for c in self.agent.post.call_args_list]
         self.assertEqual(paths, ["/api/discover", "/api/connect"])
 
@@ -158,7 +158,7 @@ class ConnectTelescopeTest(unittest.TestCase):
         self.status = {"telescope": {"connected": False}}
         with patch("telescope_mcp.tools.setup.time.sleep"):
             ok, text = self._call("connect_telescope", {"host": "192.168.1.44", "port": 11111})
-        self.assertIn('"connected": false', text.lower())
+        self.assertRegex(text.lower(), r'"connected":\s*false')
         self.assertIn("node_logs", text)
 
 
