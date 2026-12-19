@@ -53,7 +53,9 @@ class ChainTest(unittest.TestCase):
              patch.object(doctor, "_command_starts",
                           side_effect=lambda base="": fake("answers", starts)), \
              patch.object(doctor, "_claude_restarted",
-                          side_effect=lambda base="": fake("restarted", restarted)):
+                          side_effect=lambda base="": fake("restarted", restarted)), \
+             patch.object(doctor, "_old_entries",
+                          side_effect=lambda base="": fake("old entries", True)):
             return doctor.run("http://127.0.0.1:1")
 
     def test_a_healthy_chain_says_what_to_do_next(self):

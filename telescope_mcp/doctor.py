@@ -215,10 +215,23 @@ def _claude_restarted(base: str = "") -> dict:
                    "Claude started after the telescope was registered.")
 
 
+def _old_entries(base: str = "") -> dict:
+    """Report, never remove, Claude entries for app copies that are gone."""
+    stale = register_client.missing_agent_entries()
+    if not stale:
+        return _result("old entries", True, "None.")
+    listed = "; ".join(f"'{name}' in {path} runs {command}"
+                       for path, name, command in stale)
+    # OK status: the working telescope entry is unaffected.
+    return _result("old entries", True,
+                   f"Left over from removed copies of the node software: "
+                   f"{listed}. You can delete those entries.")
+
+
 #: Names rather than functions: resolved at call time, so a replaced check --
 #: in a test, or after a reload -- is the one that actually runs.
 CHECK_NAMES = ("_agent_running", "_registered", "_command_starts",
-               "_claude_restarted")
+               "_claude_restarted", "_old_entries")
 
 
 def run(agent_base: str = "") -> dict:

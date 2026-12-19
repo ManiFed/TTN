@@ -34,6 +34,7 @@ import argparse
 from mcp.server import MCPServer
 
 from .client import AgentClient, CloudClient
+from .node_server import NodeMCPServer
 from .tools import (admin, hardware, images, integrity, member, network,
                     setup, sky_tour, star_catalog, tonight)
 
@@ -133,7 +134,7 @@ def build_server(agent: AgentClient | None = None,
     guard tests want when they assert that nothing reached the network.
     """
     agent = agent or AgentClient()
-    server = MCPServer(
+    server = NodeMCPServer(
         name="telescope-node",
         title="Telescope Net (this telescope)" if with_cloud else "My Telescope",
         instructions=INSTRUCTIONS if with_cloud else STANDALONE_INSTRUCTIONS,

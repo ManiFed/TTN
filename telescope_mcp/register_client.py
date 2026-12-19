@@ -190,6 +190,47 @@ def _telescope_entries(data: dict) -> list[dict]:
     return found
 
 
+def _is_packaged_agent(command: str) -> bool:
+    """Whether a command is unmistakably a copy of our app, renamed or not."""
+    parts = Path(command).parts
+    return (command.endswith("/TelescopeNetNode")
+            and len(parts) >= 4 and parts[-3:-1] == ("Contents", "MacOS")
+            and parts[-4].startswith("TelescopeNetNode")
+            and parts[-4].endswith(".app"))
+
+
+def missing_agent_entries(paths: list[Path] | None = None) -> list[tuple[str, str, str]]:
+    """(config file, server name, command) for entries whose app is gone.
+
+    Old versioned copies (TelescopeNetNode-1.0.149.app) leave these behind,
+    under names we did not write (issue #349). Read only: they are reported,
+    and the member decides whether to delete them.
+    """
+    if paths is None:
+        paths = [config_path(), Path(os.path.expanduser(CLAUDE_CODE_CONFIG))]
+    found = []
+    for path in paths:
+        data, error = load(path)
+        if error:
+            continue
+        holders = [data]
+        projects = data.get("projects")
+        if isinstance(projects, dict):
+            holders += [p for p in projects.values() if isinstance(p, dict)]
+        for holder in holders:
+            servers = holder.get("mcpServers")
+            if not isinstance(servers, dict):
+                continue
+            for name, server in servers.items():
+                command = server.get("command") if isinstance(server, dict) else None
+                if (isinstance(command, str) and _is_packaged_agent(command)
+                        and not os.path.exists(command)):
+                    item = (str(path), name, command)
+                    if item not in found:
+                        found.append(item)
+    return found
+
+
 def repoint_claude_code(command: str, path: Path | None = None) -> tuple[bool, str]:
     """Point existing Claude Code telescope entries at ``command``.
 

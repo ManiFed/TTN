@@ -34,6 +34,7 @@ hidden_imports = [
     #    never reaches it) ───────────────────────────────────────────────────
     "telescope_mcp",
     "telescope_mcp.local_server",
+    "telescope_mcp.node_server",
     "telescope_mcp.register_client",
     "telescope_mcp.codex_config",
     "tomllib",
@@ -375,7 +376,10 @@ a = Analysis(
     hiddenimports=hidden_imports,
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=[str(ROOT / "build" / "runtime_hook.py")],
+    # pin_pyz_hook first: it must hold the executable open before anything
+    # else gets a chance to import lazily (issue #349).
+    runtime_hooks=[str(ROOT / "build" / "pin_pyz_hook.py"),
+                   str(ROOT / "build" / "runtime_hook.py")],
     excludes=[
         # Exclude heavy packages we don't use
         "tkinter",
