@@ -141,7 +141,14 @@ def register(server, agent: AgentClient) -> None:
 
     @server.tool()
     def node_photometry() -> dict:
-        """Photometry pipeline state and queue depth."""
+        """Photometry pipeline state and queue depth.
+
+        A pointing_model_off ``last_rejection`` carries in ``detail`` where the
+        frame blind-solved (solved_ra_hours, solved_dec_deg) and how it is
+        oriented: pixel_scale_arcsec, field_rotation_deg (position angle, east
+        of north, of increasing FITS row) and mirrored (true when increasing
+        column is 90 degrees east, not west, of that).
+        """
         return agent.get("/api/photometry")
 
     @server.tool()
