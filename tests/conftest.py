@@ -1,5 +1,6 @@
 """Shared pytest setup."""
 
+import os
 import sys
 
 import pytest
@@ -73,3 +74,16 @@ def _clear_lost_links():
         dash._link_lost.clear()
         getattr(dash, "_link_lost_since", {}).clear()
     yield
+
+
+def pytest_terminal_summary(terminalreporter):
+    """Name failing tests in GitHub's annotations, which are readable without
+    signing in (the job log is not)."""
+    if not os.environ.get("GITHUB_ACTIONS"):
+        return
+    for report in (terminalreporter.stats.get("failed", [])
+                   + terminalreporter.stats.get("error", [])):
+        crash = getattr(report.longrepr, "reprcrash", None)
+        message = str(getattr(crash, "message", ""))[:500].replace("%", "%25")
+        terminalreporter.write_line(
+            f"::error title={report.nodeid}::{message.replace(chr(10), '%0A')}")
