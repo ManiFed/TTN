@@ -8259,15 +8259,19 @@ def api_nudge():
             "error": "Science capture active — refusing nudge (mid-expose hijack)",
             "blocked": True,
         }), 409
-    direction = data.get("direction", "").upper()
+    direction = str(data.get("direction") or "").strip().upper()
+    direction = {"NORTH": "N", "SOUTH": "S", "EAST": "E", "WEST": "W"}.get(
+        direction, direction)
     if direction not in ("N", "S", "E", "W"):
-        return jsonify({"error": "direction must be N/S/E/W"}), 400
+        return jsonify(
+            {"error": "direction must be N/S/E/W or north/south/east/west"}), 400
+    # "arcsec" is what the MCP tool calls it; "step" is the older name.
     try:
-        step_arcsec = float(data.get("step", 60))
+        step_arcsec = float(data.get("arcsec", data.get("step", 60)))
     except (TypeError, ValueError):
-        return jsonify({"error": "Invalid step"}), 400
+        return jsonify({"error": "Invalid arcsec"}), 400
     if not (1 <= step_arcsec <= 3600):
-        return jsonify({"error": "step must be 1–3600 arcsec"}), 400
+        return jsonify({"error": "arcsec must be 1–3600"}), 400
 
     try:
         cur_ra  = _tel.ra()
@@ -8307,8 +8311,12 @@ def api_nudge():
         logger.exception("Nudge slew failed")
         return jsonify({"error": "Nudge slew failed"}), 500
 
+    # N/S stop at the pole, so report the size actually commanded.
+    if direction in ("N", "S"):
+        step_arcsec = round(abs(new_dec - cur_dec) * 3600.0, 3)
     logger.info("Nudge %s %.0f\" → RA=%.4f h  Dec=%.4f °", direction, step_arcsec, new_ra, new_dec)
-    return jsonify({"ok": True})
+    return jsonify({"ok": True, "direction": direction, "arcsec": step_arcsec,
+                    "target_ra_hours": new_ra, "target_dec_deg": new_dec})
 
 
 @app.route("/api/telescope/moveaxis", methods=["POST"])
