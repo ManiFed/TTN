@@ -124,6 +124,10 @@ def clock_offset_seconds(device_utc: Any, node_now: Optional[datetime] = None) -
 CLOCK_TOLERANCE_S = 2.0
 
 
+def _clock_is_off(offset: Any) -> bool:
+    return isinstance(offset, (int, float)) and abs(offset) > CLOCK_TOLERANCE_S
+
+
 # Seestar arm position by reported altitude, in degrees.
 ARM_CLOSED_MAX_ALT_DEG = -80.0
 ARM_OPEN_MIN_ALT_DEG = -10.0
@@ -252,6 +256,16 @@ class Telescope:
         out["clock_offset_s"] = clock_offset_seconds(out["utcdate"], node_now)
         return out
 
+    def _settled_mount_clock(self) -> dict:
+        """The mount clock, read a second time if the first read looks wrong."""
+        clock = self._read_mount_clock()
+        if _clock_is_off(clock["clock_offset_s"]):
+            # Some Seestar firmware applies UTCDate asynchronously. A stale
+            # immediate read can expose its local-time cache (issue #345).
+            time.sleep(_UTCDate_VERIFY_DELAY_S)
+            clock = self._read_mount_clock()
+        return clock
+
     def sync_site_and_time(self, lat: float, lon: float,
                            elev_m: Optional[float] = None,
                            now: Optional[datetime] = None, *,
@@ -297,27 +311,31 @@ class Telescope:
         # Time last, so it is as fresh as possible when the mount applies it.
         # Issue #338: the Seestar's UTCDate setter can knock a good clock ~12 h
         # off, so only write the time if the clock is wrong or unreadable.
-        before = self._read_mount_clock()["clock_offset_s"]
-        if before is None or abs(before) > CLOCK_TOLERANCE_S:
+        before = self._settled_mount_clock()["clock_offset_s"]
+        if before is None or _clock_is_off(before):
             _put("utcdate", "UTCDate", format_utc_iso(now))
 
-        readback = self.read_site_and_time()
-        offset = readback.get("clock_offset_s")
-        if ("utcdate" not in errors and isinstance(offset, (int, float))
-                and abs(offset) > CLOCK_TOLERANCE_S):
-            # Some Seestar firmware applies UTCDate asynchronously. A stale
-            # immediate read can expose its local-time cache (issue #345).
-            time.sleep(_UTCDate_VERIFY_DELAY_S)
+        def _read_back() -> dict:
             readback = self.read_site_and_time()
-            offset = readback.get("clock_offset_s")
-        if ("utcdate" not in errors and isinstance(offset, (int, float))
-                and abs(offset) > CLOCK_TOLERANCE_S):
+            if "utcdate" not in errors and _clock_is_off(readback["clock_offset_s"]):
+                time.sleep(_UTCDate_VERIFY_DELAY_S)  # issue #345, as above
+                readback = self.read_site_and_time()
+            return readback
+
+        readback = _read_back()
+        offset = readback.get("clock_offset_s")
+        if "utcdate" not in errors and _clock_is_off(offset):
             # Issue #261: the mount took the time without error and its clock
             # did not move. Try once more with a fresh time before saying so.
-            logger.warning("Mount clock still %+.3f s off after UTCDate sync; "
-                           "retrying once", offset)
+            # If no time was sent yet, the clock went wrong during this sync.
+            if "utcdate" in sent:
+                logger.warning("Mount clock still %+.3f s off after UTCDate "
+                               "sync; retrying once", offset)
+            else:
+                logger.warning("Mount clock %+.3f s off after site sync; "
+                               "writing UTCDate", offset)
             _put("utcdate", "UTCDate", format_utc_iso())
-            readback = self.read_site_and_time()
+            readback = _read_back()
             offset = readback.get("clock_offset_s")
         native = getattr(self, "_native", None)
         # Issue #261: a Seestar can accept UTCDate without moving its clock.
@@ -334,7 +352,7 @@ class Telescope:
                     "The Seestar's clock is still off and the native time update "
                     "failed. Check the node log or set the time from the Seestar app.")
             else:
-                clock = self._read_mount_clock()
+                clock = self._settled_mount_clock()
                 readback["errors"].pop("utcdate", None)
                 readback["errors"].update(clock.pop("errors"))
                 readback.update(clock)

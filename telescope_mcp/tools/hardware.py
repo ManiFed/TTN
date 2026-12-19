@@ -409,7 +409,8 @@ def register(server, agent: AgentClient) -> None:
         """Push the configured site and this node's UTC time to the mount now.
 
         Sets SiteLatitude, SiteLongitude, SiteElevation (skipped if the driver
-        refuses it) and UTCDate, then reads them back with the clock offset.
+        refuses it), plus UTCDate only when the mount clock is off or
+        unreadable, then reads them back with the clock offset.
         On a Seestar with native control enabled, a sync tries the native
         time setter if the ALPACA read-back still shows an offset (automatic
         syncs do this too). Check clock_corrected and warning as well as ok.

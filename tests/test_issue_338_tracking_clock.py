@@ -6,9 +6,11 @@ left the mount 43201 s behind.
 from __future__ import annotations
 
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import src.dashboard as dash
+from alpaca.telescope import format_utc_iso
 from tests.test_issue_261_trailing_and_clock import _mount
 
 SITE = (31.36, -99.44, 525.0)
@@ -28,6 +30,47 @@ class GoodClockIsNotRewrittenTest(unittest.TestCase):
                 self.assertIn("sitelatitude", _puts(client))
                 self.assertTrue(out["ok"])
                 self.assertTrue(out["clock_corrected"])
+
+
+class ClockReadsAroundTheWriteTest(unittest.TestCase):
+    """The write is conditional, so a misleading read must not decide it (#345)."""
+
+    def _sync(self, offset_s, bad_reads):
+        """Sync a mount whose numbered utcdate reads come back 6 h behind."""
+        tel, client = _mount(follows_utcdate=True, offset_s=offset_s)
+        get = client._get.side_effect
+        count = [0]
+
+        def read(attr, **kw):
+            if attr == "utcdate":
+                count[0] += 1
+                if count[0] in bad_reads:
+                    return format_utc_iso(datetime.now(timezone.utc)
+                                          - timedelta(hours=6, seconds=1))
+            return get(attr, **kw)
+
+        client._get.side_effect = read
+        with patch("alpaca.telescope.time.sleep"):
+            out = tel.sync_site_and_time(*SITE)
+        return out, _puts(client).count("utcdate")
+
+    def test_one_stale_read_does_not_rewrite_a_good_clock(self):
+        out, writes = self._sync(-0.5, {1})
+        self.assertEqual(writes, 0)
+        self.assertTrue(out["clock_corrected"])
+
+    def test_clock_knocked_during_the_sync_is_written(self):
+        # Good before the site PUTs, then off on both read-backs.
+        out, writes = self._sync(-0.5, {2, 3})
+        self.assertEqual(writes, 1)
+        self.assertTrue(out["clock_corrected"])
+
+    def test_stale_read_after_the_retry_is_rechecked(self):
+        # Before-write reads, both read-backs, then the first read after retry.
+        out, writes = self._sync(-8.0, {3, 4, 5})
+        self.assertEqual(writes, 2)
+        self.assertTrue(out["clock_corrected"])
+        self.assertNotIn("warning", out)
 
 
 class TrackingRouteTest(unittest.TestCase):
