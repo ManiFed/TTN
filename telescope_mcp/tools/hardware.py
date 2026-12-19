@@ -595,9 +595,11 @@ def register(server, agent: AgentClient) -> None:
 
         Works through the ALPACA cover device when there is one, or through
         the telescope's own ALPACA Unpark when there is not (for example a
-        Seestar). Success means the command was accepted, not that the arm has
-        finished moving: read arm_state from node_status (1 closed, 2 moving,
-        3 open).
+        Seestar). A Seestar whose arm stays closed after Unpark is then sent
+        a goto to 60 degrees altitude, which opens it and leaves it tracking;
+        this is refused while unsafe or stood down. Success does not always
+        mean the motion has finished: read arm_state from node_status
+        (1 closed, 2 moving, 3 open).
         """
         require_non_production("open the enclosure")
         return agent.post("/api/arm/open", timeout=60.0)

@@ -12,7 +12,21 @@ class SeestarArmRouteTests(unittest.TestCase):
         self.client = dash.app.test_client()
         self.tel = MagicMock()
         self.tel.park.return_value = "parked"
+        # Where the telescope says the arm is, moved by the commands below.
+        self.position = 1
+        self.tel.arm_position.side_effect = lambda: self.position
+        self.tel.unpark.side_effect = lambda: setattr(self, "position", 3)
+        self.tel.park.side_effect = self._park
         patches = [
+            patch.object(dash, "_safety_mgr", None),
+            patch.object(dash, "_stand_down_latched", return_value=False),
+            patch.object(dash, "_observer_lat_lon_from_disk",
+                         return_value=(40.0, -74.0)),
+            patch.object(dash, "_check_mount_idle_for_slew"),
+            patch.object(dash, "_sync_mount_site_time"),
+            patch.object(dash, "_mark_pending_goto"),
+            patch.object(dash, "_mark_slew_started"),
+            patch.object(dash, "_ARM_MOVE_WAIT_S", 0.0),
             patch.dict(dash._state["cover"]),
             patch.dict(dash._state["telescope"]),
             patch.dict(dash._state, {"server": None, "connected": False}),
@@ -25,6 +39,65 @@ class SeestarArmRouteTests(unittest.TestCase):
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
+
+    def _park(self):
+        result = self.tel.park.return_value
+        if result == "parked":
+            self.position = 1
+        return result
+
+    def test_open_is_not_claimed_when_unpark_leaves_the_arm_closed(self):
+        self.tel.unpark.side_effect = None
+        resp = self.client.post("/api/arm/open")
+        self.assertEqual(resp.status_code, 502)
+        self.assertIn("did not open", resp.get_json()["error"])
+        self.assertIsNone(dash._state["telescope"]["arm_state"])
+        self.assertEqual(dash._read_arm_state(), 1)
+
+    def test_open_uses_a_goto_when_unpark_does_not_move_the_arm(self):
+        self.tel.unpark.side_effect = None
+        self.tel.begin_arm_open_goto.side_effect = (
+            lambda lat: setattr(self, "position", 3))
+        resp = self.client.post("/api/arm/open")
+        self.assertEqual(resp.get_json()["arm_state"], 3)
+        self.tel.begin_arm_open_goto.assert_called_once_with(40.0)
+
+    def test_no_goto_while_unsafe(self):
+        self.tel.unpark.side_effect = None
+        safety = MagicMock()
+        safety.is_safe.return_value = False
+        safety.status.return_value = {"reason": "sun is up"}
+        with patch.object(dash, "_safety_mgr", safety):
+            resp = self.client.post("/api/arm/open")
+        self.assertEqual(resp.status_code, 502)
+        self.assertIn("sun is up", resp.get_json()["error"])
+        self.tel.begin_arm_open_goto.assert_not_called()
+
+    def test_goto_target_is_above_the_horizon_in_both_hemispheres(self):
+        from alpaca.telescope import Telescope
+        for lat, dec in ((40.0, 10.0), (-35.0, -5.0)):
+            tel = Telescope("127.0.0.1", 1)
+            with patch.object(tel._c, "_get", return_value=2.5), \
+                    patch.object(tel, "begin_slew") as slew:
+                tel.begin_arm_open_goto(lat)
+            slew.assert_called_once_with(2.5, dec)
+
+    def test_status_follows_the_arm_after_it_is_closed_elsewhere(self):
+        self.client.post("/api/arm/open")
+        self.position = 1
+        self.assertEqual(dash._read_arm_state(), 1)
+
+    def test_unreadable_position_is_unknown_not_stale(self):
+        dash._state["telescope"].update(arm_state=3, arm_busy=False)
+        self.tel.arm_position.side_effect = AlpacaError("gone", code=1279)
+        self.assertIsNone(dash._read_arm_state())
+
+    def test_position_comes_from_altitude(self):
+        from alpaca.telescope import Telescope
+        for altitude, expected in ((-89.8, 1), (-45.0, None), (0.0, 3), (60.0, 3)):
+            tel = Telescope("127.0.0.1", 1)
+            with patch.object(tel, "altitude", return_value=altitude):
+                self.assertEqual(tel.arm_position(), expected, altitude)
 
     def test_open_unparks_the_telescope(self):
         resp = self.client.post("/api/arm/open")
@@ -77,6 +150,7 @@ class SeestarArmConnectTests(unittest.TestCase):
     def setUp(self):
         self.client = dash.app.test_client()
         self.tel = MagicMock()
+        self.tel.arm_position.return_value = None
         patches = [
             patch.dict(dash._state["cover"]),
             patch.dict(dash._state["telescope"]),
@@ -119,6 +193,7 @@ class SeestarArmConnectTests(unittest.TestCase):
         self.assertIsNone(dash._state["cover"]["error"])
         self.assertIsNone(dash._state["telescope"]["arm_state"])
         self.assertEqual(dash._state["telescope"]["arm_control"], "telescope")
+        self.tel.arm_position.return_value = 3
         resp = self.client.post("/api/arm/open")
         self.assertEqual(resp.status_code, 200)
         self.tel.unpark.assert_called_once_with()
