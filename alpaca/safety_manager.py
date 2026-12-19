@@ -692,6 +692,20 @@ class SafetyManager:
 
     # ── Heartbeat & reconnect ──────────────────────────────────────────────────
 
+    def record_park_state(self, telescope, parked: bool) -> None:
+        """Take the mount's state after a park or unpark commanded elsewhere.
+
+        Without this, ``status()`` keeps the old value until the next
+        heartbeat (#342).
+        """
+        with self._lock:
+            # This manager's own park commits its outcome when it finishes.
+            if telescope is not self._tel or self._park_in_flight_count > 0:
+                return
+            self._parked = bool(parked)
+            # A read started before the command must not overwrite this.
+            self._park_generation += 1
+
     def _sync_parked_from_mount(self) -> Optional[bool]:
         """Refresh parked state asynchronously without delaying safety checks."""
         with self._lock:
