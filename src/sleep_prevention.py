@@ -16,7 +16,8 @@ Windows  SetThreadExecutionState — tells Windows the thread requires the
          system to stay awake and the display can still sleep.  No external
          tools required.
 
-macOS    Launches `caffeinate -s -w <PID>` as a background process.
+macOS    Launches `caffeinate -i -s -w <PID>` as a background process.
+         -s alone is ignored on battery power; -i also holds there.
          caffeinate exits automatically when the parent process does.
          Prevents idle sleep; allows display sleep.
 
@@ -107,7 +108,7 @@ def _enable_macos() -> None:
     global _caffeinate_proc
     try:
         _caffeinate_proc = subprocess.Popen(
-            ["caffeinate", "-s", "-w", str(os.getpid())],
+            ["caffeinate", "-i", "-s", "-w", str(os.getpid())],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )

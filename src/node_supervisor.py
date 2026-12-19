@@ -112,6 +112,7 @@ class NodeSupervisor:
         self._reconnect_backoff_s = _RECONNECT_BASE_S
         self._next_reconnect_at = 0.0        # monotonic
         self._next_watcher_check_at = 0.0    # monotonic
+        self._watcher_reported_down = False
         self._next_disk_check_at = 0.0       # monotonic
         self._last_wall = time.time()
         self._last_mono = time.monotonic()
@@ -447,6 +448,7 @@ class NodeSupervisor:
         if not (cfg.get("image_watcher") or {}).get("enabled", False):
             return
         if self._watcher_ok():
+            self._watcher_reported_down = False
             return
         logger.warning("Supervisor: image watcher unhealthy — restarting")
         try:
@@ -454,6 +456,12 @@ class NodeSupervisor:
         except Exception as exc:
             ok = False
             logger.warning("Supervisor: watcher restart raised: %s", exc)
+        # A telescope that is switched off stays down for days. Report the
+        # outage once; repeating it opens "repeated errors" incidents that
+        # bury real ones.
+        if not ok and self._watcher_reported_down:
+            return
+        self._watcher_reported_down = not ok
         telemetry.event(
             "image_watcher_restarted" if ok else "image_watcher_down",
             severity="info" if ok else "error",

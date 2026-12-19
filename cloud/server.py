@@ -668,10 +668,23 @@ def api_node_location(node):
     return (jsonify(result), 200) if result.get("ok") else (jsonify(result), 400)
 
 
+_seen_agent_versions: dict = {}
+
+
+def _note_agent_version(node_id: str, conditions) -> None:
+    """Log each node's version when first seen or changed, so a node that has
+    stopped updating (and so never receives fixes) can be found."""
+    version = str((conditions or {}).get("agent_version") or "not reported")[:40]
+    if _seen_agent_versions.get(node_id) != version:
+        _seen_agent_versions[node_id] = version
+        logger.info("Node %s runs agent version %s", node_id, version)
+
+
 @app.route("/api/v1/nodes/heartbeat", methods=["POST"])
 @require_node
 def api_heartbeat(node):
     body = _json_body()
+    _note_agent_version(node["node_id"], body.get("conditions"))
     clock = None
     if body.get("clock_skew_s") is not None:
         try:

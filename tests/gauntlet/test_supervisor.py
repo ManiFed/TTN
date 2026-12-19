@@ -272,6 +272,22 @@ class SupervisorGauntletTest(TempCwdTestCase):
         sup.tick()
         self.assertEqual(telemetry.counters().get("image_watcher_down"), 1)
 
+    def test_one_outage_is_reported_once(self):
+        self.h.connected = True
+        self.h.watcher_healthy = False
+        self.h.restart_result = False
+        sup = self.h.make()
+        for _ in range(3):
+            sup._check_image_watcher(sup._next_watcher_check_at)
+        self.assertEqual(self.h.restart_calls, 3)
+        self.assertEqual(telemetry.counters().get("image_watcher_down"), 1)
+
+        self.h.watcher_healthy = True
+        sup._check_image_watcher(sup._next_watcher_check_at)
+        self.h.watcher_healthy = False
+        sup._check_image_watcher(sup._next_watcher_check_at)
+        self.assertEqual(telemetry.counters().get("image_watcher_down"), 2)
+
     def test_disabled_watcher_is_ignored(self):
         self.h.connected = True
         self.h.config["image_watcher"]["enabled"] = False

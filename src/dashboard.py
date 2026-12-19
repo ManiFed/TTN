@@ -3259,7 +3259,8 @@ def _cloud_disconnect_tick() -> None:
     reason = f"cloud connection lost >{int(timeout)}s"
     logger.critical("Cloud disconnect timeout — emergency park (%s)", reason)
     _telemetry.event("cloud_disconnect_park", severity="critical",
-                     detail={"timeout_s": int(timeout)})
+                     detail={"timeout_s": int(timeout),
+                             "last_error": str(_cloud.status.get("error") or "")[:200]})
     if _safety_mgr is not None:
         _safety_mgr.emergency_park(reason)
     elif _tel is not None:
